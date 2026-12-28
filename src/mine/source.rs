@@ -85,6 +85,14 @@ pub fn read_bytes(path: &Path, max: u64) -> Result<(Vec<u8>, Metadata)> {
     Ok((raw, meta))
 }
 
+/// The start of a file, up to `most` characters.
+pub fn head(path: &Path, most: usize) -> Result<String> {
+    let (file, _) = open(path)?;
+    let mut raw = Vec::new();
+    file.take(most as u64 * 4).read_to_end(&mut raw)?;
+    Ok(String::from_utf8_lossy(&raw).chars().take(most).collect())
+}
+
 pub fn read(path: &Path) -> Result<Source> {
     let (raw, meta) = read_bytes(path, MAX_FILE)?;
     let (text, encoding) = decode(&raw);

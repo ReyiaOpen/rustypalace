@@ -14,5 +14,6 @@ pub mod mesh;
 pub mod mine;
 pub mod palace;
 pub mod pg;
+pub mod setup;
 pub mod store;
 pub mod text;

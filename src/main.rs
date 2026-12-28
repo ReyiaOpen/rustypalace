@@ -9,10 +9,12 @@ use rmcp::ServiceExt;
 use rustypalace::config::{IndexKind, Precision, Settings};
 use rustypalace::hooks;
 use rustypalace::http::{self, HttpOptions};
+use rustypalace::llm::{self, Llm};
 use rustypalace::mcp::{self, Server};
 use rustypalace::mesh;
-use rustypalace::mine::split;
+use rustypalace::mine::{project, split};
 use rustypalace::palace::{Access, Palace};
+use rustypalace::setup;
 use rustypalace::store::IndexOptions;
 use serde_json::{Value, json};
 
@@ -28,8 +30,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create the database objects and show what was set up.
-    Init,
+    /// Create the database objects, and set a project up for mining if a folder is given.
+    Init {
+        /// The project. Its people, projects and rooms are detected and saved in it.
+        folder: Option<String>,
+        /// Accept what is detected without asking.
+        #[arg(long, short)]
+        yes: bool,
+        /// Mine the project afterwards without asking.
+        #[arg(long)]
+        auto_mine: bool,
+        #[command(flatten)]
+        llm: llm::Options,
+    },
     /// Run the MCP server on standard input and output.
     Mcp {
         /// Offer only the tools that read.
@@ -91,6 +104,9 @@ enum Command {
         /// Skip a file that would make more drawers than this. 0 means no limit.
         #[arg(long)]
         max_chunks_per_file: Option<usize>,
+        /// First find out again whether the files are conversations with an AI.
+        #[arg(long)]
+        redetect_origin: bool,
     },
     /// File every message of Claude Code transcripts that mining missed, one drawer each.
     Sweep { source: String },
@@ -279,7 +295,18 @@ async fn start() -> Result<()> {
         }
     };
     match command {
-        Command::Init => show(&palace.store.describe().await?),
+        Command::Init { folder: None, .. } => show(&palace.store.describe().await?),
+        Command::Init { folder: Some(folder), yes, auto_mine, llm } => {
+            // Setup works without a model, so one that cannot be reached does not stop it.
+            let model = Llm::connect(&llm).await.unwrap_or_else(|e| {
+                eprintln!("No model is used: {e:#}");
+                None
+            });
+            let options = setup::Options { yes, mine: auto_mine };
+            if setup::run(&palace.store.settings, &folder, model.as_ref(), options).await? {
+                show(&call("mempalace_mine", json!({"source": folder})).await?);
+            }
+        }
         Command::Mcp { read_only } => {
             let access = Access { write: !read_only, files: !read_only };
             let service =
@@ -306,7 +333,12 @@ async fn start() -> Result<()> {
             no_gitignore,
             include_ignored,
             max_chunks_per_file,
+            redetect_origin,
         } => {
+            if redetect_origin {
+                let root = project::resolve(&source)?;
+                show(&setup::origin::detect(&palace.store.settings, &root, None).await?);
+            }
             let mode = if convos { "convos".into() } else { mode };
             let args = json!({
                 "source": source, "mode": mode, "extract": extract, "wing": wing,
