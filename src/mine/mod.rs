@@ -1,5 +1,6 @@
 //! Reads folders, chat transcripts, office documents and media, and files them as drawers.
 
+pub mod code;
 pub mod convo;
 pub mod dates;
 pub mod entities;
@@ -89,7 +90,17 @@ struct Shared {
     size: usize,
     overlap: usize,
     min: Option<usize>,
+    split_code: bool,
     max_chunks: usize,
+}
+
+/// What was read from one file.
+struct Text {
+    content: String,
+    mtime: f64,
+    encoding: &'static str,
+    /// The drawers, when the file is source code, and its language.
+    code: Option<(&'static str, Vec<project::Piece>)>,
 }
 
 /// One file, cut up and ready to file.
@@ -189,10 +200,37 @@ impl Shared {
             return self.office(path, name, wing);
         }
         let file = source::read(path)?;
-        let content = file.text.trim().to_owned();
+        let notebook = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
+        let content = if notebook {
+            let cells = code::notebook(&file.text)?.into_iter().map(|(_, text)| text);
+            cells.collect::<Vec<_>>().join("\n\n")
+        } else {
+            file.text.trim().to_owned()
+        };
         let min = self.min.unwrap_or(50);
         ensure!(content.chars().count() >= min, "shorter than {min} characters");
-        self.pieces(path, name, wing, content, file.mtime, file.encoding)
+        let code = self.cut(path, &file.text, notebook);
+        let text = Text { content, mtime: file.mtime, encoding: file.encoding, code };
+        self.pieces(path, name, wing, text)
+    }
+
+    /// Cuts source code along its structure. `None` for other text, which is cut by its lines.
+    fn cut(
+        &self,
+        path: &Path,
+        text: &str,
+        notebook: bool,
+    ) -> Option<(&'static str, Vec<project::Piece>)> {
+        let min = self.min.unwrap_or(50);
+        let cut = code::Cut { size: self.size, overlap: self.overlap, min };
+        if notebook {
+            return Some(("jupyter", code::split_notebook(&code::notebook(text).ok()?, cut)));
+        }
+        if !self.split_code {
+            return None;
+        }
+        let language = code::language(path, text)?;
+        Some((language, code::split(language, path, text, cut)?))
     }
 
     /// A document that cannot be read, or has no text, leaves a mark, so that it is not opened
@@ -207,7 +245,7 @@ impl Shared {
         let mut ready = if content.is_empty() {
             Ready { rows: vec![], completion: None, room: "documents".into(), content, problem }
         } else {
-            self.pieces(path, name, wing, content, mtime, "utf-8")?
+            self.pieces(path, name, wing, Text { content, mtime, encoding: "utf-8", code: None })?
         };
         if ready.rows.is_empty() {
             let mut meta = map(json!({
@@ -226,19 +264,15 @@ impl Shared {
         Ok(ready)
     }
 
-    fn pieces(
-        &self,
-        path: &Path,
-        name: &str,
-        wing: &str,
-        content: String,
-        mtime: f64,
-        encoding: &str,
-    ) -> Result<Ready> {
+    fn pieces(&self, path: &Path, name: &str, wing: &str, text: Text) -> Result<Ready> {
+        let Text { content, mtime, encoding, code } = text;
         let relative = path.strip_prefix(&self.root).unwrap_or(path);
         let room = self.config.room(relative, &content);
         let min = self.min.unwrap_or(50);
-        let chunks = project::chunk(&content, self.size, self.overlap, min);
+        let (language, chunks) = match code {
+            Some((language, chunks)) => (Some(language), chunks),
+            None => (None, project::chunk(&content, self.size, self.overlap, min)),
+        };
         ensure!(
             self.max_chunks == 0 || chunks.len() <= self.max_chunks,
             "makes {} drawers, more than the limit of {}; see --max-chunks-per-file",
@@ -264,6 +298,12 @@ impl Shared {
                 meta.insert("content_date_source".into(), (*from).into());
             }
             source::stamp(&mut meta, path, encoding);
+            if let Some(language) = language {
+                meta.insert("language".into(), language.into());
+            }
+            if !piece.symbols.is_empty() {
+                meta.insert("symbols".into(), piece.symbols.join(";").into());
+            }
             let entities = self.names.entities(&piece.text);
             if !entities.is_empty() {
                 meta.insert("entities".into(), entities.into());
@@ -327,6 +367,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
         size: palace.chunk_size(),
         overlap: settings.chunk_overlap as usize,
         min: settings.min_chunk_size.map(|n| n as usize),
+        split_code: !settings.plain_code,
         max_chunks: o.max_chunks.unwrap_or(settings.max_chunks_per_file),
     });
     let (mode, subagents) = (o.mode, o.include_subagents);

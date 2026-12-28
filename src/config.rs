@@ -151,6 +151,9 @@ pub struct Settings {
     /// Skip a file that makes more drawers than this. 0 turns the limit off.
     #[arg(long, global = true, env = "MEMPALACE_MAX_CHUNKS_PER_FILE", default_value_t = 50_000)]
     pub max_chunks_per_file: usize,
+    /// Cut source code by its length, as Python MemPalace does, and not by function and class.
+    #[arg(long, global = true, env = "RUSTYPALACE_PLAIN_CODE")]
+    pub plain_code: bool,
     /// Languages whose names are recognised, such as `en,de`.
     #[arg(
         long,

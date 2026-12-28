@@ -11,6 +11,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use serde_yaml_ng::Value as Yaml;
 
+use super::code;
 use super::lang::{Lexicon, Phrase};
 use crate::text::{canonical_wing, sanitize_name, sha256_hex, wing_slug};
 
@@ -212,7 +213,7 @@ struct Walk<'a> {
 pub fn scan(root: &Path, options: &Scan, skipped: &mut Vec<String>) -> Vec<PathBuf> {
     let accept = |path: &Path| {
         let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        EXTENSIONS.contains(&extension.as_str())
+        EXTENSIONS.contains(&extension.as_str()) || code::is_code(path)
     };
     walk(root, options, &accept, skipped)
 }
@@ -414,10 +415,13 @@ pub fn resolve(source: &str) -> Result<PathBuf> {
 
 // ---------------------------------------------------------------- drawers
 
+#[derive(Debug)]
 pub struct Piece {
     pub text: String,
     pub first: usize,
     pub last: usize,
+    /// What the code in it defines, or is a part of.
+    pub symbols: Vec<String>,
 }
 
 /// Cuts text into overlapping drawers, preferring paragraph and then line breaks. Lines are
@@ -444,7 +448,7 @@ pub fn chunk(content: &str, size: usize, overlap: usize, min: usize) -> Vec<Piec
         let last = line + raw.matches('\n').count();
         let text = raw.trim();
         if text.chars().count() >= min {
-            out.push(Piece { text: text.to_owned(), first: line, last });
+            out.push(Piece { text: text.to_owned(), first: line, last, symbols: vec![] });
         }
         if end == chars.len() {
             break;

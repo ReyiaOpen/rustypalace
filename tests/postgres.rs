@@ -521,7 +521,7 @@ async fn mining_follows_the_files() {
     let args = json!({"source": root});
     let first = call(&p, "mempalace_mine", args.clone()).await;
     assert_eq!(first["files_filed"], 2, "{first}");
-    assert_eq!(first["rooms"].as_object().unwrap().keys().collect::<Vec<_>>(), ["general", "src"]);
+    assert_eq!(first["rooms"].as_object().unwrap().keys().collect::<Vec<_>>(), ["general"]);
     let count = p.store.count(&Query::default()).await.unwrap();
     assert_eq!(first["drawers_filed"], count);
     let halls = call(&p, "mempalace_list_hallways", json!({"wing": "proj"})).await;
@@ -530,13 +530,15 @@ async fn mining_follows_the_files() {
     assert_eq!(call(&p, "mempalace_mine", args.clone()).await["files_unchanged"], 2);
     // An agent's own drawer about the same file must survive a new mine of that file.
     let source = root.canonicalize().unwrap().join("src/db.rs");
-    let own = json!({"wing": "proj", "room": "src", "content": "my view", "source_file": source});
+    let own =
+        json!({"wing": "proj", "room": "general", "content": "my view", "source_file": source});
     call(&p, "mempalace_add_drawer", own).await;
     let main = "fn main() { println!(\"a new body, with nothing left of the old one\") }";
     write("src/db.rs", main);
     call(&p, "mempalace_mine", args).await;
     let list =
-        call(&p, "mempalace_list_drawers", json!({"room": "src", "include_content": true})).await;
+        call(&p, "mempalace_list_drawers", json!({"room": "general", "include_content": true}))
+            .await;
     let mut texts: Vec<_> = list["drawers"]
         .as_array()
         .unwrap()
@@ -544,7 +546,11 @@ async fn mining_follows_the_files() {
         .map(|d| d["content"].as_str().unwrap())
         .collect();
     texts.sort();
+    texts.retain(|t| !t.starts_with("Notes"));
     assert_eq!(texts, [main, "my view"]);
+    let hits = call(&p, "mempalace_search", json!({"query": "nothing left of the old one"})).await;
+    let hit = &hits["results"][0];
+    assert_eq!((&hit["language"], &hit["symbols"]), (&json!("rust"), &json!("main")), "{hit}");
 
     std::fs::remove_file(root.join("notes.md")).unwrap();
     let report = call(&p, "mempalace_sync", json!({"project_dir": root})).await;

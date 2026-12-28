@@ -604,6 +604,11 @@ impl Palace {
                     "distance": distance.map(|x| round(x, 4)),
                     "bm25_score": round(*score, 3), "matched_via": via[&d.id],
                 });
+                for key in ["language", "symbols"] {
+                    if let Some(value) = d.metadata.get(key) {
+                        hit[key] = value.clone();
+                    }
+                }
                 if boost > 0.0 {
                     hit["closet_boost"] = boost.into();
                     hit["matched_via"] = format!("{}+closet", via[&d.id]).into();
