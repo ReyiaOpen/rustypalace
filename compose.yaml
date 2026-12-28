@@ -1,0 +1,12 @@
+# A local PostgreSQL with pgvector. The password is for local use only.
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: palace
+      POSTGRES_PASSWORD: palace
+      POSTGRES_DB: mempalace
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: ["palace:/var/lib/postgresql/data"]
+volumes:
+  palace:

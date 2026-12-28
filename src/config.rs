@@ -1,0 +1,169 @@
+//! Settings, shared by the command line and the environment.
+
+use std::path::PathBuf;
+
+use clap::{Args, ValueEnum};
+
+/// How palaces map to PostgreSQL tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Layout {
+    /// One table per palace and collection, named the way Python MemPalace names it.
+    PerPalace,
+    /// One table for every palace, scoped by palace and collection columns.
+    Shared,
+    /// One PostgreSQL schema per palace.
+    Schema,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum IndexKind {
+    Hnsw,
+    Ivfflat,
+}
+
+/// What the vector index stores. The table always keeps full-precision vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Precision {
+    /// 32-bit floats, up to 2,000 dimensions.
+    Full,
+    /// 16-bit floats, up to 4,000 dimensions.
+    Half,
+    /// One bit per dimension, re-ranked with the full vectors.
+    Binary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Lexical {
+    /// Full text search, or trigram matching when the query has Chinese or Japanese text.
+    Auto,
+    /// `tsvector` full text search.
+    Fts,
+    /// Substring matching, indexed by `pg_trgm`.
+    Trgm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Fusion {
+    /// Weighted sum of vector similarity and normalised BM25.
+    Weighted,
+    /// Reciprocal rank fusion.
+    Rrf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum EmbedderKind {
+    /// all-MiniLM-L6-v2 run locally, the model Python MemPalace uses by default.
+    Minilm,
+    /// Any OpenAI-compatible `/embeddings` endpoint, such as Ollama.
+    Http,
+    /// Hashed bag of words. Needs no model, and finds shared words, not shared meaning.
+    Hash,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct Settings {
+    /// PostgreSQL connection string.
+    #[arg(
+        long,
+        global = true,
+        env = "MEMPALACE_PGVECTOR_DSN",
+        hide_env_values = true,
+        default_value = "postgresql://localhost:5432/mempalace"
+    )]
+    pub dsn: String,
+    /// Palace path. It identifies the palace; its hash is part of the table name.
+    #[arg(long, global = true, env = "MEMPALACE_PALACE_PATH")]
+    pub palace: Option<String>,
+    /// Tenant name, added to the table name.
+    #[arg(long, global = true, env = "MEMPALACE_PGVECTOR_NAMESPACE")]
+    pub namespace: Option<String>,
+    /// Name that several machines use for one palace, in place of the palace path.
+    #[arg(long, global = true, env = "MEMPALACE_PGVECTOR_SHARED_NAMESPACE")]
+    pub shared_namespace: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        env = "MEMPALACE_COLLECTION_NAME",
+        default_value = "mempalace_drawers"
+    )]
+    pub collection: String,
+    #[arg(
+        long,
+        global = true,
+        env = "RUSTYPALACE_LAYOUT",
+        value_enum,
+        default_value = "per-palace"
+    )]
+    pub layout: Layout,
+    /// Enforce palace separation with row-level security (shared layout only).
+    #[arg(long, global = true, env = "RUSTYPALACE_RLS")]
+    pub rls: bool,
+    /// Largest number of pooled connections.
+    #[arg(long, global = true, env = "RUSTYPALACE_POOL_MAX", default_value_t = 10)]
+    pub pool_max: usize,
+    /// PEM file with an extra certificate authority for TLS connections.
+    #[arg(long, global = true, env = "RUSTYPALACE_PG_CA_FILE")]
+    pub pg_ca_file: Option<PathBuf>,
+
+    /// HNSW candidate list size. pgvector's default is 40.
+    #[arg(long, global = true, env = "RUSTYPALACE_EF_SEARCH", default_value_t = 100)]
+    pub ef_search: u32,
+    /// IVFFlat lists to visit. Unset uses the square root of the list count.
+    #[arg(long, global = true, env = "RUSTYPALACE_PROBES")]
+    pub probes: Option<u32>,
+    /// Skip vector indexes and compare every row.
+    #[arg(long, global = true, env = "RUSTYPALACE_EXACT")]
+    pub exact: bool,
+    #[arg(long, global = true, env = "RUSTYPALACE_LEXICAL", value_enum, default_value = "auto")]
+    pub lexical: Lexical,
+    #[arg(
+        long,
+        global = true,
+        env = "MEMPALACE_HYBRID_FUSION",
+        value_enum,
+        default_value = "weighted"
+    )]
+    pub fusion: Fusion,
+
+    #[arg(long, global = true, env = "RUSTYPALACE_EMBEDDER", value_enum, default_value = "minilm")]
+    pub embedder: EmbedderKind,
+    /// Base URL for the `http` embedder, such as http://localhost:11434/v1.
+    #[arg(long, global = true, env = "RUSTYPALACE_EMBED_URL")]
+    pub embed_url: Option<String>,
+    #[arg(long, global = true, env = "RUSTYPALACE_EMBED_MODEL")]
+    pub embed_model: Option<String>,
+    #[arg(long, global = true, env = "RUSTYPALACE_EMBED_KEY", hide_env_values = true)]
+    pub embed_key: Option<String>,
+    /// Directory that holds the local model files.
+    #[arg(long, global = true, env = "RUSTYPALACE_MODEL_DIR")]
+    pub model_dir: Option<PathBuf>,
+
+    /// Drawer size in characters.
+    #[arg(long, global = true, env = "MEMPALACE_CHUNK_SIZE", default_value_t = 800,
+          value_parser = clap::value_parser!(u32).range(100..=20_000))]
+    pub chunk_size: u32,
+    /// Characters repeated between neighbouring drawers. At most half the drawer size is used.
+    #[arg(long, global = true, env = "MEMPALACE_CHUNK_OVERLAP", default_value_t = 100)]
+    pub chunk_overlap: u32,
+}
+
+impl Settings {
+    pub fn palace_path(&self) -> String {
+        if let Some(p) = self.palace.as_deref().filter(|p| !p.trim().is_empty()) {
+            let p = match (p.strip_prefix("~/"), dirs::home_dir()) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => PathBuf::from(p),
+            };
+            let absolute = std::path::absolute(&p).unwrap_or(p);
+            return absolute.to_string_lossy().trim_end_matches('/').to_owned();
+        }
+        let home = dirs::home_dir().unwrap_or_default();
+        home.join(".mempalace").join("palace").to_string_lossy().into_owned()
+    }
+
+    pub fn model_dir(&self) -> PathBuf {
+        self.model_dir.clone().unwrap_or_else(|| {
+            dirs::cache_dir().unwrap_or_default().join("rustypalace").join("all-MiniLM-L6-v2")
+        })
+    }
+}

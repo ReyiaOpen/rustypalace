@@ -1,0 +1,321 @@
+//! The palace graph: rooms shared between wings, explicit tunnels, and hallways inside a wing.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use tokio_postgres::Row;
+
+use crate::store::{Query, Store};
+use crate::text::{preview, sha256_hex, tunnel_id, wing_slug};
+
+#[derive(Default)]
+struct Room {
+    wings: BTreeSet<String>,
+    halls: BTreeSet<String>,
+    count: i64,
+    last_date: String,
+}
+
+async fn rooms(store: &Store) -> Result<BTreeMap<String, Room>> {
+    let mut out: BTreeMap<String, Room> = BTreeMap::new();
+    for (key, count) in store.group(&["room", "wing", "hall", "date"], None).await? {
+        let [room, wing, hall, date] = key.try_into().expect("four grouped fields");
+        if room == "unknown" || wing == "unknown" {
+            continue;
+        }
+        let node = out.entry(room).or_default();
+        node.wings.insert(wing);
+        node.count += count;
+        if hall != "unknown" {
+            node.halls.insert(hall);
+        }
+        if date != "unknown" && date > node.last_date {
+            node.last_date = date;
+        }
+    }
+    Ok(out)
+}
+
+/// Rooms reachable from `start` by stepping between rooms that share a wing.
+pub async fn traverse(store: &Store, start: &str, max_hops: usize) -> Result<Value> {
+    let rooms = rooms(store).await?;
+    if !rooms.contains_key(start) {
+        let words: Vec<String> =
+            start.to_lowercase().split(['-', '_', ' ']).map(str::to_owned).collect();
+        let near = rooms.keys().filter(|r| {
+            let r = r.to_lowercase();
+            words.iter().any(|w| !w.is_empty() && r.contains(w.as_str()))
+        });
+        return Ok(json!({
+            "error": format!("Room '{start}' not found"),
+            "suggestions": near.take(5).collect::<Vec<_>>(),
+        }));
+    }
+    let mut hops: HashMap<&str, (usize, Vec<&String>)> = HashMap::from([(start, (0, vec![]))]);
+    let mut queue = VecDeque::from([start]);
+    while let Some(current) = queue.pop_front() {
+        let depth = hops[current].0;
+        if depth >= max_hops {
+            continue;
+        }
+        for (name, room) in &rooms {
+            let shared: Vec<&String> = room.wings.intersection(&rooms[current].wings).collect();
+            if !shared.is_empty() && !hops.contains_key(name.as_str()) {
+                hops.insert(name, (depth + 1, shared));
+                queue.push_back(name);
+            }
+        }
+    }
+    let mut found: Vec<_> = hops.into_iter().collect();
+    found.sort_by_key(|(name, (hop, _))| (*hop, -rooms[*name].count, *name));
+    let list = found.iter().take(50).map(|(name, (hop, via))| {
+        let r = &rooms[*name];
+        let mut v = json!({
+            "room": name, "wings": r.wings, "halls": r.halls, "count": r.count, "hop": hop,
+        });
+        if *hop > 0 {
+            v["connected_via"] = json!(via);
+        }
+        v
+    });
+    Ok(list.collect())
+}
+
+/// Rooms whose name appears in two or more wings.
+pub async fn find_tunnels(store: &Store, a: Option<&str>, b: Option<&str>) -> Result<Value> {
+    let wanted: Vec<String> = [a, b].into_iter().flatten().map(wing_slug).collect();
+    let rooms = rooms(store).await?;
+    let mut found: Vec<_> = rooms
+        .iter()
+        .filter(|(_, r)| r.wings.len() > 1)
+        .filter(|(_, r)| wanted.iter().all(|w| r.wings.iter().any(|have| wing_slug(have) == *w)))
+        .collect();
+    found.sort_by_key(|(name, r)| (-r.count, *name));
+    let list = found.iter().take(50).map(|(name, r)| {
+        json!({
+            "room": name, "wings": r.wings, "halls": r.halls, "count": r.count,
+            "recent": r.last_date,
+        })
+    });
+    Ok(list.collect())
+}
+
+pub async fn stats(store: &Store) -> Result<Value> {
+    let rooms = rooms(store).await?;
+    let sql = "SELECT count(*) FROM rustypalace.tunnels WHERE palace = $1";
+    let explicit: i64 = store.conn().await?.query_one(sql, &[&store.palace_key]).await?.get(0);
+    let mut per_wing: BTreeMap<&str, usize> = BTreeMap::new();
+    for wing in rooms.values().flat_map(|r| &r.wings) {
+        *per_wing.entry(wing).or_default() += 1;
+    }
+    let pairs = |r: &Room| r.wings.len() * (r.wings.len() - 1) / 2;
+    let edges: usize = rooms.values().map(pairs).sum();
+    let mut tunnels: Vec<_> = rooms.iter().filter(|(_, r)| r.wings.len() > 1).collect();
+    let tunnel_rooms = tunnels.len();
+    tunnels.sort_by_key(|(name, r)| (std::cmp::Reverse(r.wings.len()), *name));
+    let top: Vec<Value> = tunnels
+        .iter()
+        .take(10)
+        .map(|(name, r)| json!({"room": name, "wings": r.wings, "count": r.count}))
+        .collect();
+    Ok(json!({
+        "total_rooms": rooms.len(),
+        "total_room_instances": rooms.values().map(|r| r.wings.len()).sum::<usize>(),
+        "tunnel_rooms": tunnel_rooms, "explicit_tunnels": explicit, "total_edges": edges,
+        "total_connections": edges as i64 + explicit, "rooms_per_wing": per_wing,
+        "top_tunnels": top,
+    }))
+}
+
+// ---------------------------------------------------------------- explicit tunnels
+
+pub struct End<'a> {
+    pub wing: &'a str,
+    pub room: &'a str,
+    pub drawer: Option<&'a str>,
+}
+
+fn tunnel(row: &Row) -> Value {
+    let end = |side: &str| {
+        let mut v = json!({
+            "wing": row.get::<_, String>(format!("{side}_wing").as_str()),
+            "room": row.get::<_, String>(format!("{side}_room").as_str()),
+        });
+        if let Some(id) = row.get::<_, Option<String>>(format!("{side}_drawer_id").as_str()) {
+            v["drawer_id"] = id.into();
+        }
+        v
+    };
+    json!({
+        "id": row.get::<_, String>("id"), "source": end("source"), "target": end("target"),
+        "label": row.get::<_, String>("label"), "kind": "explicit",
+        "traversals": row.get::<_, i64>("traversals"),
+        "created_at": row.get::<_, chrono::DateTime<chrono::Utc>>("created_at").to_rfc3339(),
+    })
+}
+
+pub async fn create_tunnel(store: &Store, a: End<'_>, b: End<'_>, label: &str) -> Result<Value> {
+    for (side, end) in [("Source", &a), ("Target", &b)] {
+        let filter = json!({"wing": end.wing, "room": end.room});
+        if store.count(&Query::filter(filter)).await? == 0 {
+            bail!("{side} room '{}' does not exist in wing '{}'", end.room, end.wing);
+        }
+    }
+    let id = tunnel_id((a.wing, a.room), (b.wing, b.room));
+    let sql = "INSERT INTO rustypalace.tunnels AS t (palace, id, source_wing, source_room,
+                   target_wing, target_room, label, source_drawer_id, target_drawer_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+               ON CONFLICT (palace, id) DO UPDATE SET label = EXCLUDED.label,
+                   source_wing = EXCLUDED.source_wing, source_room = EXCLUDED.source_room,
+                   target_wing = EXCLUDED.target_wing, target_room = EXCLUDED.target_room,
+                   source_drawer_id = COALESCE(EXCLUDED.source_drawer_id,
+                       CASE WHEN t.source_wing = EXCLUDED.source_wing
+                           AND t.source_room = EXCLUDED.source_room
+                       THEN t.source_drawer_id ELSE t.target_drawer_id END),
+                   target_drawer_id = COALESCE(EXCLUDED.target_drawer_id,
+                       CASE WHEN t.target_wing = EXCLUDED.target_wing
+                           AND t.target_room = EXCLUDED.target_room
+                       THEN t.target_drawer_id ELSE t.source_drawer_id END)
+               RETURNING *";
+    let row = store
+        .conn()
+        .await?
+        .query_one(
+            sql,
+            &[
+                &store.palace_key,
+                &id,
+                &a.wing,
+                &a.room,
+                &b.wing,
+                &b.room,
+                &label,
+                &a.drawer,
+                &b.drawer,
+            ],
+        )
+        .await?;
+    Ok(tunnel(&row))
+}
+
+pub async fn list_tunnels(store: &Store, wing: Option<&str>) -> Result<Vec<Value>> {
+    let sql = "SELECT * FROM rustypalace.tunnels WHERE palace = $1
+               AND ($2::text IS NULL OR source_wing = $2 OR target_wing = $2) ORDER BY created_at, id";
+    let wing = wing.map(wing_slug);
+    let rows = store.conn().await?.query(sql, &[&store.palace_key, &wing]).await?;
+    Ok(rows.iter().map(tunnel).collect())
+}
+
+pub async fn delete_tunnel(store: &Store, id: &str) -> Result<bool> {
+    let sql = "DELETE FROM rustypalace.tunnels WHERE palace = $1 AND id = $2";
+    Ok(store.conn().await?.execute(sql, &[&store.palace_key, &id]).await? > 0)
+}
+
+/// Lists what a room's tunnels lead to. `record` counts the crossing.
+pub async fn follow(store: &Store, wing: &str, room: &str, record: bool) -> Result<Vec<Value>> {
+    let sql = "SELECT * FROM rustypalace.tunnels WHERE palace = $1
+               AND ((source_wing = $2 AND source_room = $3) OR (target_wing = $2 AND target_room = $3))
+               ORDER BY traversals DESC, created_at, id";
+    let wing = wing_slug(wing);
+    let rows = store.conn().await?.query(sql, &[&store.palace_key, &wing, &room]).await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let t = tunnel(row);
+        let outgoing = t["source"]["wing"] == *wing && t["source"]["room"] == *room;
+        let other = if outgoing { &t["target"] } else { &t["source"] };
+        let mut link = json!({
+            "direction": if outgoing { "outgoing" } else { "incoming" },
+            "connected_wing": other["wing"], "connected_room": other["room"],
+            "label": t["label"], "tunnel_id": t["id"], "drawer_id": other["drawer_id"],
+        });
+        if let Some(id) = other["drawer_id"].as_str()
+            && let Some(first) = store.resolve(id).await?.first()
+        {
+            link["drawer_preview"] = preview(&first.document, 300).into();
+        }
+        out.push(link);
+    }
+    if record && !rows.is_empty() {
+        let ids: Vec<String> = rows.iter().map(|r| r.get("id")).collect();
+        let sql = "UPDATE rustypalace.tunnels SET traversals = traversals + 1
+                   WHERE palace = $1 AND id = ANY($2)";
+        store.conn().await?.execute(sql, &[&store.palace_key, &ids]).await?;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- hallways
+
+/// Rebuilds a wing's hallways: pairs of entities named together in at least two drawers.
+pub async fn rebuild_hallways(store: &Store, wing: &str) -> Result<usize> {
+    let mut pairs: HashMap<(String, String), (i64, BTreeSet<String>)> = HashMap::new();
+    for (key, count) in store.group(&["entities", "room"], Some(json!({"wing": wing}))).await? {
+        if key[0] == "unknown" {
+            continue;
+        }
+        let entities: BTreeSet<&str> = key[0].split(';').filter(|e| !e.is_empty()).collect();
+        let entities: Vec<&str> = entities.into_iter().collect();
+        for (i, a) in entities.iter().enumerate() {
+            for b in &entities[i + 1..] {
+                let slot = pairs.entry(((*a).to_owned(), (*b).to_owned())).or_default();
+                slot.0 += count;
+                slot.1.insert(key[1].clone());
+            }
+        }
+    }
+    let mut found: Vec<_> = pairs.into_iter().filter(|(_, (n, _))| *n >= 2).collect();
+    found.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+    found.truncate(2_000);
+    let mut conn = store.conn().await?;
+    let tx = conn.transaction().await?;
+    let sql = "DELETE FROM rustypalace.hallways WHERE palace = $1 AND wing = $2";
+    tx.execute(sql, &[&store.palace_key, &wing]).await?;
+    let sql =
+        "INSERT INTO rustypalace.hallways (palace, id, wing, entity_a, entity_b, count, rooms)
+               VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (palace, id) DO NOTHING";
+    let statement = tx.prepare(sql).await?;
+    for ((a, b), (count, rooms)) in &found {
+        let id = sha256_hex(format!("{wing}\0{a}\0{b}").as_bytes())[..16].to_owned();
+        tx.execute(&statement, &[&store.palace_key, &id, &wing, a, b, count, &json!(rooms)])
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(found.len())
+}
+
+pub async fn list_hallways(
+    store: &Store,
+    wing: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<Value> {
+    let wing = wing.map(wing_slug);
+    let conn = store.conn().await?;
+    let filter = "palace = $1 AND ($2::text IS NULL OR wing = $2)";
+    let sql = format!("SELECT count(*) FROM rustypalace.hallways WHERE {filter}");
+    let total: i64 = conn.query_one(&sql, &[&store.palace_key, &wing]).await?.get(0);
+    let sql = format!(
+        "SELECT id, wing, entity_a, entity_b, count, rooms FROM rustypalace.hallways
+         WHERE {filter} ORDER BY count DESC, id LIMIT $3 OFFSET $4"
+    );
+    let rows = conn.query(&sql, &[&store.palace_key, &wing, &limit, &offset]).await?;
+    let list: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<_, String>(0), "wing": r.get::<_, String>(1),
+                "entity_a": r.get::<_, String>(2), "entity_b": r.get::<_, String>(3),
+                "co_occurrence_count": r.get::<_, i64>(4), "rooms": r.get::<_, Value>(5),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "count": list.len(), "hallways": list, "total": total, "offset": offset, "limit": limit,
+    }))
+}
+
+pub async fn delete_hallway(store: &Store, id: &str) -> Result<bool> {
+    let sql = "DELETE FROM rustypalace.hallways WHERE palace = $1 AND id = $2";
+    Ok(store.conn().await?.execute(sql, &[&store.palace_key, &id]).await? > 0)
+}

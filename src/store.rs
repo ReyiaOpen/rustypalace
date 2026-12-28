@@ -1,0 +1,1189 @@
+//! Drawer storage on PostgreSQL and pgvector.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use deadpool_postgres::{GenericClient, Object, Pool};
+use pgvector::Vector;
+use serde_json::{Map, Value, json};
+use tokio_postgres::Row;
+
+use crate::config::{IndexKind, Layout, Lexical, Precision, Settings};
+use crate::filter::{Params, to_sql};
+use crate::pg::{self, quote_ident, quote_literal};
+use crate::text::{self, sha256_hex};
+
+/// The advisory-lock class Python MemPalace uses for index builds ("MEMP").
+const LOCK_CLASS: i32 = 0x4D45_4D50;
+/// Rows Python MemPalace's conversation miner writes to mark a processed file. Not memories.
+const NOT_BOOKKEEPING: &str =
+    "NOT (metadata @> '{\"ingest_mode\": \"registry\"}' OR metadata @> '{\"is_sentinel\": true}')";
+const FTS_VECTOR: &str =
+    "to_tsvector('simple', regexp_replace(document, '[[:punct:]]+', ' ', 'g'))";
+
+const STOP_WORDS: &[&str] = &[
+    "about", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does", "for", "from",
+    "had", "has", "have", "how", "if", "in", "is", "it", "its", "me", "my", "of", "on", "or",
+    "our", "that", "the", "their", "this", "to", "was", "we", "were", "what", "when", "where",
+    "which", "who", "why", "will", "with", "you", "your",
+];
+
+#[derive(Clone, Debug)]
+pub struct Drawer {
+    pub id: String,
+    pub document: String,
+    pub metadata: Map<String, Value>,
+    pub distance: Option<f64>,
+}
+
+impl Drawer {
+    pub fn meta(&self, key: &str) -> &str {
+        self.metadata.get(key).and_then(Value::as_str).unwrap_or("")
+    }
+
+    /// Id of the whole entry when this row is one chunk of it.
+    pub fn logical_id(&self) -> &str {
+        ["parent_drawer_id", "parent_entry_id"]
+            .iter()
+            .map(|k| self.meta(k))
+            .find(|v| !v.is_empty())
+            .unwrap_or(&self.id)
+    }
+
+    pub fn chunk_index(&self) -> i64 {
+        self.metadata.get("chunk_index").and_then(Value::as_i64).unwrap_or(0)
+    }
+}
+
+pub struct NewDrawer {
+    pub id: String,
+    pub document: String,
+    pub metadata: Map<String, Value>,
+}
+
+/// Rows an `upsert` deletes first, in the same transaction.
+pub enum Replace {
+    Nothing,
+    Matching(Value),
+    Ids(Vec<String>),
+}
+
+/// Which rows a read covers.
+#[derive(Clone, Default)]
+pub struct Query {
+    pub filter: Option<Value>,
+    pub since: Option<DateTime<Utc>>,
+    pub before: Option<DateTime<Utc>>,
+}
+
+impl Query {
+    pub fn filter(filter: Value) -> Self {
+        Self { filter: Some(filter), ..Self::default() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorIndex {
+    pub name: String,
+    pub kind: IndexKind,
+    pub precision: Precision,
+    pub lists: Option<u32>,
+    pub valid: bool,
+}
+
+pub struct IndexOptions {
+    pub kind: IndexKind,
+    pub precision: Precision,
+    pub m: u32,
+    pub ef_construction: u32,
+    pub lists: Option<u32>,
+}
+
+struct Cached<T> {
+    at: Instant,
+    value: T,
+}
+
+pub struct Store {
+    pub pool: Pool,
+    pub settings: Settings,
+    /// Identifies the palace in the `rustypalace` side tables.
+    pub palace_key: String,
+    /// Quoted table name, with its schema where the layout has one.
+    table: String,
+    schema: Option<String>,
+    index_base: String,
+    /// Constant predicate that keeps a shared table to this palace and collection. It is literal
+    /// text because the planner only matches partial indexes against constants.
+    scope: String,
+    dimension: Mutex<Option<usize>>,
+    indexes: Mutex<Option<Cached<Vec<VectorIndex>>>>,
+    version: Mutex<Option<(u32, u32)>>,
+}
+
+// ---------------------------------------------------------------- names
+
+fn slug(value: &str, fallback: &str) -> String {
+    let mut safe = String::new();
+    for c in value.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            safe.push(c);
+        } else if !safe.ends_with('\u{1}') {
+            safe.push('\u{1}');
+        }
+    }
+    let safe = safe.replace('\u{1}', "_");
+    let safe = safe.trim_matches('_');
+    let safe = if safe.is_empty() { fallback } else { safe };
+    if safe.len() <= 48 {
+        return safe.to_owned();
+    }
+    format!("{}_{}", &safe[..35], &sha256_hex(value.as_bytes())[..12])
+}
+
+fn shared_slug(value: &str) -> Result<String> {
+    let mut out = String::new();
+    for c in value.trim().to_lowercase().chars() {
+        if c.is_whitespace() || "-./:_".contains(c) {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+        } else if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            bail!("the shared namespace may only use letters, digits, spaces and _ - . / :");
+        }
+    }
+    let out = out.trim_matches('_');
+    if out.is_empty() {
+        bail!("the shared namespace needs at least one letter or digit");
+    }
+    if out.len() <= 48 {
+        return Ok(out.to_owned());
+    }
+    let digest = &sha256_hex(out.as_bytes())[..12];
+    Ok(format!("{}_{digest}", out[..35].trim_end_matches('_')))
+}
+
+/// Keeps a name within PostgreSQL's 63-byte limit.
+fn clamp(name: &str) -> String {
+    if name.len() <= 63 {
+        return name.to_owned();
+    }
+    format!("{}_{}", &name[..50], &sha256_hex(name.as_bytes())[..12])
+}
+
+/// The table prefix Python MemPalace gives the same palace and namespaces.
+pub fn palace_key(s: &Settings) -> Result<String> {
+    let namespace = s.namespace.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let namespace = namespace.map(|n| slug(n, "namespace")).unwrap_or_default();
+    let shared = s.shared_namespace.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let key = match shared {
+        Some(shared) => {
+            let shared = shared_slug(shared)?;
+            let digest = sha256_hex(format!("{namespace}\0{shared}").as_bytes());
+            format!("{shared}_{}", &digest[..12])
+        }
+        None => sha256_hex(s.palace_path().as_bytes())[..16].to_owned(),
+    };
+    Ok(match namespace.is_empty() {
+        true => format!("mempalace_{key}"),
+        false => format!("mempalace_{namespace}_{key}"),
+    })
+}
+
+fn lock_id(name: &str) -> i32 {
+    u32::from_str_radix(&sha256_hex(name.as_bytes())[..8], 16).unwrap_or(0) as i32
+}
+
+// ---------------------------------------------------------------- setup
+
+const SIDE_TABLES: &[&str] = &[
+    "embedders",
+    "revisions",
+    "settings",
+    "entities",
+    "triples",
+    "tunnels",
+    "hallways",
+    "events",
+    "artifacts",
+];
+
+const SCHEMA_SQL: &str = r#"
+CREATE SCHEMA IF NOT EXISTS rustypalace;
+CREATE TABLE IF NOT EXISTS rustypalace.embedders (
+    palace text NOT NULL, collection text NOT NULL, model text NOT NULL, dimension int NOT NULL,
+    PRIMARY KEY (palace, collection));
+CREATE TABLE IF NOT EXISTS rustypalace.revisions (
+    seq bigserial PRIMARY KEY, palace text NOT NULL, collection text NOT NULL,
+    drawer_id text NOT NULL, document text NOT NULL, metadata jsonb NOT NULL,
+    replaced_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS revisions_drawer ON rustypalace.revisions (palace, collection, drawer_id);
+CREATE TABLE IF NOT EXISTS rustypalace.settings (
+    palace text NOT NULL, key text NOT NULL, value jsonb NOT NULL, PRIMARY KEY (palace, key));
+CREATE TABLE IF NOT EXISTS rustypalace.entities (
+    palace text NOT NULL, id text NOT NULL, name text NOT NULL, type text NOT NULL DEFAULT 'unknown',
+    properties jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (palace, id));
+CREATE TABLE IF NOT EXISTS rustypalace.triples (
+    palace text NOT NULL, id text NOT NULL, subject text NOT NULL, predicate text NOT NULL,
+    object text NOT NULL, valid_from text COLLATE "C", valid_to text COLLATE "C",
+    confidence float8 NOT NULL DEFAULT 1, source_closet text, source_file text,
+    source_drawer_id text, extracted_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (palace, id),
+    FOREIGN KEY (palace, subject) REFERENCES rustypalace.entities (palace, id),
+    FOREIGN KEY (palace, object) REFERENCES rustypalace.entities (palace, id));
+CREATE INDEX IF NOT EXISTS triples_subject ON rustypalace.triples (palace, subject, predicate);
+CREATE INDEX IF NOT EXISTS triples_object ON rustypalace.triples (palace, object);
+CREATE UNIQUE INDEX IF NOT EXISTS triples_open
+    ON rustypalace.triples (palace, subject, predicate, object) WHERE valid_to IS NULL;
+CREATE TABLE IF NOT EXISTS rustypalace.tunnels (
+    palace text NOT NULL, id text NOT NULL, source_wing text NOT NULL, source_room text NOT NULL,
+    target_wing text NOT NULL, target_room text NOT NULL, label text NOT NULL DEFAULT '',
+    source_drawer_id text, target_drawer_id text, traversals bigint NOT NULL DEFAULT 0,
+    created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (palace, id));
+CREATE TABLE IF NOT EXISTS rustypalace.hallways (
+    palace text NOT NULL, id text NOT NULL, wing text NOT NULL, entity_a text NOT NULL,
+    entity_b text NOT NULL, count bigint NOT NULL, rooms jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (palace, id));
+CREATE TABLE IF NOT EXISTS rustypalace.events (
+    seq bigserial PRIMARY KEY, palace text NOT NULL, id text NOT NULL, type text NOT NULL,
+    stream text NOT NULL, room text NOT NULL, topic text, from_agent text NOT NULL, to_agent text,
+    correlation_id text, branch text, base_commit text, status text, body text NOT NULL DEFAULT '',
+    metadata jsonb NOT NULL DEFAULT '{}', artifact_ids text[] NOT NULL DEFAULT '{}',
+    created_at text COLLATE "C" NOT NULL, UNIQUE (palace, id));
+CREATE INDEX IF NOT EXISTS events_stream ON rustypalace.events (palace, stream, seq);
+CREATE INDEX IF NOT EXISTS events_correlation ON rustypalace.events (palace, correlation_id, seq);
+CREATE INDEX IF NOT EXISTS events_to ON rustypalace.events (palace, to_agent, seq);
+CREATE TABLE IF NOT EXISTS rustypalace.artifacts (
+    palace text NOT NULL, id text NOT NULL, kind text NOT NULL, sha256 text NOT NULL,
+    size_bytes bigint NOT NULL, content text NOT NULL, created_by text NOT NULL,
+    created_at text NOT NULL, metadata jsonb NOT NULL DEFAULT '{}', PRIMARY KEY (palace, id));
+CREATE OR REPLACE FUNCTION rustypalace.instant(value text) RETURNS timestamptz
+    LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$
+BEGIN RETURN value::timestamptz; EXCEPTION WHEN others THEN RETURN NULL; END $$;
+"#;
+
+/// What the setup statements looked like when they last ran, so that they run only once.
+const STATE_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS rustypalace.setup (part text PRIMARY KEY, digest text NOT NULL);
+"#;
+
+const SHARED_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS rustypalace.records (
+    palace text NOT NULL, collection text NOT NULL, id text NOT NULL,
+    document text NOT NULL DEFAULT '', metadata jsonb NOT NULL DEFAULT '{}',
+    embedding vector, updated_at timestamptz, PRIMARY KEY (palace, collection, id));
+CREATE INDEX IF NOT EXISTS records_metadata ON rustypalace.records USING gin (metadata jsonb_path_ops);
+"#;
+
+impl Store {
+    pub fn new(settings: &Settings) -> Result<Self> {
+        if settings.rls && settings.layout != Layout::Shared {
+            bail!("row-level security applies to the shared layout only; add --layout shared");
+        }
+        let key = palace_key(settings)?;
+        let collection = slug(&settings.collection, "collection");
+        let (schema, name) = match settings.layout {
+            Layout::PerPalace => (None, clamp(&format!("{key}_{collection}"))),
+            Layout::Schema => (Some(clamp(&key)), clamp(&collection)),
+            Layout::Shared => (Some("rustypalace".to_owned()), "records".to_owned()),
+        };
+        let table = match &schema {
+            Some(s) => format!("{}.{}", quote_ident(s), quote_ident(&name)),
+            None => quote_ident(&name),
+        };
+        let scope = match settings.layout {
+            Layout::Shared => format!(
+                "palace = {} AND collection = {}",
+                quote_literal(&key),
+                quote_literal(&settings.collection)
+            ),
+            _ => "TRUE".to_owned(),
+        };
+        let index_base = match settings.layout {
+            Layout::Shared => format!("records_{key}_{collection}"),
+            _ => name,
+        };
+        Ok(Self {
+            pool: crate::pg::pool(settings, &key)?,
+            settings: settings.clone(),
+            palace_key: key,
+            table,
+            schema,
+            index_base,
+            scope,
+            dimension: Mutex::new(None),
+            indexes: Mutex::new(None),
+            version: Mutex::new(None),
+        })
+    }
+
+    pub async fn conn(&self) -> Result<Object> {
+        self.pool.get().await.map_err(pg::explain)
+    }
+
+    /// The setup this configuration needs: a name, a digest and the statements.
+    fn setup_parts(&self) -> Vec<(&'static str, String, String)> {
+        let mut parts = vec![("side tables", format!("{SCHEMA_SQL}{STATE_SQL}"))];
+        if self.settings.layout == Layout::Shared {
+            parts.push(("shared table", SHARED_SQL.to_owned()));
+        }
+        if self.settings.rls {
+            let policies = SIDE_TABLES.iter().chain(&["records"]).map(|table| {
+                format!(
+                    "ALTER TABLE rustypalace.{table} ENABLE ROW LEVEL SECURITY;
+                     ALTER TABLE rustypalace.{table} FORCE ROW LEVEL SECURITY;
+                     DROP POLICY IF EXISTS palace_scope ON rustypalace.{table};
+                     CREATE POLICY palace_scope ON rustypalace.{table}
+                         USING (palace = current_setting('rustypalace.palace', true))
+                         WITH CHECK (palace = current_setting('rustypalace.palace', true));"
+                )
+            });
+            parts.push(("row security", policies.collect()));
+        }
+        parts.into_iter().map(|(name, sql)| (name, sha256_hex(sql.as_bytes()), sql)).collect()
+    }
+
+    async fn setup_state(client: &impl GenericClient) -> Result<HashMap<String, String>> {
+        let sql = "SELECT to_regclass('rustypalace.setup') IS NOT NULL";
+        if !client.query_one(sql, &[]).await?.get::<_, bool>(0) {
+            return Ok(HashMap::new());
+        }
+        let rows = client.query("SELECT part, digest FROM rustypalace.setup", &[]).await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    /// Creates the extension, side tables and policies. Safe to run from many processes at once.
+    ///
+    /// A finished setup is left alone: even `CREATE INDEX IF NOT EXISTS` locks the table before
+    /// it looks, which would stall writers and can deadlock with a concurrent index build.
+    pub async fn init(&self) -> Result<()> {
+        let parts = self.setup_parts();
+        let mut conn = self.conn().await?;
+        let ready = Self::setup_state(&conn).await?;
+        if parts.iter().all(|(part, digest, _)| ready.get(*part) == Some(digest)) {
+            return Ok(());
+        }
+        let tx = conn.transaction().await?;
+        tx.execute("SELECT pg_advisory_xact_lock($1, 0)", &[&LOCK_CLASS]).await?;
+        let found =
+            tx.query_opt("SELECT 1 FROM pg_extension WHERE extname = 'vector'", &[]).await?;
+        if found.is_none() {
+            tx.batch_execute("CREATE EXTENSION vector").await.context(
+                "the pgvector extension is missing. Install it on the server, then have a \
+                 database owner run CREATE EXTENSION vector",
+            )?;
+        }
+        // Another process may have finished while this one waited for the lock.
+        let ready = Self::setup_state(&tx).await?;
+        for (part, digest, sql) in &parts {
+            if ready.get(*part) == Some(digest) {
+                continue;
+            }
+            tx.batch_execute(sql).await.with_context(|| format!("cannot set up {part}"))?;
+            tx.execute(
+                "INSERT INTO rustypalace.setup VALUES ($1, $2)
+                 ON CONFLICT (part) DO UPDATE SET digest = EXCLUDED.digest",
+                &[part, digest],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn vector_version(&self) -> Result<(u32, u32)> {
+        if let Some(v) = *self.version.lock().unwrap() {
+            return Ok(v);
+        }
+        let sql = "SELECT extversion FROM pg_extension WHERE extname = 'vector'";
+        let row = self.conn().await?.query_opt(sql, &[]).await?;
+        let text: String = row.context("the pgvector extension is not installed")?.get(0);
+        let mut parts = text.split('.').map(|p| p.parse().unwrap_or(0));
+        let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        *self.version.lock().unwrap() = Some(version);
+        Ok(version)
+    }
+
+    pub async fn exists(&self) -> Result<bool> {
+        let row = self.conn().await?;
+        Ok(row.query_one("SELECT to_regclass($1) IS NOT NULL", &[&self.table]).await?.get(0))
+    }
+
+    /// Vector size of this collection, or `None` before the first write.
+    pub async fn dimension(&self) -> Result<Option<usize>> {
+        if let Some(d) = *self.dimension.lock().unwrap() {
+            return Ok(Some(d));
+        }
+        if !self.exists().await? {
+            return Ok(None);
+        }
+        let conn = self.conn().await?;
+        let found: Option<i32> = if self.settings.layout == Layout::Shared {
+            let sql = format!(
+                "SELECT vector_dims(embedding) FROM {} WHERE {} AND embedding IS NOT NULL LIMIT 1",
+                self.table, self.scope
+            );
+            conn.query_opt(&sql, &[]).await?.map(|r| r.get(0))
+        } else {
+            let sql = "SELECT atttypmod FROM pg_attribute \
+                       WHERE attrelid = to_regclass($1) AND attname = 'embedding'";
+            let row = conn.query_opt(sql, &[&self.table]).await?;
+            row.map(|r| r.get::<_, i32>(0)).filter(|d| *d > 0)
+        };
+        let found = found.map(|d| d as usize);
+        *self.dimension.lock().unwrap() = found;
+        Ok(found)
+    }
+
+    /// Drops cached facts about the table, for use after something else changed the database.
+    pub fn forget(&self) {
+        *self.dimension.lock().unwrap() = None;
+        *self.indexes.lock().unwrap() = None;
+        *self.version.lock().unwrap() = None;
+    }
+
+    /// Refuses vectors from another model: distances between two models mean nothing.
+    pub async fn check_model(&self, model: &str, dimension: usize, record: bool) -> Result<()> {
+        if let Some(have) = self.dimension().await?
+            && have != dimension
+        {
+            bail!("this palace holds {have}-dimension vectors, but {model} makes {dimension}");
+        }
+        let conn = self.conn().await?;
+        let args: [&(dyn tokio_postgres::types::ToSql + Sync); 2] =
+            [&self.palace_key, &self.settings.collection];
+        if record {
+            conn.execute(
+                "INSERT INTO rustypalace.embedders VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+                &[args[0], args[1], &model, &(dimension as i32)],
+            )
+            .await?;
+        }
+        let sql = "SELECT model FROM rustypalace.embedders WHERE palace = $1 AND collection = $2";
+        if let Some(row) = conn.query_opt(sql, &args).await? {
+            let have: String = row.get(0);
+            if have != model {
+                bail!("this palace was filed with {have}, not {model}; use the same embedder");
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_table(&self, dimension: usize) -> Result<()> {
+        if self.settings.layout == Layout::Shared || self.exists().await? {
+            return Ok(());
+        }
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+        let lock = lock_id(&self.table);
+        tx.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&LOCK_CLASS, &lock]).await?;
+        if let Some(schema) = &self.schema {
+            tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {}", quote_ident(schema)))
+                .await?;
+        }
+        let index = quote_ident(&clamp(&format!("{}_metadata_idx", self.index_base)));
+        tx.batch_execute(&format!(
+            "CREATE TABLE IF NOT EXISTS {table} (id text PRIMARY KEY,
+                 document text NOT NULL DEFAULT '', metadata jsonb NOT NULL DEFAULT '{{}}',
+                 embedding vector({dimension}), updated_at timestamptz);
+             CREATE INDEX IF NOT EXISTS {index} ON {table} USING gin (metadata jsonb_path_ops);",
+            table = self.table
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ writes
+
+    /// Inserts or replaces drawers in one statement, after deleting the rows `replace` names.
+    /// Everything commits together, so a reader never sees half of a re-mined file.
+    pub async fn upsert(
+        &self,
+        model: &str,
+        rows: &[NewDrawer],
+        vectors: Vec<Vec<f32>>,
+        replace: Replace,
+    ) -> Result<()> {
+        if rows.len() != vectors.len() {
+            bail!("got {} vectors for {} drawers", vectors.len(), rows.len());
+        }
+        if let Some(first) = vectors.first() {
+            if vectors.iter().any(|v| v.len() != first.len()) {
+                bail!("the embedder returned vectors of different sizes");
+            }
+            self.check_model(model, first.len(), true).await?;
+            self.ensure_table(first.len()).await?;
+        } else if !self.exists().await? {
+            return Ok(());
+        }
+        let mut last: HashMap<&str, usize> = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            if row.id.contains('\0') {
+                bail!("a drawer id cannot contain a null byte");
+            }
+            last.insert(&row.id, i);
+        }
+        let (mut ids, mut docs, mut metas, mut vecs) = (vec![], vec![], vec![], vec![]);
+        for (i, (row, vector)) in rows.iter().zip(vectors).enumerate() {
+            if last[row.id.as_str()] != i {
+                continue;
+            }
+            let (doc, meta) = text::encode_record(&row.document, &row.metadata)?;
+            ids.push(row.id.clone());
+            docs.push(doc);
+            metas.push(meta);
+            vecs.push(Vector::from(vector));
+        }
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+        let mut p = Params::default();
+        let doomed = match replace {
+            Replace::Nothing => None,
+            Replace::Matching(filter) => Some(to_sql(&filter, &mut p)?),
+            Replace::Ids(ids) => Some(format!("id = ANY({})", p.push(ids))),
+        };
+        if let Some(doomed) = doomed {
+            let sql = format!("DELETE FROM {} WHERE {} AND {doomed}", self.table, self.scope);
+            tx.execute(&sql, &p.refs()).await?;
+        }
+        let (columns, values, conflict) = match self.settings.layout {
+            Layout::Shared => (
+                "palace, collection, ",
+                format!(
+                    "{}, {}, ",
+                    quote_literal(&self.palace_key),
+                    quote_literal(&self.settings.collection)
+                ),
+                "palace, collection, id",
+            ),
+            _ => ("", String::new(), "id"),
+        };
+        let sql = format!(
+            "INSERT INTO {} ({columns}id, document, metadata, embedding, updated_at)
+             SELECT {values}i, d, m, e, now()
+             FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::vector[]) AS r(i, d, m, e)
+             ON CONFLICT ({conflict}) DO UPDATE SET document = EXCLUDED.document,
+                 metadata = EXCLUDED.metadata, embedding = EXCLUDED.embedding,
+                 updated_at = EXCLUDED.updated_at",
+            self.table
+        );
+        if !ids.is_empty() {
+            tx.execute(&sql, &[&ids, &docs, &metas, &vecs]).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Changes metadata only, keeping text and vectors.
+    pub async fn set_metadata(&self, drawers: &[Drawer]) -> Result<()> {
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+        let sql = format!(
+            "UPDATE {} SET metadata = $2, updated_at = now() WHERE {} AND id = $1",
+            self.table, self.scope
+        );
+        for d in drawers {
+            let (_, meta) = text::encode_record(&d.document, &d.metadata)?;
+            tx.execute(&sql, &[&d.id, &meta]).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn delete(&self, ids: &[String]) -> Result<u64> {
+        if ids.is_empty() || !self.exists().await? {
+            return Ok(0);
+        }
+        let sql = format!("DELETE FROM {} WHERE {} AND id = ANY($1)", self.table, self.scope);
+        Ok(self.conn().await?.execute(&sql, &[&ids]).await?)
+    }
+
+    pub async fn save_revision(&self, drawer_id: &str, document: &str, meta: &Value) -> Result<()> {
+        let document = document.replace('\0', "\u{FFFD}");
+        let sql =
+            "INSERT INTO rustypalace.revisions (palace, collection, drawer_id, document, metadata)
+                   VALUES ($1, $2, $3, $4, $5)";
+        let conn = self.conn().await?;
+        let c = &self.settings.collection;
+        conn.execute(sql, &[&self.palace_key, c, &drawer_id, &document, meta]).await?;
+        Ok(())
+    }
+
+    pub async fn drop_revisions(&self, ids: &[String]) -> Result<u64> {
+        let sql = "DELETE FROM rustypalace.revisions
+                   WHERE palace = $1 AND collection = $2 AND drawer_id = ANY($3)";
+        let conn = self.conn().await?;
+        Ok(conn.execute(sql, &[&self.palace_key, &self.settings.collection, &ids]).await?)
+    }
+
+    // ------------------------------------------------------------ reads
+
+    fn row(row: &Row) -> Drawer {
+        let (document, metadata) = text::decode_record(row.get(1), row.get(2));
+        Drawer { id: row.get(0), document, metadata, distance: row.get(3) }
+    }
+
+    fn where_sql(&self, query: &Query, params: &mut Params) -> Result<String> {
+        let mut sql = format!("{} AND {NOT_BOOKKEEPING}", self.scope);
+        if let Some(filter) = &query.filter {
+            sql += &format!(" AND {}", to_sql(filter, params)?);
+        }
+        for (bound, op) in [(query.since, ">="), (query.before, "<")] {
+            if let Some(at) = bound {
+                let p = params.push(at);
+                sql += &format!(" AND rustypalace.instant(metadata->>'filed_at') {op} {p}");
+            }
+        }
+        Ok(sql)
+    }
+
+    pub async fn get(&self, ids: &[String]) -> Result<Vec<Drawer>> {
+        if !self.exists().await? {
+            return Ok(vec![]);
+        }
+        let sql = format!(
+            "SELECT id, document, metadata, NULL::float8 FROM {} WHERE {} AND id = ANY($1)",
+            self.table, self.scope
+        );
+        let rows = self.conn().await?.query(&sql, &[&ids]).await?;
+        Ok(rows.iter().map(Self::row).collect())
+    }
+
+    /// Rows for an id: the row itself, or all chunks of the entry the id names, in order.
+    pub async fn resolve(&self, id: &str) -> Result<Vec<Drawer>> {
+        let rows = self.get(&[id.to_owned()]).await?;
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+        let filter = json!({"$or": [{"parent_drawer_id": id}, {"parent_entry_id": id}]});
+        let mut rows = self.list(&Query::filter(filter), None, 0, false).await?;
+        rows.sort_by_key(Drawer::chunk_index);
+        Ok(rows)
+    }
+
+    pub async fn list(
+        &self,
+        query: &Query,
+        limit: Option<i64>,
+        offset: i64,
+        recent: bool,
+    ) -> Result<Vec<Drawer>> {
+        if !self.exists().await? {
+            return Ok(vec![]);
+        }
+        let mut p = Params::default();
+        let filter = self.where_sql(query, &mut p)?;
+        let order = match recent {
+            true => "rustypalace.instant(metadata->>'filed_at') DESC NULLS LAST, id",
+            false => "id",
+        };
+        let mut sql = format!(
+            "SELECT id, document, metadata, NULL::float8 FROM {} WHERE {filter} ORDER BY {order}",
+            self.table
+        );
+        if let Some(limit) = limit {
+            sql += &format!(" LIMIT {}", p.push(limit));
+        }
+        sql += &format!(" OFFSET {}", p.push(offset));
+        let rows = self.conn().await?.query(&sql, &p.refs()).await?;
+        Ok(rows.iter().map(Self::row).collect())
+    }
+
+    pub async fn count(&self, query: &Query) -> Result<i64> {
+        if !self.exists().await? {
+            return Ok(0);
+        }
+        let mut p = Params::default();
+        let filter = self.where_sql(query, &mut p)?;
+        let sql = format!("SELECT count(*) FROM {} WHERE {filter}", self.table);
+        Ok(self.conn().await?.query_one(&sql, &p.refs()).await?.get(0))
+    }
+
+    /// Drawer counts by wing and room, counted by the server.
+    pub async fn taxonomy(&self) -> Result<BTreeMap<String, BTreeMap<String, i64>>> {
+        let mut out: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+        for row in self.group(&["wing", "room"], None).await? {
+            *out.entry(row.0[0].clone()).or_default().entry(row.0[1].clone()).or_default() += row.1;
+        }
+        Ok(out)
+    }
+
+    /// Counts drawers for each combination of the metadata `fields`. Missing values are "unknown".
+    pub async fn group(
+        &self,
+        fields: &[&str],
+        filter: Option<Value>,
+    ) -> Result<Vec<(Vec<String>, i64)>> {
+        if !self.exists().await? {
+            return Ok(vec![]);
+        }
+        let mut p = Params::default();
+        let filter = self.where_sql(&Query { filter, ..Query::default() }, &mut p)?;
+        let columns: Vec<String> = fields
+            .iter()
+            .map(|f| format!("COALESCE(NULLIF(metadata->>{}, ''), 'unknown')", quote_literal(f)))
+            .collect();
+        let positions: Vec<String> = (1..=fields.len()).map(|i| i.to_string()).collect();
+        let sql = format!(
+            "SELECT {}, count(*) FROM {} WHERE {filter} GROUP BY {pos} ORDER BY {pos}",
+            columns.join(", "),
+            self.table,
+            pos = positions.join(", ")
+        );
+        let rows = self.conn().await?.query(&sql, &p.refs()).await?;
+        let n = fields.len();
+        Ok(rows.iter().map(|r| ((0..n).map(|i| r.get(i)).collect(), r.get(n))).collect())
+    }
+
+    // ------------------------------------------------------------ vector search
+
+    /// Embedding expression for this layout. The shared table's column has no fixed size.
+    fn vector_expr(&self, dim: usize) -> String {
+        match self.settings.layout {
+            Layout::Shared => format!("(embedding::vector({dim}))"),
+            _ => "embedding".to_owned(),
+        }
+    }
+
+    fn index_expr(&self, precision: Precision, dim: usize) -> String {
+        let column = self.vector_expr(dim);
+        match precision {
+            Precision::Full => column,
+            Precision::Half => format!("(embedding::halfvec({dim}))"),
+            Precision::Binary => format!("(binary_quantize({column})::bit({dim}))"),
+        }
+    }
+
+    /// Nearest drawers by cosine distance. Uses a vector index when there is one, and falls back
+    /// to comparing every matching row when the index scan comes back short of `limit`.
+    pub async fn nearest(&self, vector: &[f32], limit: i64, query: &Query) -> Result<Vec<Drawer>> {
+        let Some(dim) = self.dimension().await? else {
+            return Ok(vec![]);
+        };
+        if dim != vector.len() {
+            bail!("this palace holds {dim}-dimension vectors, but the query has {}", vector.len());
+        }
+        if !self.settings.exact {
+            let index = self.vector_indexes().await?.into_iter().find(|i| i.valid);
+            if let Some(index) = index {
+                let rows = self.scan(vector, limit, query, Some(&index), dim).await?;
+                if rows.len() as i64 >= limit {
+                    return Ok(rows);
+                }
+            }
+        }
+        self.scan(vector, limit, query, None, dim).await
+    }
+
+    async fn scan(
+        &self,
+        vector: &[f32],
+        limit: i64,
+        query: &Query,
+        index: Option<&VectorIndex>,
+        dim: usize,
+    ) -> Result<Vec<Drawer>> {
+        let mut p = Params::default();
+        let q = p.push(Vector::from(vector.to_vec()));
+        let filter = self.where_sql(query, &mut p)?;
+        let column = self.vector_expr(dim);
+        // Lossy indexes choose extra candidates, which the outer query orders by true distance.
+        let (order, fetch) = match index.map(|i| i.precision) {
+            None | Some(Precision::Full) => (format!("{column} <=> {q}::vector"), limit),
+            Some(Precision::Half) => {
+                let expr = self.index_expr(Precision::Half, dim);
+                (format!("{expr} <=> {q}::vector::halfvec({dim})"), limit * 2)
+            }
+            Some(Precision::Binary) => {
+                let expr = self.index_expr(Precision::Binary, dim);
+                let order = format!("{expr} <~> binary_quantize({q}::vector)::bit({dim})");
+                (order, (limit * 20).clamp(200, 1000).max(limit))
+            }
+        };
+        let (fetch_p, limit_p) = (p.push(fetch), p.push(limit));
+        let sql = format!(
+            "SELECT id, document, metadata, distance FROM (
+                 SELECT id, document, metadata, {column} <=> {q}::vector AS distance FROM {}
+                 WHERE {filter} AND embedding IS NOT NULL ORDER BY {order} LIMIT {fetch_p}
+             ) AS candidates ORDER BY distance, id LIMIT {limit_p}",
+            self.table
+        );
+        let iterative = self.vector_version().await? >= (0, 8);
+        let mut conn = self.conn().await?;
+        let tx = conn.build_transaction().read_only(true).start().await?;
+        let mut options = String::new();
+        match index {
+            None => options += "SET LOCAL enable_indexscan = off;",
+            Some(i) if i.kind == IndexKind::Hnsw => {
+                let ef = (self.settings.ef_search as i64).max(fetch).clamp(1, 1000);
+                options += &format!("SET LOCAL hnsw.ef_search = {ef};");
+                if iterative {
+                    options += "SET LOCAL hnsw.iterative_scan = strict_order;";
+                }
+            }
+            Some(i) => {
+                let root = f64::from(i.lists.unwrap_or(100)).sqrt().ceil() as u32;
+                let probes = self.settings.probes.unwrap_or(root).clamp(1, 32_768);
+                options += &format!("SET LOCAL ivfflat.probes = {probes};");
+                if iterative {
+                    options += "SET LOCAL ivfflat.iterative_scan = relaxed_order;";
+                }
+            }
+        }
+        // pgvector registers its settings when its library loads, which this first call forces.
+        tx.execute("SELECT '[1]'::vector", &[]).await?;
+        tx.batch_execute(&options).await?;
+        let rows = tx.query(&sql, &p.refs()).await?;
+        tx.commit().await?;
+        // A zero vector has no direction, so its distance is NaN. Treat it as unrelated.
+        let mut found: Vec<Drawer> = rows.iter().map(Self::row).collect();
+        for d in &mut found {
+            d.distance = d.distance.map(|v| if v.is_nan() { 1.0 } else { v });
+        }
+        Ok(found)
+    }
+
+    // ------------------------------------------------------------ lexical search
+
+    /// Drawers sharing words with `words`. Rows carry a distance when `vector` is given.
+    /// The order is rough; callers re-rank with BM25.
+    pub async fn lexical(
+        &self,
+        words: &str,
+        vector: Option<&[f32]>,
+        limit: i64,
+        query: &Query,
+    ) -> Result<Vec<Drawer>> {
+        let mut tokens = text::tokenize(words);
+        tokens.sort();
+        tokens.dedup();
+        let useful: Vec<String> =
+            tokens.iter().filter(|t| !STOP_WORDS.contains(&t.as_str())).cloned().collect();
+        let tokens = if useful.is_empty() { tokens } else { useful };
+        if tokens.is_empty() || !self.exists().await? {
+            return Ok(vec![]);
+        }
+        let dim = match vector {
+            Some(v) => self.dimension().await?.filter(|d| *d == v.len()),
+            None => None,
+        };
+        let mut p = Params::default();
+        let distance = match (vector, dim) {
+            (Some(v), Some(dim)) => {
+                let q = p.push(Vector::from(v.to_vec()));
+                format!("{} <=> {q}::vector", self.vector_expr(dim))
+            }
+            _ => "NULL::float8".to_owned(),
+        };
+        let filter = self.where_sql(query, &mut p)?;
+        let trigram = match self.settings.lexical {
+            Lexical::Trgm => true,
+            Lexical::Fts => false,
+            // PostgreSQL's parser does not split Chinese or Japanese text into words.
+            Lexical::Auto => words.chars().any(text::is_cjk),
+        };
+        let (matches, rank) = if trigram {
+            let escape = |t: &String| {
+                format!("%{}%", t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
+            };
+            let a = p.push(tokens.iter().map(escape).collect::<Vec<_>>());
+            (
+                format!("document ILIKE ANY({a}::text[])"),
+                format!("(SELECT count(*) FROM unnest({a}::text[]) t WHERE document ILIKE t)"),
+            )
+        } else {
+            let list: Vec<String> = tokens.iter().map(|t| format!("'{t}'")).collect();
+            let q = p.push(list.join(" | "));
+            (
+                format!("{FTS_VECTOR} @@ to_tsquery('simple', {q}::text)"),
+                format!("ts_rank_cd({FTS_VECTOR}, to_tsquery('simple', {q}::text), 1)"),
+            )
+        };
+        let n = p.push(limit);
+        let sql = format!(
+            "SELECT id, document, metadata, {distance} FROM {}
+             WHERE {filter} AND {matches} ORDER BY {rank} DESC, id LIMIT {n}",
+            self.table
+        );
+        let rows = self.conn().await?.query(&sql, &p.refs()).await?;
+        let mut found: Vec<Drawer> = rows.iter().map(Self::row).collect();
+        for d in &mut found {
+            d.distance = d.distance.filter(|v| !v.is_nan());
+        }
+        Ok(found)
+    }
+
+    // ------------------------------------------------------------ indexes
+
+    pub async fn vector_indexes(&self) -> Result<Vec<VectorIndex>> {
+        if let Some(c) = &*self.indexes.lock().unwrap()
+            && c.at.elapsed() < Duration::from_secs(30)
+        {
+            return Ok(c.value.clone());
+        }
+        let mut found = Vec::new();
+        for (name, definition, valid) in self.index_rows().await? {
+            let kind = match &definition {
+                d if d.contains("USING hnsw") => IndexKind::Hnsw,
+                d if d.contains("USING ivfflat") => IndexKind::Ivfflat,
+                _ => continue,
+            };
+            let precision = match &definition {
+                d if d.contains("binary_quantize") => Precision::Binary,
+                d if d.contains("halfvec") => Precision::Half,
+                d if d.contains("vector_cosine_ops") => Precision::Full,
+                _ => continue, // Built for another distance.
+            };
+            let lists = definition.split("lists='").nth(1).or(definition.split("lists=").nth(1));
+            let lists = lists.and_then(|s| {
+                s.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+            });
+            found.push(VectorIndex { name, kind, precision, lists, valid });
+        }
+        let cached = Cached { at: Instant::now(), value: found.clone() };
+        *self.indexes.lock().unwrap() = Some(cached);
+        Ok(found)
+    }
+
+    /// Name, definition and validity of each index that serves this palace.
+    pub async fn index_rows(&self) -> Result<Vec<(String, String, bool)>> {
+        let sql = "SELECT c.relname::text, pg_get_indexdef(i.indexrelid), i.indisvalid,
+                       pg_get_expr(i.indpred, i.indrelid)
+                   FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                   WHERE i.indrelid = to_regclass($1) ORDER BY 1";
+        let rows = self.conn().await?.query(sql, &[&self.table]).await?;
+        let shared = self.settings.layout == Layout::Shared;
+        let (palace, collection) =
+            (quote_literal(&self.palace_key), quote_literal(&self.settings.collection));
+        Ok(rows
+            .iter()
+            .filter(|r| {
+                let predicate: Option<String> = r.get(3);
+                !shared
+                    || predicate.is_none_or(|p| {
+                        p.contains(&format!("{palace}::")) && p.contains(&format!("{collection}::"))
+                    })
+            })
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect())
+    }
+
+    /// Takes the palace's mining lock. It is held until the returned connection is dropped.
+    pub async fn mining_lock(&self) -> Result<Option<deadpool_postgres::ClientWrapper>> {
+        let conn = Object::take(self.conn().await?);
+        let lock = lock_id(&format!("mine:{}", self.palace_key));
+        let sql = "SELECT pg_try_advisory_lock($1, $2)";
+        let locked: bool = conn.query_one(sql, &[&LOCK_CLASS, &lock]).await?.get(0);
+        Ok(locked.then_some(conn))
+    }
+
+    fn index_name(&self, suffix: &str) -> String {
+        clamp(&format!("{}_{suffix}_idx", self.index_base))
+    }
+
+    /// Takes the lock Python MemPalace also takes for index builds. The connection leaves the
+    /// pool: if the caller is cancelled it closes, which frees the lock.
+    async fn index_lock(&self) -> Result<(deadpool_postgres::ClientWrapper, i32)> {
+        let conn = Object::take(self.conn().await?);
+        let lock = lock_id(self.table.trim_matches('"'));
+        let sql = "SELECT pg_try_advisory_lock($1, $2)";
+        while !conn.query_one(sql, &[&LOCK_CLASS, &lock]).await?.get::<_, bool>(0) {
+            if self.settings.layout != Layout::Shared {
+                bail!("another process is building an index on this palace");
+            }
+            // The other build may belong to another palace, so wait for it. Waiting inside
+            // PostgreSQL would hold a snapshot, and the other build waits for old snapshots.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok((conn, lock))
+    }
+
+    /// Runs index DDL while holding the index lock.
+    async fn build(&self, name: &str, create: &str) -> Result<()> {
+        let (conn, lock) = self.index_lock().await?;
+        let result = async {
+            // A cancelled concurrent build leaves an invalid index behind under the same name.
+            let qualified = match &self.schema {
+                Some(s) => format!("{}.{}", quote_ident(s), quote_ident(name)),
+                None => quote_ident(name),
+            };
+            let sql = "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)";
+            match conn.query_opt(sql, &[&qualified]).await?.map(|r| r.get::<_, bool>(0)) {
+                Some(true) => return Ok(()),
+                Some(false) => conn.batch_execute(&format!("DROP INDEX {qualified}")).await?,
+                None => {}
+            }
+            conn.batch_execute(create).await?;
+            conn.batch_execute(&format!("ANALYZE {}", self.table)).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        conn.execute("SELECT pg_advisory_unlock($1, $2)", &[&LOCK_CLASS, &lock]).await?;
+        *self.indexes.lock().unwrap() = None;
+        result
+    }
+
+    /// Builds a vector index without blocking writes. Returns its name.
+    pub async fn create_vector_index(&self, o: &IndexOptions) -> Result<String> {
+        let Some(dim) = self.dimension().await? else {
+            bail!("this palace is empty; file or mine something before building an index");
+        };
+        let max = match o.precision {
+            Precision::Full => 2_000,
+            Precision::Half => 4_000,
+            Precision::Binary => 64_000,
+        };
+        if dim > max {
+            bail!(
+                "a {:?} index holds up to {max} dimensions, but this palace has {dim}",
+                o.precision
+            );
+        }
+        if o.precision != Precision::Full && self.vector_version().await? < (0, 7) {
+            bail!("half and binary indexes need pgvector 0.7 or later");
+        }
+        let ops = match o.precision {
+            Precision::Full => "vector_cosine_ops",
+            Precision::Half => "halfvec_cosine_ops",
+            Precision::Binary => "bit_hamming_ops",
+        };
+        let (method, with) = match o.kind {
+            IndexKind::Hnsw => {
+                ("hnsw", format!("m = {}, ef_construction = {}", o.m, o.ef_construction))
+            }
+            IndexKind::Ivfflat => {
+                let rows = self.count(&Query::default()).await? as f64;
+                let auto = if rows > 1e6 { rows.sqrt() } else { rows / 1000.0 };
+                let lists = o.lists.unwrap_or((auto as u32).max(10)).clamp(1, 32_768);
+                ("ivfflat", format!("lists = {lists}"))
+            }
+        };
+        let precision = format!("{:?}", o.precision).to_lowercase();
+        let name = self.index_name(&format!("{method}_{precision}"));
+        let partial = match self.settings.layout {
+            Layout::Shared => format!(" WHERE {}", self.scope),
+            _ => String::new(),
+        };
+        let sql = format!(
+            "CREATE INDEX CONCURRENTLY {} ON {} USING {method} ({} {ops}) WITH ({with}){partial}",
+            quote_ident(&name),
+            self.table,
+            self.index_expr(o.precision, dim)
+        );
+        self.build(&name, &sql).await?;
+        Ok(name)
+    }
+
+    pub async fn create_lexical_index(&self, trigram: bool) -> Result<String> {
+        if !self.exists().await? {
+            bail!("this palace is empty; file or mine something before building an index");
+        }
+        let (suffix, expr) = if trigram {
+            let sql = "CREATE EXTENSION IF NOT EXISTS pg_trgm";
+            self.conn().await?.batch_execute(sql).await.context("pg_trgm is not available")?;
+            ("trgm", "document gin_trgm_ops".to_owned())
+        } else {
+            ("fts", format!("({FTS_VECTOR})"))
+        };
+        // Lexical and metadata indexes on the shared table serve every palace in it.
+        let name = match self.settings.layout {
+            Layout::Shared => format!("records_{suffix}_idx"),
+            _ => self.index_name(suffix),
+        };
+        let sql = format!(
+            "CREATE INDEX CONCURRENTLY {} ON {} USING gin ({expr})",
+            quote_ident(&name),
+            self.table
+        );
+        self.build(&name, &sql).await?;
+        Ok(name)
+    }
+
+    pub async fn drop_vector_indexes(&self) -> Result<Vec<String>> {
+        *self.indexes.lock().unwrap() = None;
+        let names: Vec<String> = self.vector_indexes().await?.into_iter().map(|i| i.name).collect();
+        if names.is_empty() {
+            return Ok(names);
+        }
+        // Dropping the connection at the end frees the lock.
+        let (conn, _) = self.index_lock().await?;
+        for name in &names {
+            let name = match &self.schema {
+                Some(s) => format!("{}.{}", quote_ident(s), quote_ident(name)),
+                None => quote_ident(name),
+            };
+            let sql = format!("DROP INDEX CONCURRENTLY IF EXISTS {name}");
+            conn.batch_execute(&sql).await?;
+        }
+        *self.indexes.lock().unwrap() = None;
+        Ok(names)
+    }
+
+    pub async fn describe(&self) -> Result<Value> {
+        let conn = self.conn().await?;
+        let server: String = conn.query_one("SHOW server_version", &[]).await?.get(0);
+        let sql = "SELECT name::text, installed_version::text FROM pg_available_extensions
+                   WHERE name IN ('vector', 'pg_trgm') ORDER BY 1";
+        let extensions: Map<String, Value> = conn
+            .query(sql, &[])
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get::<_, Option<String>>(1).into()))
+            .collect();
+        let size: Option<i64> = conn
+            .query_one("SELECT pg_total_relation_size(to_regclass($1))", &[&self.table])
+            .await?
+            .get(0);
+        drop(conn);
+        self.forget();
+        let indexes: Vec<Value> = self
+            .index_rows()
+            .await?
+            .into_iter()
+            .map(|(name, definition, valid)| {
+                json!({"name": name, "definition": definition, "valid": valid})
+            })
+            .collect();
+        Ok(json!({
+            "server_version": server,
+            "extensions": extensions,
+            "layout": format!("{:?}", self.settings.layout),
+            "table": self.table,
+            "palace_key": self.palace_key,
+            "dimension": self.dimension().await?,
+            "drawers": self.count(&Query::default()).await?,
+            "table_bytes": size,
+            "indexes": indexes,
+            "row_level_security": self.settings.rls,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_names_fit_postgres() {
+        let long = "a".repeat(200);
+        assert_eq!(clamp(&long).len(), 63);
+        assert_eq!(slug(&long, "x").len(), 48);
+        assert_eq!(slug("--", "x"), "x");
+    }
+
+    #[test]
+    fn shared_names_fold_separators() {
+        for v in ["atk-fleet", "ATK fleet", "atk__fleet", " atk.fleet/"] {
+            assert_eq!(shared_slug(v).unwrap(), "atk_fleet");
+        }
+        assert!(shared_slug("日本").is_err());
+        assert!(shared_slug("a\";--").is_err());
+    }
+}

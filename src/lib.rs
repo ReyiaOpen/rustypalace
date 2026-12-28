@@ -1,0 +1,15 @@
+//! RustyPalace: a Rust port of the MemPalace memory system on PostgreSQL and pgvector.
+
+pub mod config;
+pub mod embed;
+pub mod filter;
+pub mod graph;
+pub mod http;
+pub mod kg;
+pub mod logstream;
+pub mod mcp;
+pub mod miner;
+pub mod palace;
+pub mod pg;
+pub mod store;
+pub mod text;

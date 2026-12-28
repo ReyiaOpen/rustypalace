@@ -1,0 +1,367 @@
+//! Temporal knowledge graph: facts with a start and an end.
+
+use anyhow::{Result, bail};
+use deadpool_postgres::Transaction;
+use serde_json::{Value, json};
+use tokio_postgres::Row;
+
+use crate::store::Store;
+use crate::text::{
+    entity_id, now_iso, now_z, predicate_key, temporal_end, temporal_start, triple_id,
+};
+
+/// SQL that turns date-only values into the instant they start or end at.
+const START: &str = "(CASE WHEN length(t.valid_from) = 10 THEN t.valid_from || 'T00:00:00Z' \
+                     ELSE t.valid_from END) COLLATE \"C\"";
+const END: &str = "(CASE WHEN length(t.valid_to) = 10 THEN t.valid_to || 'T23:59:59Z' \
+                   ELSE t.valid_to END) COLLATE \"C\"";
+
+#[derive(Default, Clone)]
+pub struct Provenance {
+    pub closet: Option<String>,
+    pub file: Option<String>,
+    pub drawer: Option<String>,
+}
+
+pub struct Graph<'a> {
+    store: &'a Store,
+}
+
+fn check_order(from: Option<&str>, to: Option<&str>) -> Result<()> {
+    if let (Some(from), Some(to)) = (from, to)
+        && temporal_end(to) < temporal_start(from)
+    {
+        bail!("the end {to} is before the start {from}");
+    }
+    Ok(())
+}
+
+impl<'a> Graph<'a> {
+    pub fn new(store: &'a Store) -> Self {
+        Self { store }
+    }
+
+    fn palace(&self) -> &str {
+        &self.store.palace_key
+    }
+
+    /// Graph writes for one palace run one at a time, so check-then-write steps cannot race.
+    async fn lock(&self, tx: &Transaction<'_>) -> Result<()> {
+        let sql =
+            "SELECT pg_advisory_xact_lock(hashtextextended('rustypalace-kg:' || $1::text, 0))";
+        tx.execute(sql, &[&self.palace()]).await?;
+        Ok(())
+    }
+
+    async fn entity(&self, tx: &Transaction<'_>, name: &str) -> Result<String> {
+        let id = entity_id(name);
+        let sql = "INSERT INTO rustypalace.entities (palace, id, name) VALUES ($1, $2, $3)
+                   ON CONFLICT DO NOTHING";
+        tx.execute(sql, &[&self.palace(), &id, &name]).await?;
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert(
+        &self,
+        tx: &Transaction<'_>,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        source: &Provenance,
+    ) -> Result<String> {
+        let id = triple_id(subject, predicate, object, from, &now_iso());
+        tx.execute(
+            "INSERT INTO rustypalace.triples (palace, id, subject, predicate, object, valid_from,
+                 valid_to, source_closet, source_file, source_drawer_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            &[
+                &self.palace(),
+                &id,
+                &subject,
+                &predicate,
+                &object,
+                &from,
+                &to,
+                &source.closet,
+                &source.file,
+                &source.drawer,
+            ],
+        )
+        .await?;
+        Ok(id)
+    }
+
+    /// Adds a fact. Adding one that is already open fills in its missing details instead.
+    pub async fn add(
+        &self,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        source: &Provenance,
+    ) -> Result<String> {
+        check_order(from, to)?;
+        let predicate = predicate_key(predicate);
+        let mut conn = self.store.conn().await?;
+        let tx = conn.transaction().await?;
+        self.lock(&tx).await?;
+        let (sub, obj) = (self.entity(&tx, subject).await?, self.entity(&tx, object).await?);
+        let existing = if to.is_none() {
+            tx.query_opt(
+                "UPDATE rustypalace.triples SET valid_from = COALESCE(valid_from, $5),
+                     source_closet = COALESCE(source_closet, $6),
+                     source_file = COALESCE(source_file, $7),
+                     source_drawer_id = COALESCE(source_drawer_id, $8)
+                 WHERE palace = $1 AND subject = $2 AND predicate = $3 AND object = $4
+                     AND valid_to IS NULL RETURNING id",
+                &[
+                    &self.palace(),
+                    &sub,
+                    &predicate,
+                    &obj,
+                    &from,
+                    &source.closet,
+                    &source.file,
+                    &source.drawer,
+                ],
+            )
+            .await?
+        } else {
+            tx.query_opt(
+                "SELECT id FROM rustypalace.triples
+                 WHERE palace = $1 AND subject = $2 AND predicate = $3 AND object = $4
+                     AND valid_from IS NOT DISTINCT FROM $5 AND valid_to = $6
+                     AND source_closet IS NOT DISTINCT FROM $7
+                     AND source_file IS NOT DISTINCT FROM $8
+                     AND source_drawer_id IS NOT DISTINCT FROM $9 LIMIT 1",
+                &[
+                    &self.palace(),
+                    &sub,
+                    &predicate,
+                    &obj,
+                    &from,
+                    &to,
+                    &source.closet,
+                    &source.file,
+                    &source.drawer,
+                ],
+            )
+            .await?
+        };
+        let id = match existing {
+            Some(row) => row.get(0),
+            None => self.insert(&tx, &sub, &predicate, &obj, from, to, source).await?,
+        };
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    async fn close(
+        &self,
+        tx: &Transaction<'_>,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+        ended: &str,
+    ) -> Result<u64> {
+        let rows = tx
+            .query(
+                "UPDATE rustypalace.triples SET valid_to = $5
+                 WHERE palace = $1 AND subject = $2 AND predicate = $3 AND object = $4
+                     AND valid_to IS NULL RETURNING valid_from",
+                &[&self.palace(), &subject, &predicate, &object, &ended],
+            )
+            .await?;
+        for row in &rows {
+            check_order(row.get(0), Some(ended))?; // An error rolls the update back.
+        }
+        Ok(rows.len() as u64)
+    }
+
+    /// Ends an open fact. Returns how many facts matched.
+    pub async fn invalidate(&self, s: &str, p: &str, o: &str, ended: &str) -> Result<u64> {
+        let mut conn = self.store.conn().await?;
+        let tx = conn.transaction().await?;
+        self.lock(&tx).await?;
+        let n = self.close(&tx, &entity_id(s), &predicate_key(p), &entity_id(o), ended).await?;
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    /// Ends one fact and starts its replacement at the same instant, in one transaction.
+    pub async fn supersede(
+        &self,
+        subject: &str,
+        predicate: &str,
+        old: &str,
+        new: &str,
+        at: Option<&str>,
+    ) -> Result<String> {
+        if entity_id(old) == entity_id(new) {
+            bail!("the old and new values are the same");
+        }
+        let at = at.map(temporal_start).unwrap_or_else(now_z);
+        let predicate = predicate_key(predicate);
+        let mut conn = self.store.conn().await?;
+        let tx = conn.transaction().await?;
+        self.lock(&tx).await?;
+        let (sub, new) = (self.entity(&tx, subject).await?, self.entity(&tx, new).await?);
+        self.close(&tx, &sub, &predicate, &entity_id(old), &at).await?;
+        let open = tx
+            .query_opt(
+                "SELECT id FROM rustypalace.triples WHERE palace = $1 AND subject = $2
+                     AND predicate = $3 AND object = $4 AND valid_to IS NULL",
+                &[&self.palace(), &sub, &predicate, &new],
+            )
+            .await?;
+        let id = match open {
+            Some(row) => row.get(0),
+            None => {
+                let source = Provenance::default();
+                self.insert(&tx, &sub, &predicate, &new, Some(&at), None, &source).await?
+            }
+        };
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    fn fact(row: &Row) -> Value {
+        let to: Option<String> = row.get("valid_to");
+        json!({
+            "subject": row.get::<_, String>("subject_name"),
+            "predicate": row.get::<_, String>("predicate"),
+            "object": row.get::<_, String>("object_name"),
+            "valid_from": row.get::<_, Option<String>>("valid_from"),
+            "current": to.is_none(),
+            "valid_to": to,
+            "confidence": row.get::<_, f64>("confidence"),
+            "source_closet": row.get::<_, Option<String>>("source_closet"),
+            "source_file": row.get::<_, Option<String>>("source_file"),
+        })
+    }
+
+    const FACTS: &'static str = "SELECT t.*, s.name AS subject_name, o.name AS object_name
+        FROM rustypalace.triples t
+        JOIN rustypalace.entities s ON s.palace = t.palace AND s.id = t.subject
+        JOIN rustypalace.entities o ON o.palace = t.palace AND o.id = t.object
+        WHERE t.palace = $1";
+
+    async fn facts_of(&self, id: &str, as_of: Option<&str>, direction: &str) -> Result<Vec<Value>> {
+        let as_of = as_of.map(temporal_start);
+        let conn = self.store.conn().await?;
+        let mut out = Vec::new();
+        for (name, column) in [("outgoing", "subject"), ("incoming", "object")] {
+            if direction != "both" && direction != name {
+                continue;
+            }
+            let sql = format!(
+                "{} AND t.{column} = $2 AND ($3::text IS NULL OR
+                     ((t.valid_from IS NULL OR {START} <= $3) AND (t.valid_to IS NULL OR {END} > $3)))
+                 ORDER BY t.valid_from NULLS FIRST, t.id",
+                Self::FACTS
+            );
+            for row in conn.query(&sql, &[&self.palace(), &id, &as_of]).await? {
+                let mut fact = Self::fact(&row);
+                fact["direction"] = name.into();
+                out.push(fact);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Entities whose name contains `name` as whole words.
+    async fn candidates(&self, name: &str) -> Result<Vec<(String, String)>> {
+        let id = entity_id(name);
+        if id.chars().count() < 3 {
+            return Ok(vec![]);
+        }
+        let sql = "SELECT id, name FROM rustypalace.entities WHERE palace = $1 AND id <> $2
+                   AND strpos('_' || id || '_', '_' || $2 || '_') > 0 ORDER BY length(id), id LIMIT 5";
+        let rows = self.store.conn().await?.query(sql, &[&self.palace(), &id]).await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    pub async fn query(&self, name: &str, as_of: Option<&str>, direction: &str) -> Result<Value> {
+        let id = entity_id(name);
+        let mut facts = self.facts_of(&id, as_of, direction).await?;
+        let mut out = json!({"entity": name, "as_of": as_of});
+        if facts.is_empty() {
+            let candidates = self.candidates(name).await?;
+            let conn = self.store.conn().await?;
+            let sql = "SELECT 1 FROM rustypalace.entities WHERE palace = $1 AND id = $2";
+            let known = conn.query_opt(sql, &[&self.palace(), &id]).await?.is_some();
+            drop(conn);
+            // One clear match stands in for a name the graph does not have.
+            if let ([(only, full)], false) = (candidates.as_slice(), known) {
+                facts = self.facts_of(only, as_of, direction).await?;
+                out["entity"] = full.as_str().into();
+                out["resolved_from"] = name.into();
+            }
+            if facts.is_empty() && !candidates.is_empty() {
+                let list = candidates.iter().map(|(id, name)| json!({"id": id, "name": name}));
+                out["candidates"] = list.collect();
+            }
+        }
+        let (mut active, mut past, mut future) = (vec![], vec![], vec![]);
+        let now = now_z();
+        for f in &facts {
+            let started = f["valid_from"].as_str().is_none_or(|v| temporal_start(v) <= now);
+            let open = f["valid_to"].as_str().is_none_or(|v| temporal_end(v) > now);
+            match (as_of.is_some() || (started && open), started) {
+                (true, _) => active.push(f.clone()),
+                (false, true) => past.push(f.clone()),
+                (false, false) => future.push(f.clone()),
+            }
+        }
+        out["active_facts"] = active.into();
+        out["historical_facts"] = past.into();
+        out["future_facts"] = future.into();
+        out["count"] = facts.len().into();
+        out["facts"] = facts.into();
+        Ok(out)
+    }
+
+    pub async fn timeline(&self, name: Option<&str>, limit: i64, offset: i64) -> Result<Value> {
+        let id = name.map(entity_id);
+        let filter = "($2::text IS NULL OR t.subject = $2 OR t.object = $2)";
+        let conn = self.store.conn().await?;
+        let sql = format!(
+            "{} AND {filter} ORDER BY {START} NULLS LAST, t.extracted_at, t.id LIMIT $3 OFFSET $4",
+            Self::FACTS
+        );
+        let rows = conn.query(&sql, &[&self.palace(), &id, &limit, &offset]).await?;
+        let sql =
+            format!("SELECT count(*) FROM rustypalace.triples t WHERE t.palace = $1 AND {filter}");
+        let total: i64 = conn.query_one(&sql, &[&self.palace(), &id]).await?.get(0);
+        let facts: Vec<Value> = rows.iter().map(Self::fact).collect();
+        Ok(json!({
+            "entity": name.unwrap_or("all"), "count": facts.len(), "timeline": facts,
+            "total": total, "offset": offset, "limit": limit,
+        }))
+    }
+
+    pub async fn stats(&self) -> Result<Value> {
+        let row = self
+            .store
+            .conn()
+            .await?
+            .query_one(
+                "SELECT (SELECT count(*) FROM rustypalace.entities WHERE palace = $1),
+                     count(*), count(*) FILTER (WHERE valid_to IS NULL),
+                     COALESCE(array_agg(DISTINCT predicate ORDER BY predicate), '{}')
+                 FROM rustypalace.triples WHERE palace = $1",
+                &[&self.palace()],
+            )
+            .await?;
+        let (triples, current): (i64, i64) = (row.get(1), row.get(2));
+        Ok(json!({
+            "entities": row.get::<_, i64>(0), "triples": triples, "current_facts": current,
+            "expired_facts": triples - current,
+            "relationship_types": row.get::<_, Vec<String>>(3),
+        }))
+    }
+}
