@@ -17,14 +17,70 @@ export MEMPALACE_PGVECTOR_DSN=postgresql://palace:palace@localhost/mempalace
 export MEMPALACE_PALACE_PATH=~/.mempalace/palace
 
 cargo install --path .
-rustypalace init
+rustypalace init ~/code/my-project    # find its people, projects and rooms
 rustypalace mine ~/code/my-project
 rustypalace mine ~/.claude/projects --convos --wing chats
 rustypalace search "why did we choose this database"
 ```
 
 The first search or mine downloads the all-MiniLM-L6-v2 model (about 80 MB) and checks its hash.
-After that, text never leaves your machine.
+After that, no text leaves your machine unless you name a language model or embedding server on
+another one.
+
+## What it reads
+
+| Command | Reads |
+| --- | --- |
+| `mine FOLDER` | Code, notes and other text files. Follows `.gitignore` and `mempalace.yaml`. |
+| `mine FOLDER --mode convos` | Chats from Claude Code, Claude.ai, ChatGPT, Codex, Gemini, Slack and others. `--extract general` files decisions, preferences, milestones, problems and emotions in place of whole exchanges. |
+| `mine FOLDER --mode extract` | PDF, Word, PowerPoint, Excel, RTF and EPUB files. |
+| `mine FOLDER --mode media` | Images, audio and video. Needs a model that embeds them; see below. |
+| `sweep FOLDER` | Every message of Claude Code sessions, one drawer each, as a safety net beside mining. |
+| `diary FOLDER` | Daily notes named by date, such as `2026-05-01.md`, one drawer or more for each `## ` entry. |
+| `split FOLDER` | Cuts transcript files that hold several sessions into one file each. |
+
+Files that did not change are skipped. When a chat changes, its earlier text is kept as a revision.
+
+**Setup.** `init FOLDER` finds projects by their manifests and git history, people by their commits
+and by how the text speaks of them, and rooms by folder names. It asks you to confirm (`--yes`
+accepts everything), then writes `mempalace.yaml` and `entities.json` to the project.
+
+**Source code** is cut at functions, classes and other definitions, and each drawer records its
+`language` and `symbols`. This works for the 25 languages with the most developers on GitHub: HTML,
+JavaScript, CSS, Python, TypeScript, Shell, Dockerfile, Java, C++, C, Jupyter Notebook, Makefile,
+Batchfile, PowerShell, PHP, C#, CMake, SCSS, Kotlin, PL/pgSQL, Swift, Ruby, Go, Rust and Objective-C.
+The list is the number of people who pushed code in each, from the
+[GitHub Innovation Graph](https://github.com/github/innovationgraph) for the second quarter of 2026.
+Other text files are cut by length at line and paragraph breaks. `--plain-code` does that for code
+too.
+
+**Media** goes to the server named by `--embedder http --embed-url URL --embed-model NAME`, as the
+`messages` of a `/v1/embeddings` request, which is how vLLM takes it. The palace keeps the path and
+the vector, not the file. `search --include-media` finds it. This was only tested with a stand-in
+server, not with a real model.
+
+**Language models** are optional. `init` uses one to sort uncertain names, and `closets` to write the
+closets, the short index entries that lift a file in search. Name it with `--llm-provider` (`ollama`,
+`openai-compat` or `anthropic`), `--llm-model` and `--llm-endpoint`. A server outside your network is
+refused until you add `--accept-external-llm`, because excerpts of your files are sent to it.
+
+## Save conversations automatically
+
+```sh
+rustypalace hook install --harness claude-code     # or codex, cursor, antigravity, devin
+```
+
+The hooks save a session every 15 messages, before it is compacted and when it ends. They work in the
+background and answer at once, even when the database is down. For Devin, the hook only checks the
+arguments of palace tools before they run. `--project FOLDER` installs them for one project,
+`--dry-run` shows the change, and `hook uninstall` removes them. The MCP tool
+`mempalace_hook_settings` turns saving off or on.
+
+Desktop apps do not see your shell's variables. Put them, one `NAME=value` on each line, in
+`~/.mempalace/rustypalace.env`.
+
+`rustypalace wake-up` prints a short text to start a session with: `~/.mempalace/identity.txt` and
+the newest or most important drawers.
 
 ## Use it over MCP
 
@@ -49,6 +105,19 @@ put it behind a proxy that adds TLS. HTTP callers cannot make it read its own fi
 
 MCP revisions 2024-11-05 to 2026-07-28 work, both with and without the `initialize` handshake.
 
+## Use it on several machines
+
+Machines share drawers by using one PostgreSQL server. If each has its own database, `serve` can
+still sync the logstream (events, tasks and patches that agents hand to each other) between them, and
+with Python MemPalace. List the others in `peers.json` in the palace folder:
+
+```json
+{"peers": [{"name": "laptop", "url": "https://laptop.example:8765", "token_file": "laptop.key"}]}
+```
+
+Each server asks its peers for news every 15 seconds (`--sync-interval`). `rustypalace sync-peers`
+does it once.
+
 ## Choose how PostgreSQL is used
 
 | Choice | Options |
@@ -72,20 +141,39 @@ Row-level security only protects against roles that are neither superusers nor m
 ## Share a database with Python MemPalace
 
 The default layout uses the table names, columns, drawer ids and settings of MemPalace's pgvector
-backend, so both programs can use one palace. This was checked with MemPalace 3.12.1: each reads and
-searches what the other filed, and both give the same text the same id and vector.
+backend, so both programs can use one palace. Checked against the development version of MemPalace
+from December 2026: both cut the same project, chat and diary files into drawers with the same ids and
+text, and each skips what the other has filed. MemPalace 3.12.1 cuts chats a little differently.
 
-- Each keeps its own mark for "this file has not changed", so a file last mined by one is filed
-  again, once, when the other mines it. This does not create duplicates.
+- **Source code is cut differently** unless you pass `--plain-code`. Both programs can still read and
+  search it. A file stays as it is until it changes, and then the program that mines it next decides
+  how it is cut. Python skips some files that RustyPalace reads, such as Dockerfiles and notebooks.
+- Text from office documents differs in details such as empty table cells.
 - The knowledge graph, tunnels, hallways and logstream are separate. Python keeps them in local
   files; RustyPalace keeps them in the `rustypalace` schema.
 
+## Why not pg_sorted_heap or Apache AGE
+
+Some forks use these PostgreSQL extensions. RustyPalace uses neither for now.
+
+- [pg_sorted_heap](https://github.com/skuznetsov/pg_sorted_heap) reports faster vector search than
+  pgvector: 1.4 ms and 2.0 ms on its test with 103,260 vectors. But its index
+  [is not used](https://github.com/skuznetsov/pg_sorted_heap/blob/main/docs/limitations.md) when a
+  query has other conditions, and every palace search has some. It also has vector types of its own, so
+  a palace could not be shared with Python MemPalace.
+- [Apache AGE](https://github.com/apache/age) adds a graph database with the Cypher language. The
+  palace's graph tools follow a link or two at a time, which plain tables do as well.
+  [Azure](https://techcommunity.microsoft.com/blog/adforpostgresql/-/4413894) offers it, but the lists
+  of [Amazon RDS](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-extensions.html)
+  (PostgreSQL 17 to 19) and
+  [Google Cloud SQL](https://docs.cloud.google.com/sql/docs/postgres/extensions) do not have it. It
+  would be worth adding for questions that follow many links.
+
 ## Not ported
 
-- Text extraction from office documents, and media search
-- Closets, mesh sync between machines, and the hook scripts
 - Storage other than PostgreSQL (ChromaDB, SQLite, Qdrant, Milvus)
-- pg_sorted_heap and Apache AGE, which some forks use
+- Tools that reorganise a palace after mining: `rooms`, `wings split`, `kg normalize` and `compress`
+- The background daemon, backups, and repair of damaged local databases
 
 ## Development
 
@@ -102,4 +190,7 @@ MIT licensed. The design, tool names and storage format come from MemPalace. The
 and search methods was informed by its open pull requests and by
 [mempalace-postgres](https://github.com/malakhov-dmitrii/mempalace-postgres) and
 [mempalace-server](https://github.com/sefodo26/mempalace-server).
+Code is parsed with [Tree-sitter](https://tree-sitter.github.io) grammars. The spelling word list
+comes from [SymSpell](https://github.com/wolfgarbe/SymSpell) (MIT, Wolf Garbe).
+
 RustyPalace is not an official MemPalace project.
