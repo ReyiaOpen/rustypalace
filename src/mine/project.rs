@@ -503,8 +503,8 @@ pub struct Target<'a> {
     pub drawers: &'a [(String, Map<String, Value>)],
 }
 
-/// Builds a file's closets: lines that name its topics and point to its drawers.
-pub fn closets(content: &str, names: &Names, target: &Target<'_>) -> Vec<String> {
+/// Lines that name a text's topics and point to its drawers. Packed, they make its closets.
+pub fn closet_lines(content: &str, names: &Names, target: &Target<'_>) -> Vec<String> {
     static TOPIC: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)(?:built|fixed|wrote|added|pushed|tested|created|decided|migrated|reviewed",
@@ -543,7 +543,7 @@ pub fn closets(content: &str, names: &Names, target: &Target<'_>) -> Vec<String>
     });
     let middle = place.map(|p| format!("|{p}")).unwrap_or_default();
     let tail = format!("|{}{middle}|→{}", entities.join(";"), ids.join(","));
-    pack(prefixes.into_iter().map(|p| p + &tail))
+    prefixes.into_iter().map(|p| p + &tail).collect()
 }
 
 /// Fills closets up to 1500 characters without splitting a line.
@@ -562,8 +562,9 @@ pub fn pack(lines: impl Iterator<Item = String>) -> Vec<String> {
     out.into_iter().map(|(text, _)| text).collect()
 }
 
-pub fn closet_id(wing: &str, room: &str, source: &str, index: usize) -> String {
-    format!("closet_{wing}_{room}_{}_{:02}", &sha256_hex(source.as_bytes())[..24], index + 1)
+/// What the ids of a file's closets start with. A number follows.
+pub fn closet_base(wing: &str, room: &str, source: &str) -> String {
+    format!("closet_{wing}_{room}_{}", &sha256_hex(source.as_bytes())[..24])
 }
 
 /// Counts by name, largest first.
@@ -669,11 +670,11 @@ mod tests {
         let drawers = [("d1".to_owned(), meta.as_object().unwrap().clone())];
         let target = Target { source: "/x/notes.md", wing: "w", room: "r", drawers: &drawers };
         let text = "# Release plan\nRiley fixed the login page. Riley left.";
-        let made = closets(text, &names, &target);
+        let made = pack(closet_lines(text, &names, &target).into_iter());
         assert_eq!(
             made[0],
             "fixed the login page|Riley|2024-01-02:L1-L9|→d1\nrelease plan|Riley|2024-01-02:L1-L9|→d1"
         );
-        assert_eq!(closets("x", &names, &target)[0], "w/r/notes||2024-01-02:L1-L9|→d1");
+        assert_eq!(closet_lines("x", &names, &target)[0], "w/r/notes||2024-01-02:L1-L9|→d1");
     }
 }

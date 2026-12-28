@@ -15,7 +15,7 @@ use crate::graph::{self, End};
 use crate::kg::{Graph, Provenance};
 use crate::logstream::{EventFilter, Logstream, NewEvent, shorten};
 use crate::mine::filing::NORMALIZE_VERSION;
-use crate::mine::project::{Target, closet_id};
+use crate::mine::project::{Target, pack};
 use crate::mine::{self, Options};
 use crate::store::{Change, Drawer, NewDrawer, Query, Store};
 use crate::text::{
@@ -244,12 +244,14 @@ impl Palace {
         store.upsert(embedder.name(), &rows, vectors, change).await
     }
 
-    /// Replaces the closets of one mined file. `texts` come from `project::closets`.
+    /// Replaces the closets of one mined file. `base` starts their ids, and `extra` is added to
+    /// their metadata.
     pub async fn replace_closets(
         &self,
         of: &Target<'_>,
-        texts: Vec<String>,
-        entities: &str,
+        base: &str,
+        lines: Vec<String>,
+        extra: Map<String, Value>,
     ) -> Result<()> {
         let stored = self.closets.source_rows(of.source).await?;
         let known: HashMap<&str, &Drawer> = stored.iter().map(|d| (d.id.as_str(), d)).collect();
@@ -258,12 +260,11 @@ impl Palace {
             "drawer_count": of.drawers.len(), "filed_at": now_iso(),
             "normalize_version": NORMALIZE_VERSION,
         }));
-        if !entities.is_empty() {
-            meta.insert("entities".into(), entities.into());
-        }
+        meta.extend(extra);
+        meta.retain(|_, v| *v != "");
         let (mut rows, mut change) = (Vec::new(), Change::default());
-        for (i, document) in texts.into_iter().enumerate() {
-            let id = closet_id(of.wing, of.room, of.source, i);
+        for (i, document) in pack(lines.into_iter()).into_iter().enumerate() {
+            let id = format!("{base}_{:02}", i + 1);
             match known.get(id.as_str()) {
                 Some(old) if old.document == document => change.restamp.push((id, meta.clone())),
                 _ => rows.push(NewDrawer { id, document, metadata: meta.clone() }),

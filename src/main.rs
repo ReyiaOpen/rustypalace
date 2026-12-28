@@ -12,7 +12,7 @@ use rustypalace::http::{self, HttpOptions};
 use rustypalace::llm::{self, Llm};
 use rustypalace::mcp::{self, Server};
 use rustypalace::mesh;
-use rustypalace::mine::{project, split};
+use rustypalace::mine::{closets, project, split};
 use rustypalace::palace::{Access, Palace};
 use rustypalace::setup;
 use rustypalace::store::IndexOptions;
@@ -110,6 +110,32 @@ enum Command {
     },
     /// File every message of Claude Code transcripts that mining missed, one drawer each.
     Sweep { source: String },
+    /// File a folder of daily notes: Markdown files named by date, such as 2026-05-01.md, with a
+    /// `## ` heading for each entry.
+    Diary {
+        folder: String,
+        #[arg(long, default_value = "diary")]
+        wing: String,
+        /// Also file days that did not change.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Let a language model write the closets, which are the index that search uses.
+    Closets {
+        #[arg(long)]
+        wing: Option<String>,
+        /// Most sources to do. 0 means all.
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Show how much would be sent to the model.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also rewrite closets that this model wrote before.
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        llm: llm::Options,
+    },
     /// Cut transcript files that hold several sessions into one file per session.
     Split {
         source: PathBuf,
@@ -349,6 +375,21 @@ async fn start() -> Result<()> {
             show(&call("mempalace_mine", args).await?);
         }
         Command::Sweep { source } => show(&palace.sweep(&source).await?),
+        Command::Diary { folder, wing, force } => {
+            show(&palace.file_diary(&folder, &wing, force).await?);
+        }
+        Command::Closets { wing, limit, dry_run, force, llm } => {
+            let model = if dry_run { None } else { Llm::connect(&llm).await? };
+            if model.is_none() && !dry_run {
+                bail!("name a model with --llm-model, and see --help for how to reach it");
+            }
+            let options = closets::Options { wing, limit, dry_run, force };
+            let done = palace.rewrite_closets(model.as_ref(), options).await?;
+            show(&done);
+            if done["success"] != true {
+                bail!("some closets were not rewritten");
+            }
+        }
         Command::Split { .. } | Command::Hook(_) => {
             unreachable!("handled before the palace is opened")
         }

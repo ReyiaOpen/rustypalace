@@ -1,8 +1,10 @@
 //! Reads folders, chat transcripts, office documents and media, and files them as drawers.
 
+pub mod closets;
 pub mod code;
 pub mod convo;
 pub mod dates;
+pub mod diary;
 pub mod entities;
 pub mod filing;
 pub mod formats;
@@ -549,9 +551,10 @@ async fn store_file(
     if owner == Producer::Project {
         let room = ready.room.as_str();
         let target = Target { source: name, wing, room, drawers: &filed.rows };
-        let lines = project::closets(&ready.content, &shared.names, &target);
-        let entities = shared.names.entities(&ready.content);
-        palace.replace_closets(&target, lines, &entities).await?;
+        let lines = project::closet_lines(&ready.content, &shared.names, &target);
+        let extra = map(json!({"entities": shared.names.entities(&ready.content)}));
+        let base = project::closet_base(wing, room, name);
+        palace.replace_closets(&target, &base, lines, extra).await?;
     }
     Ok(())
 }
