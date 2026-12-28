@@ -11,7 +11,7 @@ use rand::{Rng, SeedableRng};
 use rustypalace::config::{IndexKind, Layout, Precision, Settings};
 use rustypalace::mcp;
 use rustypalace::palace::{Access, Palace};
-use rustypalace::store::{IndexOptions, NewDrawer, Query, Replace};
+use rustypalace::store::{Change, IndexOptions, NewDrawer, Query};
 use serde_json::{Map, Value, json};
 
 const FULL: Access = Access { write: true, files: true };
@@ -172,7 +172,7 @@ async fn every_index_finds_neighbours_and_filtered_rows() {
             })
             .collect();
         let vectors = scattered(N);
-        p.store.upsert("test", &rows, vectors.clone(), Replace::Nothing).await.unwrap();
+        p.store.upsert("test", &rows, vectors.clone(), Change::default()).await.unwrap();
         let queries: Vec<_> = vectors.iter().step_by(N / 20).collect();
         let mut truth = Vec::new();
         for q in &queries {
@@ -220,7 +220,7 @@ async fn the_planner_uses_each_index() {
             .map(|i| drawer(&format!("{i}"), &format!("word{i}"), json!({"wing": "w"})))
             .collect();
         let vectors = scattered(n);
-        p.store.upsert("test", &rows, vectors.clone(), Replace::Nothing).await.unwrap();
+        p.store.upsert("test", &rows, vectors.clone(), Change::default()).await.unwrap();
         let o = |precision| IndexOptions {
             kind: IndexKind::Hnsw,
             precision,
@@ -285,7 +285,7 @@ async fn filters_run_in_sql() {
         drawer("c", "3", json!({"wing": "v", "n": "text"})),
     ];
     let v = scattered(3);
-    p.store.upsert("test", &rows, v, Replace::Nothing).await.unwrap();
+    p.store.upsert("test", &rows, v, Change::default()).await.unwrap();
     for (filter, expected) in [
         (json!({"wing": "w"}), "ab"),
         (json!({"n": {"$gt": 1}}), "b"),
@@ -318,7 +318,7 @@ async fn date_bounds_compare_instants() {
         drawer("broken", "3", meta("2026-13-45")),
     ];
     let v = scattered(3);
-    p.store.upsert("test", &rows, v, Replace::Nothing).await.unwrap();
+    p.store.upsert("test", &rows, v, Change::default()).await.unwrap();
     let ids = async |args: Value| {
         let found = call(&p, "mempalace_list_drawers", args).await;
         found["drawers"]
@@ -337,10 +337,10 @@ async fn date_bounds_compare_instants() {
 async fn models_and_sizes_never_mix() {
     let p = palace!("models");
     let row = || vec![drawer("a", "x", json!({"wing": "w"}))];
-    p.store.upsert("one", &row(), vec![vec![1.0, 0.0]], Replace::Nothing).await.unwrap();
-    let other = p.store.upsert("two", &row(), vec![vec![1.0, 0.0]], Replace::Nothing).await;
+    p.store.upsert("one", &row(), vec![vec![1.0, 0.0]], Change::default()).await.unwrap();
+    let other = p.store.upsert("two", &row(), vec![vec![1.0, 0.0]], Change::default()).await;
     assert!(other.unwrap_err().to_string().contains("filed with one"));
-    let size = p.store.upsert("one", &row(), vec![vec![1.0]], Replace::Nothing).await;
+    let size = p.store.upsert("one", &row(), vec![vec![1.0]], Change::default()).await;
     assert!(size.unwrap_err().to_string().contains("2-dimension"));
 }
 
@@ -513,7 +513,8 @@ async fn mining_follows_the_files() {
     let body = "The service asks PgBouncer for a connection, then PgBouncer calls StoreLayer.\n\
                 StoreLayer writes rows. StoreLayer and PgBouncer retry together on failure.\n";
     write("src/db.rs", &body.repeat(30));
-    write("notes.md", "short note");
+    write("notes.md", "Notes about the release, long enough to be worth a drawer of their own.");
+    write("tiny.md", "too short");
     write("secret.md", "ignored text");
     write("node_modules/x.js", "dependency");
     write(".gitignore", "secret.md\n");
@@ -531,7 +532,8 @@ async fn mining_follows_the_files() {
     let source = root.canonicalize().unwrap().join("src/db.rs");
     let own = json!({"wing": "proj", "room": "src", "content": "my view", "source_file": source});
     call(&p, "mempalace_add_drawer", own).await;
-    write("src/db.rs", "fn main() {}");
+    let main = "fn main() { println!(\"a new body, with nothing left of the old one\") }";
+    write("src/db.rs", main);
     call(&p, "mempalace_mine", args).await;
     let list =
         call(&p, "mempalace_list_drawers", json!({"room": "src", "include_content": true})).await;
@@ -542,7 +544,7 @@ async fn mining_follows_the_files() {
         .map(|d| d["content"].as_str().unwrap())
         .collect();
     texts.sort();
-    assert_eq!(texts, ["fn main() {}", "my view"]);
+    assert_eq!(texts, [main, "my view"]);
 
     std::fs::remove_file(root.join("notes.md")).unwrap();
     let report = call(&p, "mempalace_sync", json!({"project_dir": root})).await;
@@ -566,7 +568,7 @@ async fn transcripts_are_mined() {
     let args = json!({"source": file, "mode": "convos", "wing": "chat"});
     assert_eq!(call(&p, "mempalace_mine", args).await["drawers_filed"], 1);
     let hits = call(&p, "mempalace_search", json!({"query": "postgres"})).await;
-    assert_eq!(hits["results"][0]["text"], "> why postgres?\n\none database for all of it");
+    assert_eq!(hits["results"][0]["text"], "> why postgres?\none database for all of it");
     std::fs::remove_file(&file).unwrap();
     let report =
         call(&p, "mempalace_sync", json!({"project_dir": dir.path(), "apply": true})).await;
@@ -615,8 +617,11 @@ async fn certificates_are_checked() {
     s.dsn = s.dsn.replace("@localhost/", "@127.0.0.1/") + "?sslmode=require";
     s.pg_ca_file = Some(cert.into());
     // The certificate is trusted here, but it names another host.
-    let error = Palace::open(s).await.err().unwrap();
-    assert!(format!("{error:#}").contains("--pg-ca-file"), "{error:#}");
+    let error = format!("{:#}", Palace::open(s).await.err().unwrap());
+    // The certificate can be installed next to a server in a container that has no TLS.
+    if !error.contains("does not support TLS") {
+        assert!(error.contains("--pg-ca-file"), "{error}");
+    }
 }
 
 /// Opening a palace used to lock the shared table, which deadlocked with index builds.

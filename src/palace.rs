@@ -1,5 +1,6 @@
 //! The operations behind the MCP tools, the REST endpoints and the command line.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -13,8 +14,10 @@ use crate::embed::Embedder;
 use crate::graph::{self, End};
 use crate::kg::{Graph, Provenance};
 use crate::logstream::{EventFilter, Logstream, NewEvent, shorten};
-use crate::miner::{self, Options};
-use crate::store::{Drawer, NewDrawer, Query, Replace, Store};
+use crate::mine::filing::NORMALIZE_VERSION;
+use crate::mine::project::{Target, closet_id};
+use crate::mine::{self, Options};
+use crate::store::{Change, Drawer, NewDrawer, Query, Store};
 use crate::text::{
     ID_RECIPE, bm25, canonical_wing, drawer_id, now_iso, parse_instant, preview, sanitize_content,
     sanitize_fact, sanitize_name, sanitize_temporal, sha256_hex, split_chars, wing_slug,
@@ -97,6 +100,8 @@ pub struct Access {
 
 pub struct Palace {
     pub store: Store,
+    /// Short lines that name the topics of each mined file.
+    pub closets: Store,
     embedder: OnceCell<Arc<Embedder>>,
     notify: Arc<Notify>,
     listening: OnceLock<()>,
@@ -187,6 +192,7 @@ impl Palace {
         let store = Store::new(settings)?;
         store.init().await?;
         Ok(Self {
+            closets: store.sibling("mempalace_closets"),
             store,
             embedder: OnceCell::new(),
             notify: Arc::new(Notify::new()),
@@ -211,12 +217,95 @@ impl Palace {
         Ok(vector)
     }
 
-    /// Embeds and stores drawers. `replace` is deleted in the same transaction.
-    pub async fn file(&self, rows: Vec<NewDrawer>, replace: Replace) -> Result<()> {
+    /// Embeds and stores drawers, and makes `change` in the same transaction.
+    pub async fn file(&self, rows: Vec<NewDrawer>, change: Change) -> Result<()> {
+        self.file_in(&self.store, rows, change).await
+    }
+
+    async fn file_in(
+        &self,
+        store: &Store,
+        mut rows: Vec<NewDrawer>,
+        mut change: Change,
+    ) -> Result<()> {
+        let metas = rows.iter_mut().map(|r| &mut r.metadata);
+        for meta in metas.chain(change.restamp.iter_mut().map(|(_, meta)| meta)) {
+            if let Some(filed) = meta.get("filed_at").cloned() {
+                meta.entry("last_modified").or_insert(filed);
+            }
+        }
+        if rows.is_empty() {
+            // Nothing to embed, so do not load the model.
+            return store.upsert("", &[], vec![], change).await;
+        }
         let embedder = self.embedder().await?;
         let texts: Vec<String> = rows.iter().map(|r| r.document.clone()).collect();
         let vectors = embedder.embed(texts).await?;
-        self.store.upsert(embedder.name(), &rows, vectors, replace).await
+        store.upsert(embedder.name(), &rows, vectors, change).await
+    }
+
+    /// Replaces the closets of one mined file. `texts` come from `project::closets`.
+    pub async fn replace_closets(
+        &self,
+        of: &Target<'_>,
+        texts: Vec<String>,
+        entities: &str,
+    ) -> Result<()> {
+        let stored = self.closets.source_rows(of.source).await?;
+        let known: HashMap<&str, &Drawer> = stored.iter().map(|d| (d.id.as_str(), d)).collect();
+        let mut meta = object(json!({
+            "wing": of.wing, "room": of.room, "source_file": of.source,
+            "drawer_count": of.drawers.len(), "filed_at": now_iso(),
+            "normalize_version": NORMALIZE_VERSION,
+        }));
+        if !entities.is_empty() {
+            meta.insert("entities".into(), entities.into());
+        }
+        let (mut rows, mut change) = (Vec::new(), Change::default());
+        for (i, document) in texts.into_iter().enumerate() {
+            let id = closet_id(of.wing, of.room, of.source, i);
+            match known.get(id.as_str()) {
+                Some(old) if old.document == document => change.restamp.push((id, meta.clone())),
+                _ => rows.push(NewDrawer { id, document, metadata: meta.clone() }),
+            }
+        }
+        let kept: HashSet<&String> =
+            rows.iter().map(|r| &r.id).chain(change.restamp.iter().map(|(id, _)| id)).collect();
+        change.delete =
+            stored.iter().map(|d| &d.id).filter(|id| !kept.contains(id)).cloned().collect();
+        self.file_in(&self.closets, rows, change).await
+    }
+
+    pub async fn drop_closets(&self, sources: &[String]) -> Result<()> {
+        for source in sources.iter().filter(|s| !s.is_empty()) {
+            let rows = self.closets.source_rows(source).await?;
+            let ids: Vec<String> = rows.into_iter().map(|d| d.id).collect();
+            self.closets.delete(&ids).await?;
+        }
+        Ok(())
+    }
+
+    /// The best closet of each source: its rank, its distance and the start of its text.
+    async fn closet_hits(
+        &self,
+        vector: &[f32],
+        limit: i64,
+        filter: Option<Value>,
+    ) -> Result<HashMap<String, (usize, f64, String)>> {
+        let mut hits = HashMap::new();
+        if self.closets.dimension().await? != Some(vector.len()) {
+            return Ok(hits);
+        }
+        let query = Query { filter, ..Query::default() };
+        let rows = self.closets.nearest(vector, limit, &query).await?;
+        for (rank, d) in rows.into_iter().enumerate() {
+            let source = d.meta("source_file").to_owned();
+            if !source.is_empty() {
+                let hit = (rank, d.distance.unwrap_or(2.0), preview(&d.document, 200));
+                hits.entry(source).or_insert(hit);
+            }
+        }
+        Ok(hits)
     }
 
     fn log(&self) -> Logstream<'_> {
@@ -271,7 +360,7 @@ impl Palace {
         if !self.store.get(&probe).await?.is_empty() {
             return Ok(json!({"success": true, "reason": "already_exists", "drawer_id": id}));
         }
-        self.file(rows, Replace::Nothing).await?;
+        self.file(rows, Change::default()).await?;
         let mut out = json!({
             "success": true, "drawer_id": id, "wing": wing, "room": room, "chunks": ids.len(),
         });
@@ -375,7 +464,11 @@ impl Palace {
                 self.rows(id, content, &meta, parents)
             };
             self.store.save_revision(id, &old, &Value::Object(meta)).await?;
-            self.file(new, Replace::Ids(rows.iter().map(|r| r.id.clone()).collect())).await?;
+            self.file(
+                new,
+                Change { delete: rows.iter().map(|r| r.id.clone()).collect(), ..Change::default() },
+            )
+            .await?;
         } else {
             self.store.set_metadata(&rows).await?;
         }
@@ -434,6 +527,7 @@ impl Palace {
         if !dry_run {
             out["deleted"] = self.store.delete(&ids).await?.into();
             self.store.drop_revisions(&ids).await?;
+            self.drop_closets(&[source.to_owned()]).await?;
         }
         Ok(out)
     }
@@ -452,10 +546,13 @@ impl Palace {
         };
         let mut found: Vec<(Drawer, &str)> = Vec::new();
         let mut vector = None;
+        let mut closets = HashMap::new();
         if strategy != "lexical" && self.store.dimension().await?.is_some() {
             let v = self.embed_query(&text).await?;
             let rows = self.store.nearest(&v, limit * 3, &query).await?;
             found.extend(rows.into_iter().map(|d| (d, "vector")));
+            let filter = scope(wing.clone(), room.clone(), source);
+            closets = self.closet_hits(&v, limit * 2, filter).await?;
             vector = Some(v);
         }
         if strategy != "vector" {
@@ -472,9 +569,25 @@ impl Palace {
             found.retain(|(d, _)| d.distance.is_some_and(|x| x <= max));
         }
         let kept = found.len();
-        let via: std::collections::HashMap<String, &str> =
-            found.iter().map(|(d, v)| (d.id.clone(), *v)).collect();
-        let drawers = found.into_iter().map(|(d, _)| d).collect();
+        let via: HashMap<String, &str> = found.iter().map(|(d, v)| (d.id.clone(), *v)).collect();
+        // A file whose closet matches is a better answer than its drawer alone shows.
+        let boost = |d: &Drawer| -> f64 {
+            const BOOSTS: [f64; 5] = [0.40, 0.25, 0.15, 0.08, 0.04];
+            match closets.get(d.meta("source_file")) {
+                Some((rank, distance, _)) if *distance <= 1.5 && via[&d.id] != "lexical" => {
+                    BOOSTS.get(*rank).copied().unwrap_or(0.0)
+                }
+                _ => 0.0,
+            }
+        };
+        let raw: HashMap<String, Option<f64>> =
+            found.iter().map(|(d, _)| (d.id.clone(), d.distance)).collect();
+        let lift = |mut d: Drawer| {
+            let boost = boost(&d);
+            d.distance = d.distance.map(|x| (x - boost).max(0.0));
+            d
+        };
+        let drawers = found.into_iter().map(|(d, _)| lift(d)).collect();
         let ranked = rank(&text, drawers, self.store.settings.fusion, strategy == "lexical");
         let results: Vec<Value> = ranked
             .iter()
@@ -482,14 +595,21 @@ impl Palace {
             .map(|(d, score)| {
                 let path = d.meta("source_file");
                 let name = path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty());
-                json!({
+                let (distance, boost) = (raw[&d.id], boost(d));
+                let mut hit = json!({
                     "drawer_id": d.logical_id(), "text": d.document, "wing": d.meta("wing"),
                     "room": d.meta("room"), "source_file": name.unwrap_or("?"),
                     "source_path": path, "created_at": d.meta("filed_at"),
-                    "similarity": d.distance.map(|x| round((1.0 - x).max(0.0), 3)),
-                    "distance": d.distance.map(|x| round(x, 4)),
+                    "similarity": distance.map(|x| round((1.0 - x).max(0.0), 3)),
+                    "distance": distance.map(|x| round(x, 4)),
                     "bm25_score": round(*score, 3), "matched_via": via[&d.id],
-                })
+                });
+                if boost > 0.0 {
+                    hit["closet_boost"] = boost.into();
+                    hit["matched_via"] = format!("{}+closet", via[&d.id]).into();
+                    hit["closet_preview"] = closets[path].2.as_str().into();
+                }
+                hit
             })
             .collect();
         Ok(json!({
@@ -578,7 +698,7 @@ impl Palace {
         }));
         let rows = self.rows(&id, entry, &meta, &["parent_drawer_id", "parent_entry_id"]);
         let chunks = rows.len();
-        self.file(rows, Replace::Nothing).await?;
+        self.file(rows, Change::default()).await?;
         Ok(json!({
             "success": true, "entry_id": id, "agent": agent, "topic": topic, "timestamp": filed,
             "chunks": chunks,
@@ -865,17 +985,26 @@ impl Palace {
             }
             "mempalace_mine" => {
                 let options = Options {
+                    mode: mine::parse_mode(a.opt("mode"))?,
                     wing: a.owned("wing"),
+                    keep_wing: a.flag("keep_wing", false),
                     agent: a.opt("agent").unwrap_or("mempalace").into(),
                     limit: a.int("limit", 0, 0, i64::MAX) as usize,
                     dry_run: a.flag("dry_run", false),
+                    general: a.opt("extract") == Some("general"),
                     include_subagents: a.flag("include_subagents", false),
+                    no_gitignore: a.flag("no_gitignore", false),
+                    include_ignored: a.strings("include_ignored"),
+                    max_chunks: a
+                        .0
+                        .get("max_chunks_per_file")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
                 };
-                let convos = a.opt("mode") == Some("convos");
-                miner::mine(self, a.str("source")?, convos, options).await?
+                mine::mine(self, a.str("source")?, options).await?
             }
             "mempalace_sync" => {
-                miner::sync(self, a.opt("project_dir"), a.opt("wing"), a.flag("apply", false))
+                mine::sync(self, a.opt("project_dir"), a.opt("wing"), a.flag("apply", false))
                     .await?
             }
 

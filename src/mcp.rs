@@ -407,16 +407,21 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         spec(
             "mempalace_mine",
             Write,
-            "File a folder of code and documents, or chat transcripts. Unchanged files are skipped.",
+            "File a folder of code and notes, chat transcripts, or office documents. Unchanged files are skipped.",
             &["source"],
             json!({
                 "source": text("Folder to read, or one transcript in convos mode"),
-                "mode": choice("projects for code and documents (default), convos for chat transcripts", &["projects", "convos"]),
+                "mode": choice("projects for code and notes (default), convos for chat transcripts, extract for PDF, Word, PowerPoint, Excel, RTF and EPUB files", &["projects", "convos", "extract"]),
+                "extract": choice("In convos mode: one drawer per exchange (default), or general for decisions, preferences, milestones, problems and emotions", &["exchange", "general"]),
                 "wing": text("Wing to file in (default: the folder's name)"),
                 "agent": text("Name recorded on each drawer"),
                 "limit": int("Most changed files to file (0 for all)", 0, None),
                 "dry_run": flag("Report without filing"),
                 "include_subagents": flag("In convos mode, also read subagent transcripts"),
+                "keep_wing": flag("In convos mode, leave transcripts already filed in the wing they are in"),
+                "no_gitignore": flag("Read files that .gitignore excludes"),
+                "include_ignored": list("Paths to read even if .gitignore excludes them", json!({"type": "string"})),
+                "max_chunks_per_file": int("Skip a file that would make more drawers than this (0 for no limit)", 0, None),
             }),
         ),
         spec(

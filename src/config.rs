@@ -145,6 +145,38 @@ pub struct Settings {
     /// Characters repeated between neighbouring drawers. At most half the drawer size is used.
     #[arg(long, global = true, env = "MEMPALACE_CHUNK_OVERLAP", default_value_t = 100)]
     pub chunk_overlap: u32,
+    /// Shortest text to file as its own drawer. Unset: 50 for files, 30 for chats.
+    #[arg(long, global = true, env = "MEMPALACE_MIN_CHUNK_SIZE")]
+    pub min_chunk_size: Option<u32>,
+    /// Skip a file that makes more drawers than this. 0 turns the limit off.
+    #[arg(long, global = true, env = "MEMPALACE_MAX_CHUNKS_PER_FILE", default_value_t = 50_000)]
+    pub max_chunks_per_file: usize,
+    /// Languages whose names are recognised, such as `en,de`.
+    #[arg(
+        long,
+        global = true,
+        env = "MEMPALACE_ENTITY_LANGUAGES",
+        value_delimiter = ',',
+        default_value = "en"
+    )]
+    pub languages: Vec<String>,
+    /// Correct typing mistakes in what the user wrote when mining chats.
+    #[arg(long, global = true, env = "MEMPALACE_CONVO_SPELLCHECK")]
+    pub spellcheck: bool,
+    /// Folder with the files of confirmed names, shared with Python MemPalace.
+    #[arg(long, global = true, env = "RUSTYPALACE_STATE_DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Do not rebuild hallways after mining into a wing with more drawers than this. 0: no limit.
+    #[arg(
+        long,
+        global = true,
+        env = "MEMPALACE_HALLWAY_AUTO_MAX_WING_DRAWERS",
+        default_value_t = 100_000
+    )]
+    pub hallway_max_drawers: i64,
+    /// How many topics two wings must share before mining links them.
+    #[arg(long, global = true, env = "MEMPALACE_TOPIC_TUNNEL_MIN_COUNT", default_value_t = 1)]
+    pub topic_tunnel_min_count: usize,
 }
 
 impl Settings {
@@ -159,6 +191,11 @@ impl Settings {
         }
         let home = dirs::home_dir().unwrap_or_default();
         home.join(".mempalace").join("palace").to_string_lossy().into_owned()
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        let home = || dirs::home_dir().unwrap_or_default().join(".mempalace");
+        self.state_dir.clone().unwrap_or_else(home)
     }
 
     pub fn model_dir(&self) -> PathBuf {

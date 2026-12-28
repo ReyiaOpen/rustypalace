@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -7,6 +8,7 @@ use rmcp::ServiceExt;
 use rustypalace::config::{IndexKind, Precision, Settings};
 use rustypalace::http::{self, HttpOptions};
 use rustypalace::mcp::{self, Server};
+use rustypalace::mine::split;
 use rustypalace::palace::{Access, Palace};
 use rustypalace::store::IndexOptions;
 use serde_json::{Value, json};
@@ -51,14 +53,53 @@ enum Command {
     /// File a folder of code and documents, or chat transcripts.
     Mine {
         source: String,
-        /// Read chat transcripts.
-        #[arg(long)]
+        /// projects for code and notes, convos for chat transcripts, or extract for PDF, Word,
+        /// PowerPoint, Excel, RTF and EPUB files.
+        #[arg(long, default_value = "projects", value_parser = ["projects", "convos", "extract"])]
+        mode: String,
+        /// Same as --mode convos.
+        #[arg(long, conflicts_with = "mode")]
         convos: bool,
+        /// For chats: one drawer per exchange, or general for decisions, problems and milestones.
+        #[arg(long, value_parser = ["exchange", "general"])]
+        extract: Option<String>,
         #[arg(long)]
         wing: Option<String>,
+        /// For chats: leave transcripts that are already filed in the wing they are in.
+        #[arg(long)]
+        keep_wing: bool,
+        /// Name recorded on each drawer.
+        #[arg(long)]
+        agent: Option<String>,
         /// Most changed files to file. 0 means all.
         #[arg(long, default_value_t = 0)]
         limit: i64,
+        #[arg(long)]
+        dry_run: bool,
+        /// For chats: also read subagent transcripts.
+        #[arg(long)]
+        include_subagents: bool,
+        /// Read files that .gitignore excludes.
+        #[arg(long)]
+        no_gitignore: bool,
+        /// Path to read even if .gitignore excludes it. Repeat for more.
+        #[arg(long, value_delimiter = ',')]
+        include_ignored: Vec<String>,
+        /// Skip a file that would make more drawers than this. 0 means no limit.
+        #[arg(long)]
+        max_chunks_per_file: Option<usize>,
+    },
+    /// File every message of Claude Code transcripts that mining missed, one drawer each.
+    Sweep { source: String },
+    /// Cut transcript files that hold several sessions into one file per session.
+    Split {
+        source: PathBuf,
+        /// Where to write the sessions (default: next to each file).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Leave files with fewer sessions alone.
+        #[arg(long, default_value_t = 2)]
+        min_sessions: usize,
         #[arg(long)]
         dry_run: bool,
     },
@@ -140,6 +181,13 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| "warn,rustypalace=info".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 
+    // Splitting only touches files, so it works without a database.
+    if let Command::Split { source, output, min_sessions, dry_run } = cli.command {
+        let options = split::Options { source, output, min_sessions, dry_run };
+        show(&split::split(&options, &cli.settings.state_dir())?);
+        return Ok(());
+    }
+
     let palace = Arc::new(Palace::open(&cli.settings).await?);
     let access = Access { write: true, files: true };
     let call = |tool: &'static str, mut args: Value| {
@@ -166,13 +214,32 @@ async fn main() -> Result<()> {
             let options = HttpOptions { bind, api_key, read_key, allowed_hosts, allow_files };
             http::serve(palace.clone(), options).await?;
         }
-        Command::Mine { source, convos, wing, limit, dry_run } => {
-            let mode = if convos { "convos" } else { "projects" };
+        Command::Mine {
+            source,
+            mode,
+            convos,
+            extract,
+            wing,
+            keep_wing,
+            agent,
+            limit,
+            dry_run,
+            include_subagents,
+            no_gitignore,
+            include_ignored,
+            max_chunks_per_file,
+        } => {
+            let mode = if convos { "convos".into() } else { mode };
             let args = json!({
-                "source": source, "mode": mode, "wing": wing, "limit": limit, "dry_run": dry_run,
+                "source": source, "mode": mode, "extract": extract, "wing": wing,
+                "keep_wing": keep_wing, "agent": agent, "limit": limit, "dry_run": dry_run,
+                "include_subagents": include_subagents, "no_gitignore": no_gitignore,
+                "include_ignored": include_ignored, "max_chunks_per_file": max_chunks_per_file,
             });
             show(&call("mempalace_mine", args).await?);
         }
+        Command::Sweep { source } => show(&palace.sweep(&source).await?),
+        Command::Split { .. } => unreachable!("handled before the palace is opened"),
         Command::Search { query, wing, room, limit, strategy, json } => {
             let args = json!({
                 "query": query.join(" "), "wing": wing, "room": room, "limit": limit,

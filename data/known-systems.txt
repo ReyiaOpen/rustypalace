@@ -1,0 +1,59 @@
+Claude Code
+Claude Desktop
+Claude Sonnet
+Claude Opus
+Claude Haiku
+Claude Sonnet 4.5
+Claude Sonnet 4.6
+Claude Opus 4.5
+Claude Opus 4.6
+Claude Opus 4.7
+Gemini Code Assist
+Gemini 1.5 Pro
+Gemini 2.5 Pro
+Gemini 2.5 Flash
+Gemini Pro
+Gemini Flash
+GitHub Copilot
+GitHub Copilot CLI
+Microsoft Copilot
+Visual Studio Code
+Visual Studio
+IntelliJ IDEA
+Android Studio
+Sublime Text
+Replit Agent
+Docker Desktop
+Docker Compose
+GitHub Actions
+GitHub Pages
+GitHub Codespaces
+GitHub Pull Request
+Hugging Face
+Stack Overflow
+Stack Exchange
+Hacker News
+Y Combinator
+Google Cloud Platform
+Amazon Web Services
+Microsoft Azure
+Azure DevOps
+Notion AI
+OpenAI API
+Anthropic Console
+GPT-4
+GPT-4o
+GPT-5
+Llama 3
+Llama 3.1
+Mistral Small
+Mistral Large
+Microsoft Word
+Microsoft Excel
+Microsoft PowerPoint
+Google Docs
+Google Sheets
+Google Drive
+Google Cloud
+Apple Watch
+Apple TV

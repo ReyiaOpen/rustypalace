@@ -163,6 +163,22 @@ pub fn convo_drawer_id(wing: &str, room: &str, source: &str, mode: &str, index: 
     format!("drawer_{wing}_{room}_{}", parts_hash(&[source, mode, &index.to_string()], 24))
 }
 
+/// Id of the row that marks a conversation file as done.
+pub fn registry_id(source: &str, mode: &str) -> String {
+    format!("_reg_{}", parts_hash(&[source, mode], 24))
+}
+
+/// Id of one live exchange. The time tells repeated exchanges apart.
+pub fn exchange_id(wing: &str, room: &str, source: &str, filed_at: &str, content: &str) -> String {
+    format!("drawer_{wing}_{room}_{}", parts_hash(&[source, filed_at, content], 24))
+}
+
+/// Another id for a row whose own id is held by a drawer that was moved.
+pub fn displaced_id(id: &str) -> String {
+    let prefix = id.rsplit_once('_').map_or("", |(p, _)| p);
+    format!("{prefix}_{}", parts_hash(&["displaced", id], 24))
+}
+
 pub fn triple_id(sub: &str, pred: &str, obj: &str, from: Option<&str>, recorded: &str) -> String {
     format!("t_{sub}_{pred}_{obj}_{}", parts_hash(&[from.unwrap_or("None"), recorded], 12))
 }
@@ -192,7 +208,7 @@ pub fn predicate_key(p: &str) -> String {
 
 // ---------------------------------------------------------------- stored text
 
-const ESCAPE_FLAG: &str = "_mempalace_escaped";
+pub const ESCAPE_FLAG: &str = "_mempalace_escaped";
 const ESCAPE_PREFIX: &str = "\u{1}mpesc:";
 
 fn escape(text: &str, changed: &mut bool) -> String {

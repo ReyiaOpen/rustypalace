@@ -64,11 +64,15 @@ pub struct NewDrawer {
     pub metadata: Map<String, Value>,
 }
 
-/// Rows an `upsert` deletes first, in the same transaction.
-pub enum Replace {
-    Nothing,
-    Matching(Value),
-    Ids(Vec<String>),
+/// What to do besides storing new drawers. Everything happens in one transaction.
+#[derive(Default)]
+pub struct Change {
+    /// Drawers to delete first.
+    pub delete: Vec<String>,
+    /// Drawers that keep their text and vector and get new metadata.
+    pub restamp: Vec<(String, Map<String, Value>)>,
+    /// Earlier text to keep as revisions.
+    pub journal: Vec<(String, String, Map<String, Value>)>,
 }
 
 /// Which rows a read covers.
@@ -246,6 +250,7 @@ CREATE TABLE IF NOT EXISTS rustypalace.tunnels (
     target_wing text NOT NULL, target_room text NOT NULL, label text NOT NULL DEFAULT '',
     source_drawer_id text, target_drawer_id text, traversals bigint NOT NULL DEFAULT 0,
     created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (palace, id));
+ALTER TABLE rustypalace.tunnels ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'explicit';
 CREATE TABLE IF NOT EXISTS rustypalace.hallways (
     palace text NOT NULL, id text NOT NULL, wing text NOT NULL, entity_a text NOT NULL,
     entity_b text NOT NULL, count bigint NOT NULL, rooms jsonb NOT NULL,
@@ -287,6 +292,11 @@ impl Store {
             bail!("row-level security applies to the shared layout only; add --layout shared");
         }
         let key = palace_key(settings)?;
+        let pool = crate::pg::pool(settings, &key)?;
+        Ok(Self::with_pool(settings.clone(), key, pool))
+    }
+
+    fn with_pool(settings: Settings, key: String, pool: Pool) -> Self {
         let collection = slug(&settings.collection, "collection");
         let (schema, name) = match settings.layout {
             Layout::PerPalace => (None, clamp(&format!("{key}_{collection}"))),
@@ -309,9 +319,9 @@ impl Store {
             Layout::Shared => format!("records_{key}_{collection}"),
             _ => name,
         };
-        Ok(Self {
-            pool: crate::pg::pool(settings, &key)?,
-            settings: settings.clone(),
+        Self {
+            pool,
+            settings,
             palace_key: key,
             table,
             schema,
@@ -320,7 +330,13 @@ impl Store {
             dimension: Mutex::new(None),
             indexes: Mutex::new(None),
             version: Mutex::new(None),
-        })
+        }
+    }
+
+    /// Another collection of the same palace. It shares the connections.
+    pub fn sibling(&self, collection: &str) -> Self {
+        let settings = Settings { collection: collection.to_owned(), ..self.settings.clone() };
+        Self::with_pool(settings, self.palace_key.clone(), self.pool.clone())
     }
 
     pub async fn conn(&self) -> Result<Object> {
@@ -502,14 +518,14 @@ impl Store {
 
     // ------------------------------------------------------------ writes
 
-    /// Inserts or replaces drawers in one statement, after deleting the rows `replace` names.
+    /// Inserts or replaces drawers in one statement, after making the other changes.
     /// Everything commits together, so a reader never sees half of a re-mined file.
     pub async fn upsert(
         &self,
         model: &str,
         rows: &[NewDrawer],
         vectors: Vec<Vec<f32>>,
-        replace: Replace,
+        change: Change,
     ) -> Result<()> {
         if rows.len() != vectors.len() {
             bail!("got {} vectors for {} drawers", vectors.len(), rows.len());
@@ -543,15 +559,27 @@ impl Store {
         }
         let mut conn = self.conn().await?;
         let tx = conn.transaction().await?;
-        let mut p = Params::default();
-        let doomed = match replace {
-            Replace::Nothing => None,
-            Replace::Matching(filter) => Some(to_sql(&filter, &mut p)?),
-            Replace::Ids(ids) => Some(format!("id = ANY({})", p.push(ids))),
-        };
-        if let Some(doomed) = doomed {
-            let sql = format!("DELETE FROM {} WHERE {} AND {doomed}", self.table, self.scope);
-            tx.execute(&sql, &p.refs()).await?;
+        for (id, document, meta) in &change.journal {
+            self.write_revision(&tx, id, document, &Value::Object(meta.clone())).await?;
+        }
+        if !change.delete.is_empty() {
+            let sql = format!("DELETE FROM {} WHERE {} AND id = ANY($1)", self.table, self.scope);
+            tx.execute(&sql, &[&change.delete]).await?;
+        }
+        if !change.restamp.is_empty() {
+            let (mut ids, mut metas) = (vec![], vec![]);
+            for (id, meta) in &change.restamp {
+                ids.push(id);
+                metas.push(text::encode_record("", meta)?.1);
+            }
+            // The mark for escaped text belongs to the stored text, which does not change.
+            let sql = format!(
+                "UPDATE {} SET updated_at = now(), metadata = r.m || CASE WHEN metadata ? $3
+                     THEN jsonb_build_object($3::text, 1) ELSE '{{}}' END
+                 FROM unnest($1::text[], $2::jsonb[]) AS r(i, m) WHERE {} AND id = r.i",
+                self.table, self.scope
+            );
+            tx.execute(&sql, &[&ids, &metas, &text::ESCAPE_FLAG]).await?;
         }
         let (columns, values, conflict) = match self.settings.layout {
             Layout::Shared => (
@@ -605,15 +633,24 @@ impl Store {
         Ok(self.conn().await?.execute(&sql, &[&ids]).await?)
     }
 
-    pub async fn save_revision(&self, drawer_id: &str, document: &str, meta: &Value) -> Result<()> {
+    async fn write_revision(
+        &self,
+        conn: &impl GenericClient,
+        id: &str,
+        document: &str,
+        meta: &Value,
+    ) -> Result<()> {
         let document = document.replace('\0', "\u{FFFD}");
         let sql =
             "INSERT INTO rustypalace.revisions (palace, collection, drawer_id, document, metadata)
                    VALUES ($1, $2, $3, $4, $5)";
-        let conn = self.conn().await?;
         let c = &self.settings.collection;
-        conn.execute(sql, &[&self.palace_key, c, &drawer_id, &document, meta]).await?;
+        conn.execute(sql, &[&self.palace_key, c, &id, &document, meta]).await?;
         Ok(())
+    }
+
+    pub async fn save_revision(&self, drawer_id: &str, document: &str, meta: &Value) -> Result<()> {
+        self.write_revision(&self.conn().await?, drawer_id, document, meta).await
     }
 
     pub async fn drop_revisions(&self, ids: &[String]) -> Result<u64> {
@@ -654,6 +691,46 @@ impl Store {
         );
         let rows = self.conn().await?.query(&sql, &[&ids]).await?;
         Ok(rows.iter().map(Self::row).collect())
+    }
+
+    /// Every row filed for a source, with the bookkeeping rows other reads leave out.
+    pub async fn source_rows(&self, source: &str) -> Result<Vec<Drawer>> {
+        if !self.exists().await? {
+            return Ok(vec![]);
+        }
+        let mut p = Params::default();
+        let filter = to_sql(&json!({"source_file": source}), &mut p)?;
+        let sql = format!(
+            "SELECT id, document, metadata, NULL::float8 FROM {} WHERE {} AND {filter} ORDER BY id",
+            self.table, self.scope
+        );
+        let rows = self.conn().await?.query(&sql, &p.refs()).await?;
+        Ok(rows.iter().map(Self::row).collect())
+    }
+
+    /// Counts all rows of `sources` for each combination of `fields`, bookkeeping included.
+    pub async fn source_states(
+        &self,
+        fields: &[&str],
+        sources: &[String],
+    ) -> Result<Vec<(Vec<Option<String>>, i64)>> {
+        if sources.is_empty() || !self.exists().await? {
+            return Ok(vec![]);
+        }
+        let columns: Vec<String> =
+            fields.iter().map(|f| format!("metadata->>{}", quote_literal(f))).collect();
+        let positions: Vec<String> = (1..=fields.len()).map(|i| i.to_string()).collect();
+        let sql = format!(
+            "SELECT {}, count(*) FROM {} WHERE {} AND metadata->>'source_file' = ANY($1)
+             GROUP BY {}",
+            columns.join(", "),
+            self.table,
+            self.scope,
+            positions.join(", ")
+        );
+        let rows = self.conn().await?.query(&sql, &[&sources]).await?;
+        let n = fields.len();
+        Ok(rows.iter().map(|r| ((0..n).map(|i| r.get(i)).collect(), r.get(n))).collect())
     }
 
     /// Rows for an id: the row itself, or all chunks of the entry the id names, in order.
