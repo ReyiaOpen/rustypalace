@@ -10,6 +10,7 @@ pub mod filing;
 pub mod formats;
 pub mod general;
 pub mod lang;
+pub mod media;
 pub mod project;
 pub mod registry;
 pub mod source;
@@ -48,6 +49,8 @@ pub enum Mode {
     Convos,
     /// PDF, Word, PowerPoint, Excel, RTF and EPUB files.
     Extract,
+    /// Images, audio and video.
+    Media,
 }
 
 #[derive(Clone, Default)]
@@ -65,6 +68,8 @@ pub struct Options {
     pub include_subagents: bool,
     pub no_gitignore: bool,
     pub include_ignored: Vec<String>,
+    /// The drawer that media belongs to.
+    pub related_drawer: Option<String>,
     /// Overrides the setting of the same name.
     pub max_chunks: Option<usize>,
 }
@@ -332,6 +337,9 @@ impl Shared {
 
 /// Mines a folder, or one transcript. Files that did not change are left alone.
 pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
+    if o.mode == Mode::Media {
+        return media::mine(palace, from, o).await;
+    }
     let root = project::resolve(from)?;
     ensure!(o.mode == Mode::Convos || root.is_dir(), "{from} is not a folder");
     let (store, settings) = (&palace.store, &palace.store.settings);
@@ -348,7 +356,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
     let config = match o.mode {
         Mode::Convos => Config::default(),
         // Documents are often in folders that are not projects.
-        Mode::Extract => Config::load(&root).unwrap_or_default(),
+        Mode::Extract | Mode::Media => Config::load(&root).unwrap_or_default(),
         Mode::Projects => Config::load(&root)?,
     };
     let folder = wing_slug(&root.file_name().unwrap_or_default().to_string_lossy());
@@ -356,7 +364,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
         Some(wing) => canonical_wing(wing)?,
         None => match o.mode {
             Mode::Convos => convo::default_wing(&root),
-            Mode::Extract => folder,
+            Mode::Extract | Mode::Media => folder,
             Mode::Projects => config.wing.clone(),
         },
     };
@@ -392,7 +400,9 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
         let files = match mode {
             Mode::Convos => convo::scan(&root, subagents, &mut skipped),
             Mode::Projects => project::scan(&root, &scan, &mut skipped),
-            Mode::Extract => project::walk(&root, &scan, &formats::is_document, &mut skipped),
+            Mode::Extract | Mode::Media => {
+                project::walk(&root, &scan, &formats::is_document, &mut skipped)
+            }
         };
         (files, skipped)
     })
@@ -402,7 +412,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
     let sources: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
     let (owner, extract) = match mode {
         Mode::Projects => (Producer::Project, None),
-        Mode::Extract => (Producer::Format, Some("format")),
+        Mode::Extract | Mode::Media => (Producer::Format, Some("format")),
         Mode::Convos if o.general => (Producer::Convo, Some("general")),
         Mode::Convos => (Producer::Convo, Some("exchange")),
     };
@@ -486,7 +496,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
     let mode = match mode {
         Mode::Projects => "projects",
         Mode::Convos => "convos",
-        Mode::Extract => "extract",
+        Mode::Extract | Mode::Media => "extract",
     };
     let mut out = json!({
         "success": report.failed == 0, "wing": wing, "mode": mode, "dry_run": o.dry_run,
@@ -713,6 +723,7 @@ pub fn parse_mode(value: Option<&str>) -> Result<Mode> {
         None | Some("projects") => Mode::Projects,
         Some("convos") => Mode::Convos,
         Some("extract") => Mode::Extract,
-        Some(other) => bail!("mode must be projects, convos or extract, not {other:?}"),
+        Some("media") => Mode::Media,
+        Some(other) => bail!("mode must be projects, convos, extract or media, not {other:?}"),
     })
 }

@@ -169,24 +169,42 @@ impl Embedder {
                 }
                 Ok(out)
             }
-            Self::Http { client, url, model, key } => {
+            Self::Http { model, .. } => {
                 let mut out = Vec::with_capacity(texts.len());
                 for batch in texts.chunks(64) {
-                    let mut request =
-                        client.post(url).json(&json!({"model": model, "input": batch}));
-                    if let Some(key) = key {
-                        request = request.bearer_auth(key);
-                    }
-                    let response = request.send().await.context("the embedding server is down")?;
-                    let status = response.status();
-                    if !status.is_success() {
-                        bail!("the embedding server answered {status}");
-                    }
-                    out.extend(parse_response(&response.json().await?, batch.len())?);
+                    let body = self.post(&json!({"model": model, "input": batch})).await?;
+                    out.extend(parse_response(&body, batch.len())?);
                 }
                 Ok(out)
             }
         }
+    }
+
+    /// One vector for a chat message that holds an image, audio or video.
+    pub async fn embed_message(&self, messages: Value) -> Result<Vec<f32>> {
+        let Self::Http { model, .. } = self else {
+            bail!("media needs --embedder http with a model that embeds it");
+        };
+        let request = json!({"model": model, "messages": messages, "encoding_format": "float"});
+        let vector = parse_response(&self.post(&request).await?, 1)?.remove(0);
+        ensure!(vector.iter().all(|x| x.is_finite()), "the embedding holds invalid numbers");
+        ensure!(vector.iter().any(|x| *x != 0.0), "the embedding is empty");
+        Ok(normalize(vector))
+    }
+
+    async fn post(&self, body: &Value) -> Result<Value> {
+        let Self::Http { client, url, key, .. } = self else { bail!("there is no server") };
+        let mut request = client.post(url).json(body);
+        if let Some(key) = key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.context("the embedding server is down")?;
+        let status = response.status();
+        if !status.is_success() {
+            let why: String = response.text().await.unwrap_or_default().chars().take(300).collect();
+            bail!("the embedding server answered {status}: {why}");
+        }
+        Ok(response.json().await?)
     }
 }
 

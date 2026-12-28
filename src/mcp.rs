@@ -294,6 +294,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "before": text(&format!("Only drawers filed before this {when}")),
                 "max_distance": number("Drop results further than this cosine distance (0 is identical, 2 is opposite)"),
                 "candidate_strategy": choice("vector searches by meaning (default), lexical by words, and union by both", &["vector", "union", "lexical"]),
+                "include_media": flag("Also find images, audio and video that were mined, by their meaning"),
             }),
         ),
         spec(
@@ -411,7 +412,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             &["source"],
             json!({
                 "source": text("Folder to read, or one transcript in convos mode"),
-                "mode": choice("projects for code and notes (default), convos for chat transcripts, extract for PDF, Word, PowerPoint, Excel, RTF and EPUB files", &["projects", "convos", "extract"]),
+                "mode": choice("projects for code and notes (default), convos for chat transcripts, extract for PDF, Word, PowerPoint, Excel, RTF and EPUB files, media for images, audio and video", &["projects", "convos", "extract", "media"]),
                 "extract": choice("In convos mode: one drawer per exchange (default), or general for decisions, preferences, milestones, problems and emotions", &["exchange", "general"]),
                 "wing": text("Wing to file in (default: the folder's name)"),
                 "agent": text("Name recorded on each drawer"),
@@ -420,6 +421,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "include_subagents": flag("In convos mode, also read subagent transcripts"),
                 "keep_wing": flag("In convos mode, leave transcripts already filed in the wing they are in"),
                 "no_gitignore": flag("Read files that .gitignore excludes"),
+                "related_drawer_id": text("In media mode, the drawer that the files belong to"),
                 "include_ignored": list("Paths to read even if .gitignore excludes them", json!({"type": "string"})),
                 "max_chunks_per_file": int("Skip a file that would make more drawers than this (0 for no limit)", 0, None),
             }),

@@ -102,6 +102,8 @@ pub struct Palace {
     pub store: Store,
     /// Short lines that name the topics of each mined file.
     pub closets: Store,
+    /// Images, audio and video, which are only referred to.
+    pub assets: Store,
     embedder: OnceCell<Arc<Embedder>>,
     notify: Arc<Notify>,
     listening: OnceLock<()>,
@@ -193,6 +195,7 @@ impl Palace {
         store.init().await?;
         Ok(Self {
             closets: store.sibling("mempalace_closets"),
+            assets: store.sibling("mempalace_assets"),
             store,
             embedder: OnceCell::new(),
             notify: Arc::new(Notify::new()),
@@ -604,6 +607,8 @@ impl Palace {
         let text: String = a.str("query")?.trim().chars().take(250).collect();
         let limit = a.int("limit", 5, 1, 100);
         let strategy = a.opt("candidate_strategy").unwrap_or("vector");
+        let media = a.flag("include_media", false);
+        ensure!(!media || strategy != "lexical", "media can only be found by meaning");
         let (wing, room, source) = (a.wing()?, a.room()?, a.opt("source_file"));
         let query = Query {
             filter: scope(wing.clone(), room.clone(), source),
@@ -683,12 +688,36 @@ impl Palace {
                 hit
             })
             .collect();
+        let results =
+            if media { self.with_media(&text, results, limit, a, &query).await? } else { results };
         Ok(json!({
             "query": text,
             "filters": {"wing": wing, "room": room, "source_file": source},
             "candidate_strategy": strategy, "candidates": total,
             "filtered_by_max_distance": total - kept, "results": results,
         }))
+    }
+
+    /// Adds media to the results. Words cannot be compared with pictures, so distance alone
+    /// decides the order.
+    async fn with_media(
+        &self,
+        text: &str,
+        mut results: Vec<Value>,
+        limit: i64,
+        a: &Args,
+        query: &Query,
+    ) -> Result<Vec<Value>> {
+        let vector = self.embed_query(text).await?;
+        let mut found = self.media_hits(&vector, limit, query).await?;
+        let distance = |hit: &Value| hit["distance"].as_f64().unwrap_or(2.0);
+        if let Some(max) = a.float("max_distance") {
+            found.retain(|hit| distance(hit) <= max);
+        }
+        results.append(&mut found);
+        results.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+        results.truncate(limit as usize);
+        Ok(results)
     }
 
     pub async fn duplicates(&self, content: &str, threshold: f64) -> Result<Vec<Value>> {
@@ -1066,6 +1095,7 @@ impl Palace {
                     agent: a.opt("agent").unwrap_or("mempalace").into(),
                     limit: a.int("limit", 0, 0, i64::MAX) as usize,
                     dry_run: a.flag("dry_run", false),
+                    related_drawer: a.owned("related_drawer_id"),
                     general: a.opt("extract") == Some("general"),
                     include_subagents: a.flag("include_subagents", false),
                     no_gitignore: a.flag("no_gitignore", false),

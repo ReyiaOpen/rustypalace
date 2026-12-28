@@ -184,3 +184,82 @@ async fn a_diary_is_filed_by_entry() {
     let closets = p.closets.list(&Query::default(), None, 0, false).await.unwrap();
     assert!(closets.len() == 1 && closets[0].id.starts_with("closet_diary_"));
 }
+
+/// Stands in for a model that places pictures near words: the first letter decides the vector.
+async fn embedder() -> String {
+    let answer = |Json(body): Json<Value>| async move {
+        let vector = |letter: Option<char>| match letter {
+            Some('c') => json!([1.0, 0.1, 0.0]),
+            Some('d') => json!([0.0, 2.0, 0.0]),
+            _ => json!([0.0, 0.1, 1.0]),
+        };
+        let vectors: Vec<Value> = if let Some(part) = body["messages"][0]["content"].get(0) {
+            let kind = part["type"].as_str().unwrap();
+            let url = part[kind]["url"].as_str().unwrap();
+            let data = url.split_once(";base64,").unwrap().1;
+            use base64::Engine;
+            let raw = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+            if raw == b"broken" {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            vec![vector(raw.first().map(|b| char::from(*b)))]
+        } else {
+            let texts = body["input"].as_array().unwrap().iter();
+            texts.map(|t| vector(t.as_str().unwrap().chars().next())).collect()
+        };
+        let data: Vec<Value> = vectors.into_iter().map(|v| json!({"embedding": v})).collect();
+        Ok(Json(json!({"data": data})))
+    };
+    let app = axum::Router::new().route("/v1/embeddings", post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn media_is_found_by_words() {
+    let Ok(dsn) = std::env::var("RUSTYPALACE_TEST_DSN") else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Holiday");
+    std::fs::create_dir_all(root.join(".thumbs")).unwrap();
+    for (name, bytes) in [
+        ("a.png", "cat"),
+        ("b.mp3", "dog"),
+        ("c.mp4", "broken"),
+        ("d.txt", "x"),
+        (".thumbs/a.png", "cat"),
+    ] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let unique = format!("/test/media/{}", hex::encode(rand::random::<[u8; 6]>()));
+    let url = embedder().await;
+    let cli = Cli::parse_from([
+        "test",
+        "--dsn",
+        &dsn,
+        "--palace",
+        &unique,
+        "--embedder",
+        "http",
+        "--embed-url",
+        &url,
+        "--embed-model",
+        "m",
+    ]);
+    let p = Palace::open(&cli.settings).await.unwrap();
+    let note = json!({"wing": "holiday", "room": "notes", "content": "zebra crossing"});
+    let note = call(&p, "mempalace_add_drawer", note).await["drawer_id"].clone();
+    let mine = json!({"source": root, "mode": "media", "related_drawer_id": note});
+    let done = call(&p, "mempalace_mine", mine.clone()).await;
+    assert_eq!((&done["files_filed"], &done["files_failed"]), (&json!(2), &json!(1)), "{done}");
+    assert_eq!(call(&p, "mempalace_mine", mine).await["files_unchanged"], 2);
+
+    let query = json!({"query": "cat pictures", "include_media": true});
+    let found = call(&p, "mempalace_search", query).await["results"].clone();
+    assert_eq!((&found[0]["title"], &found[0]["media_type"]), (&json!("a.png"), &json!("image")));
+    assert_eq!((&found[0]["available"], &found[0]["drawer_id"]), (&json!(true), &note));
+    assert_eq!(found.as_array().unwrap().len(), 3);
+    let plain = call(&p, "mempalace_search", json!({"query": "cat pictures"})).await;
+    assert_eq!(plain["results"].as_array().unwrap().len(), 1, "media is only found when asked for");
+}

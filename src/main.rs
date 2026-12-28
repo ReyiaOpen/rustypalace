@@ -70,8 +70,8 @@ enum Command {
     Mine {
         source: String,
         /// projects for code and notes, convos for chat transcripts, or extract for PDF, Word,
-        /// PowerPoint, Excel, RTF and EPUB files.
-        #[arg(long, default_value = "projects", value_parser = ["projects", "convos", "extract"])]
+        /// PowerPoint, Excel, RTF and EPUB files, or media for images, audio and video.
+        #[arg(long, default_value = "projects", value_parser = ["projects", "convos", "extract", "media"])]
         mode: String,
         /// Same as --mode convos.
         #[arg(long, conflicts_with = "mode")]
@@ -107,6 +107,9 @@ enum Command {
         /// First find out again whether the files are conversations with an AI.
         #[arg(long)]
         redetect_origin: bool,
+        /// For media: the drawer that the files belong to.
+        #[arg(long)]
+        related_drawer_id: Option<String>,
     },
     /// File every message of Claude Code transcripts that mining missed, one drawer each.
     Sweep { source: String },
@@ -160,6 +163,9 @@ enum Command {
         /// vector, union or lexical.
         #[arg(long, default_value = "union")]
         strategy: String,
+        /// Also find images, audio and video by their meaning.
+        #[arg(long)]
+        include_media: bool,
         #[arg(long)]
         json: bool,
     },
@@ -360,6 +366,7 @@ async fn start() -> Result<()> {
             include_ignored,
             max_chunks_per_file,
             redetect_origin,
+            related_drawer_id,
         } => {
             if redetect_origin {
                 let root = project::resolve(&source)?;
@@ -371,6 +378,7 @@ async fn start() -> Result<()> {
                 "keep_wing": keep_wing, "agent": agent, "limit": limit, "dry_run": dry_run,
                 "include_subagents": include_subagents, "no_gitignore": no_gitignore,
                 "include_ignored": include_ignored, "max_chunks_per_file": max_chunks_per_file,
+                "related_drawer_id": related_drawer_id,
             });
             show(&call("mempalace_mine", args).await?);
         }
@@ -394,10 +402,10 @@ async fn start() -> Result<()> {
             unreachable!("handled before the palace is opened")
         }
         Command::WakeUp { wing } => println!("{}", palace.wake_up(wing.as_deref()).await?),
-        Command::Search { query, wing, room, limit, strategy, json } => {
+        Command::Search { query, wing, room, limit, strategy, include_media, json } => {
             let args = json!({
                 "query": query.join(" "), "wing": wing, "room": room, "limit": limit,
-                "candidate_strategy": strategy,
+                "candidate_strategy": strategy, "include_media": include_media,
             });
             let found = call("mempalace_search", args).await?;
             if json {
