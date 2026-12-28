@@ -15,7 +15,7 @@ use super::spell::Speller;
 use crate::text::parse_instant;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Role {
+pub enum Role {
     User,
     Assistant,
 }
@@ -550,7 +550,7 @@ fn codex(lines: &[Value], r: &mut Reading) -> Option<String> {
 }
 
 /// A Codex response item, without the context Codex sends in the user's name.
-fn codex_message(payload: &Value) -> Option<(Role, String)> {
+pub fn codex_message(payload: &Value) -> Option<(Role, String)> {
     static IMAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^</?image\b[^>]*>$").unwrap());
     const CONTEXT: &[&str] = &[
         "<environment_context>",

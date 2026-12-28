@@ -67,6 +67,18 @@ pub struct Options {
     pub max_chunks: Option<usize>,
 }
 
+/// Two mines of one palace would replace each other's drawers.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another mine is already running on this palace")
+    }
+}
+
+impl std::error::Error for Busy {}
+
 #[derive(Default)]
 struct Report {
     files: usize,
@@ -325,7 +337,9 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
         true => None,
         false => {
             let lock = store.mining_lock().await?;
-            ensure!(lock.is_some(), "another mine is already running on this palace");
+            if lock.is_none() {
+                return Err(Busy.into());
+            }
             lock
         }
     };

@@ -454,7 +454,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             json!({
                 "agent_name": text("Your name"),
                 "last_n": int("Entries to read (default 10)", 1, Some(100)),
-                "wing": text("Wing to read from (default: your own)"),
+                "wing": text("Wing to read from (default: all)"),
             }),
         ),
         spec(
@@ -463,7 +463,8 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             "Show the settings that client hooks read, or change them.",
             &[],
             json!({
-                "silent_save": flag("Save in the background"),
+                "auto_save": flag("Save conversations at all"),
+                "silent_save": flag("Save in the background, and do not ask the agent to do it"),
                 "desktop_toast": flag("Show a desktop notification after a save"),
             }),
         ),
@@ -643,6 +644,13 @@ fn check(schema: &Value, value: &Value, path: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What is wrong with a tool's arguments, if anything. Tools that do not exist are not checked.
+pub fn explain(name: &str, mut args: Map<String, Value>) -> Option<String> {
+    args.retain(|_, v| !v.is_null());
+    let schema = Value::Object(find(name)?.schema.clone());
+    check(&schema, &Value::Object(args), "arguments").err().map(|e| format!("{e:#}"))
 }
 
 /// Checks access and arguments, then runs a tool.

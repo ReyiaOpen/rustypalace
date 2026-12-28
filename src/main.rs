@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,6 +7,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
 use rustypalace::config::{IndexKind, Precision, Settings};
+use rustypalace::hooks;
 use rustypalace::http::{self, HttpOptions};
 use rustypalace::mcp::{self, Server};
 use rustypalace::mesh;
@@ -145,9 +147,48 @@ enum Command {
         #[arg(default_value = "{}")]
         arguments: String,
     },
+    /// Print the text to start a conversation with: who the agent is and what matters most.
+    WakeUp {
+        #[arg(long)]
+        wing: Option<String>,
+    },
+    /// Save conversations automatically from AI clients.
+    #[command(subcommand)]
+    Hook(HookCommand),
     /// Inspect PostgreSQL and manage indexes.
     #[command(subcommand)]
     Pg(PgCommand),
+}
+
+#[derive(Subcommand)]
+enum HookCommand {
+    /// Answer a hook. Clients call this, with what happened as JSON on standard input.
+    Run {
+        #[arg(long, value_enum)]
+        hook: hooks::Event,
+        #[arg(long, value_enum, default_value = "claude-code")]
+        harness: hooks::Client,
+        #[arg(long, hide = true)]
+        job: Option<PathBuf>,
+    },
+    /// Add the hooks to a client's settings.
+    Install {
+        #[arg(long, value_enum)]
+        harness: hooks::Client,
+        /// Only for the project in this folder.
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Show the settings without writing them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Take the hooks out of a client's settings.
+    Uninstall {
+        #[arg(long, value_enum)]
+        harness: hooks::Client,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -184,8 +225,28 @@ fn show(value: &Value) {
     println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Desktop apps start hooks and servers without the user's shell settings, so those can also be
+/// kept in a file. What is set already wins.
+fn load_settings_file() {
+    let home = || dirs::home_dir().unwrap_or_default().join(".mempalace");
+    let folder = std::env::var_os("RUSTYPALACE_STATE_DIR").map_or_else(home, PathBuf::from);
+    let text = std::fs::read_to_string(folder.join("rustypalace.env")).unwrap_or_default();
+    for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        let Some((name, value)) = line.split_once('=') else { continue };
+        let name = name.trim();
+        if !name.is_empty() && std::env::var_os(name).is_none() {
+            // SAFETY: no other thread has started yet.
+            unsafe { std::env::set_var(name, value.trim().trim_matches(['"', '\''])) };
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    load_settings_file();
+    tokio::runtime::Runtime::new()?.block_on(start())
+}
+
+async fn start() -> Result<()> {
     let cli = Cli::parse();
     // Standard output carries MCP messages, so logs go to standard error.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -199,6 +260,12 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Hooks open the database themselves, because they must answer even when it is down.
+    let command = match cli.command {
+        Command::Hook(command) => return hook(&cli.settings, command).await,
+        other => other,
+    };
+
     let palace = Arc::new(Palace::open(&cli.settings).await?);
     let access = Access { write: true, files: true };
     let call = |tool: &'static str, mut args: Value| {
@@ -211,7 +278,7 @@ async fn main() -> Result<()> {
             mcp::run(&palace, tool, args.as_object().cloned().unwrap_or_default(), access).await
         }
     };
-    match cli.command {
+    match command {
         Command::Init => show(&palace.store.describe().await?),
         Command::Mcp { read_only } => {
             let access = Access { write: !read_only, files: !read_only };
@@ -250,7 +317,10 @@ async fn main() -> Result<()> {
             show(&call("mempalace_mine", args).await?);
         }
         Command::Sweep { source } => show(&palace.sweep(&source).await?),
-        Command::Split { .. } => unreachable!("handled before the palace is opened"),
+        Command::Split { .. } | Command::Hook(_) => {
+            unreachable!("handled before the palace is opened")
+        }
+        Command::WakeUp { wing } => println!("{}", palace.wake_up(wing.as_deref()).await?),
         Command::Search { query, wing, room, limit, strategy, json } => {
             let args = json!({
                 "query": query.join(" "), "wing": wing, "room": room, "limit": limit,
@@ -318,4 +388,30 @@ async fn main() -> Result<()> {
         },
     }
     Ok(())
+}
+
+async fn hook(settings: &Settings, command: HookCommand) -> Result<()> {
+    let installed = |harness, project: Option<PathBuf>, remove, dry_run| {
+        let (path, config) = hooks::install(harness, project.as_deref(), remove, dry_run)?;
+        if dry_run {
+            show(&config);
+        } else {
+            println!("{} is up to date. Restart the client.", path.display());
+        }
+        Ok(())
+    };
+    match command {
+        HookCommand::Run { job: Some(job), .. } => hooks::work(settings, &job).await,
+        HookCommand::Run { hook, harness, job: None } => {
+            let mut input = String::new();
+            let _ = std::io::stdin().read_to_string(&mut input);
+            let (answer, code) = hooks::run(settings, harness, hook, &input).await;
+            println!("{answer}");
+            std::process::exit(code);
+        }
+        HookCommand::Install { harness, project, dry_run } => {
+            installed(harness, project, false, dry_run)
+        }
+        HookCommand::Uninstall { harness, project } => installed(harness, project, true, false),
+    }
 }
