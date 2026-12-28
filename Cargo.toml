@@ -23,7 +23,7 @@ libc = "0.2"
 pgvector = { version = "0.4", features = ["postgres"] }
 rand = "0.9"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
 rmcp = { version = "3.17", features = ["server", "transport-io", "transport-streamable-http-server"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"

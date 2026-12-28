@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use tokio::time::Instant;
-use tokio_postgres::Row;
+use tokio_postgres::{Row, Transaction};
 
 use crate::filter::Params;
 use crate::pg::CHANNEL;
@@ -21,6 +21,12 @@ const MAX_ARTIFACT: usize = 4 * 1024 * 1024;
 const MAX_METADATA: usize = 64 * 1024;
 const STATUSES: &[&str] =
     &["open", "claimed", "ready", "applied", "blocked", "failed", "superseded"];
+/// The largest whole number that every JSON reader keeps exact.
+pub const MAX_SEQ: i64 = (1 << 53) - 1;
+/// How far another machine's clock may run ahead before its time is ignored.
+const MAX_DRIFT_MS: i64 = 60_000;
+const LOCK_LOG: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended('rustypalace-log:' || $1::text, 0))";
 const KINDS: &[&str] = &["patch", "file", "log", "json", "note"];
 
 #[derive(Default, Clone)]
@@ -78,6 +84,24 @@ fn optional(value: &Option<String>, field: &str) -> Result<Option<String>> {
     }
 }
 
+fn event_type(value: &str) -> Result<String> {
+    static KIND: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_.\-]{0,63}$").unwrap());
+    let kind = value.trim();
+    if !KIND.is_match(kind) {
+        bail!("type {kind:?} must be lower-case letters, digits, '.', '_' or '-' (64 at most)");
+    }
+    Ok(kind.to_owned())
+}
+
+fn status(value: &Option<String>) -> Result<Option<String>> {
+    let status = optional(value, "status")?;
+    if let Some(s) = status.as_deref().filter(|s| !STATUSES.contains(s)) {
+        bail!("status {s:?} is not one of: {}", STATUSES.join(", "));
+    }
+    Ok(status)
+}
+
 fn payload(value: &str, max: usize, field: &str) -> Result<()> {
     if value.contains('\0') {
         bail!("{field} contains null bytes");
@@ -110,6 +134,8 @@ fn event(row: &Row) -> Value {
         "base_commit": text("base_commit"), "status": text("status"), "body": text("body"),
         "created_at": text("created_at"), "metadata": row.get::<_, Value>("metadata"),
         "artifact_ids": row.get::<_, Vec<String>>("artifact_ids"),
+        "origin_replica": text("origin_replica"), "origin_seq": row.get::<_, Option<i64>>("origin_seq"),
+        "hlc": text("hlc"),
     })
 }
 
@@ -124,16 +150,8 @@ impl<'a> Logstream<'a> {
     }
 
     pub async fn append(&self, e: NewEvent) -> Result<Value> {
-        static KIND: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_.\-]{0,63}$").unwrap());
-        let kind = e.kind.trim();
-        if !KIND.is_match(kind) {
-            bail!("type {kind:?} must be lower-case letters, digits, '.', '_' or '-' (64 at most)");
-        }
-        let status = optional(&e.status, "status")?;
-        if let Some(s) = status.as_deref().filter(|s| !STATUSES.contains(s)) {
-            bail!("status {s:?} is not one of: {}", STATUSES.join(", "));
-        }
+        let kind = event_type(&e.kind)?;
+        let status = status(&e.status)?;
         payload(&e.body, MAX_BODY, "body")?;
         let meta = metadata(&e.metadata)?;
         let mut artifacts: Vec<String> = Vec::new();
@@ -147,9 +165,9 @@ impl<'a> Logstream<'a> {
         let tx = conn.transaction().await?;
         // Appends commit in `seq` order. Without this lock a reader could see event 8, move its
         // cursor past it, and then miss event 7 when that commits.
-        let sql =
-            "SELECT pg_advisory_xact_lock(hashtextextended('rustypalace-log:' || $1::text, 0))";
-        tx.execute(sql, &[palace]).await?;
+        tx.execute(LOCK_LOG, &[palace]).await?;
+        let replica = self.replica_in(&tx).await?;
+        let clock = self.tick(&tx, &replica).await?;
         let sql = "SELECT a FROM unnest($2::text[]) a WHERE NOT EXISTS
                    (SELECT 1 FROM rustypalace.artifacts WHERE palace = $1 AND id = a) LIMIT 1";
         if let Some(row) = tx.query_opt(sql, &[palace, &artifacts]).await? {
@@ -159,8 +177,10 @@ impl<'a> Logstream<'a> {
             .query_one(
                 "INSERT INTO rustypalace.events (palace, id, type, stream, room, topic, from_agent,
                      to_agent, correlation_id, branch, base_commit, status, body, metadata,
-                     artifact_ids, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                     artifact_ids, created_at, origin_replica, hlc, seq, origin_seq)
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                     $17, $18, n, n
+                 FROM nextval(pg_get_serial_sequence('rustypalace.events', 'seq')) AS n
                  RETURNING *",
                 &[
                     palace,
@@ -179,6 +199,8 @@ impl<'a> Logstream<'a> {
                     &meta,
                     &artifacts,
                     &now_z(),
+                    &replica,
+                    &clock,
                 ],
             )
             .await?;
@@ -291,11 +313,14 @@ impl<'a> Logstream<'a> {
         payload(content, MAX_ARTIFACT, "content")?;
         let (id, digest) = (stamped_id("art"), sha256_hex(content.as_bytes()));
         let (by, at, size) = (routing(by, "created_by")?, now_z(), content.len() as i64);
+        let replica = self.replica().await?;
         self.store
             .conn()
             .await?
             .execute(
-                "INSERT INTO rustypalace.artifacts VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                "INSERT INTO rustypalace.artifacts (palace, id, kind, sha256, size_bytes, content,
+                     created_by, created_at, metadata, origin_replica)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
                 &[
                     &self.store.palace_key,
                     &id,
@@ -306,6 +331,7 @@ impl<'a> Logstream<'a> {
                     &by,
                     &at,
                     &metadata(meta)?,
+                    &replica,
                 ],
             )
             .await?;
@@ -338,9 +364,221 @@ impl<'a> Logstream<'a> {
                 "created_by": r.get::<_, String>("created_by"),
                 "created_at": r.get::<_, String>("created_at"),
                 "metadata": r.get::<_, Value>("metadata"),
+                "origin_replica": r.get::<_, Option<String>>("origin_replica"),
             })
         }))
     }
+
+    // ------------------------------------------------------------ several machines
+
+    /// The name of this palace among the machines it is synced with. It is kept in the database,
+    /// because every process that uses one database is the same replica.
+    pub async fn replica(&self) -> Result<String> {
+        let mut conn = self.store.conn().await?;
+        let tx = conn.transaction().await?;
+        let name = self.replica_in(&tx).await?;
+        tx.commit().await?;
+        Ok(name)
+    }
+
+    async fn replica_in(&self, tx: &Transaction<'_>) -> Result<String> {
+        let palace = &self.store.palace_key;
+        let find = "SELECT value->>'replica_id' FROM rustypalace.settings
+                    WHERE palace = $1 AND key = 'replica'";
+        if let Some(row) = tx.query_opt(find, &[palace]).await? {
+            return Ok(row.get(0));
+        }
+        tx.execute(LOCK_LOG, &[palace]).await?;
+        let new = json!({"replica_id": format!("rep_{}", hex::encode(rand::random::<[u8; 16]>()))});
+        let add =
+            "INSERT INTO rustypalace.settings VALUES ($1, 'replica', $2) ON CONFLICT DO NOTHING";
+        tx.execute(add, &[palace, &new]).await?;
+        let name: String = tx.query_one(find, &[palace]).await?.get(0);
+        // Events from before this version were all written here.
+        tx.execute(
+            "UPDATE rustypalace.events SET origin_replica = $2, origin_seq = seq,
+                 hlc = lpad((extract(epoch FROM coalesce(rustypalace.instant(created_at), now()))
+                     * 1000)::bigint::text, 13, '0') || '-000000-' || $2
+             WHERE palace = $1 AND origin_replica IS NULL",
+            &[palace, &name],
+        )
+        .await?;
+        Ok(name)
+    }
+
+    /// The next time of a hybrid logical clock: the wall clock, unless an event already in the
+    /// log is later. Called with the log locked, so that times only go up.
+    async fn tick(&self, tx: &Transaction<'_>, replica: &str) -> Result<String> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let sql = "SELECT max(hlc) FROM rustypalace.events WHERE palace = $1 AND hlc < $2";
+        let bound = format!("{:013}", now + MAX_DRIFT_MS + 1);
+        let last: Option<String> =
+            tx.query_one(sql, &[&self.store.palace_key, &bound]).await?.get(0);
+        let (ms, count) = match last.as_deref().and_then(clock) {
+            Some((ms, count)) if ms >= now => match count < 0xff_ffff {
+                true => (ms, count + 1),
+                false => (ms + 1, 0),
+            },
+            _ => (now, 0),
+        };
+        Ok(format!("{ms:013}-{count:06x}-{replica}"))
+    }
+
+    /// The last event known from every replica. Two machines compare these to see what to fetch.
+    pub async fn version_vector(&self) -> Result<Map<String, Value>> {
+        self.replica().await?;
+        let sql = "SELECT origin_replica, max(origin_seq) FROM rustypalace.events
+                   WHERE palace = $1 AND origin_replica IS NOT NULL GROUP BY 1 ORDER BY 1";
+        let rows = self.store.conn().await?.query(sql, &[&self.store.palace_key]).await?;
+        Ok(rows.iter().map(|r| (r.get(0), json!(r.get::<_, i64>(1)))).collect())
+    }
+
+    /// Events written on one replica, in the order they were written.
+    pub async fn operations(&self, origin: &str, after: i64, limit: i64) -> Result<Vec<Value>> {
+        ensure!(after >= 0, "after must not be negative");
+        ensure!(limit >= 1, "limit must be at least 1");
+        let sql = "SELECT * FROM rustypalace.events
+                   WHERE palace = $1 AND origin_replica = $2 AND origin_seq > $3
+                   ORDER BY origin_seq LIMIT $4";
+        let (origin, limit) = (routing(origin, "origin")?, limit.min(500));
+        let conn = self.store.conn().await?;
+        let rows = conn.query(sql, &[&self.store.palace_key, &origin, &after, &limit]).await?;
+        Ok(rows.iter().map(event).collect())
+    }
+
+    pub async fn has_artifact(&self, id: &str) -> Result<bool> {
+        let sql = "SELECT 1 FROM rustypalace.artifacts WHERE palace = $1 AND id = $2";
+        let conn = self.store.conn().await?;
+        Ok(conn.query_opt(sql, &[&self.store.palace_key, &id]).await?.is_some())
+    }
+
+    /// Adds an event from another machine exactly as it was written there. Returns whether it was
+    /// new. It passes the checks local events pass, because a peer can send anything.
+    pub async fn apply_event(&self, e: &Value, origin: &str) -> Result<bool> {
+        let given = |field: &str| match &e[field] {
+            Value::Null => Ok(None),
+            Value::String(s) => Ok(Some(s.clone())),
+            _ => bail!("{field} is not a string"),
+        };
+        let needed = |field: &str| routing(&given(field)?.unwrap_or_default(), field);
+        let maybe = |field: &str| optional(&given(field)?, field);
+        let id = needed("id")?;
+        ensure!(needed("origin_replica")? == origin, "event {id:?} is not from {origin:?}");
+        let seq = e["origin_seq"].as_i64().filter(|n| (1..=MAX_SEQ).contains(n));
+        let seq = seq.with_context(|| format!("event {id:?} has no valid origin_seq"))?;
+        let hlc = needed("hlc")?;
+        ensure!(clock(&hlc).is_some(), "event {id:?} has no valid hlc");
+        let kind = event_type(&needed("type")?)?;
+        let status = status(&given("status")?)?;
+        let body = given("body")?.unwrap_or_default();
+        payload(&body, MAX_BODY, "body")?;
+        let meta = match &e["metadata"] {
+            Value::Null => Map::new(),
+            Value::Object(o) => o.clone(),
+            _ => bail!("metadata is not an object"),
+        };
+        let mut artifacts: Vec<String> = Vec::new();
+        for id in e["artifact_ids"].as_array().into_iter().flatten() {
+            let id = routing(id.as_str().unwrap_or_default(), "artifact_id")?;
+            if !artifacts.contains(&id) {
+                artifacts.push(id);
+            }
+        }
+        let palace = &self.store.palace_key;
+        let mut conn = self.store.conn().await?;
+        let tx = conn.transaction().await?;
+        tx.execute(LOCK_LOG, &[palace]).await?;
+        if self.replica_in(&tx).await? == origin {
+            return Ok(false);
+        }
+        let sql = "SELECT a FROM unnest($2::text[]) a WHERE NOT EXISTS
+                   (SELECT 1 FROM rustypalace.artifacts WHERE palace = $1 AND id = a) LIMIT 1";
+        if let Some(row) = tx.query_opt(sql, &[palace, &artifacts]).await? {
+            bail!("event {id:?} needs artifact {:?}, which is not here", row.get::<_, String>(0));
+        }
+        let new = tx
+            .execute(
+                "INSERT INTO rustypalace.events (palace, id, type, stream, room, topic, from_agent,
+                     to_agent, correlation_id, branch, base_commit, status, body, metadata,
+                     artifact_ids, created_at, origin_replica, origin_seq, hlc)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                     $17, $18, $19) ON CONFLICT DO NOTHING",
+                &[
+                    palace,
+                    &id,
+                    &kind,
+                    &needed("stream")?,
+                    &needed("room")?,
+                    &maybe("topic")?,
+                    &needed("from_agent")?,
+                    &maybe("to_agent")?,
+                    &maybe("correlation_id")?,
+                    &maybe("branch")?,
+                    &maybe("base_commit")?,
+                    &status,
+                    &body,
+                    &metadata(&meta)?,
+                    &artifacts,
+                    &needed("created_at")?,
+                    &origin,
+                    &seq,
+                    &hlc,
+                ],
+            )
+            .await?;
+        tx.execute("SELECT pg_notify($1, '')", &[&CHANNEL]).await?;
+        tx.commit().await?;
+        Ok(new == 1)
+    }
+
+    /// Adds an artifact from another machine, after checking its hash. Returns whether it was new.
+    pub async fn apply_artifact(&self, a: &Value) -> Result<bool> {
+        let text = |field: &str| a[field].as_str().unwrap_or_default();
+        let id = routing(text("id"), "id")?;
+        let (kind, content) = (text("kind"), text("content"));
+        ensure!(KINDS.contains(&kind), "artifact {id:?} has an unknown kind {kind:?}");
+        ensure!(!content.is_empty(), "artifact {id:?} is empty");
+        payload(content, MAX_ARTIFACT, "content")?;
+        let digest = sha256_hex(content.as_bytes());
+        ensure!(text("sha256") == digest, "artifact {id:?} does not match its hash");
+        let origin = a["origin_replica"].as_str().map(str::to_owned);
+        let meta = a["metadata"].as_object().cloned().unwrap_or_default();
+        let new = self
+            .store
+            .conn()
+            .await?
+            .execute(
+                "INSERT INTO rustypalace.artifacts (palace, id, kind, sha256, size_bytes, content,
+                     created_by, created_at, metadata, origin_replica)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
+                &[
+                    &self.store.palace_key,
+                    &id,
+                    &kind,
+                    &digest,
+                    &(content.len() as i64),
+                    &content,
+                    &routing(text("created_by"), "created_by")?,
+                    &routing(text("created_at"), "created_at")?,
+                    &metadata(&meta)?,
+                    &optional(&origin, "origin_replica")?,
+                ],
+            )
+            .await?;
+        Ok(new == 1)
+    }
+}
+
+/// The time and the counter in a clock value such as `1783038849123-000000-rep_ab12`.
+fn clock(value: &str) -> Option<(i64, u32)> {
+    let mut parts = value.splitn(3, '-');
+    let (ms, count, replica) = (parts.next()?, parts.next()?, parts.next()?);
+    let digits = ms.len() == 13 && ms.bytes().all(|b| b.is_ascii_digit());
+    let hex = count.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !digits || !hex || count.len() != 6 || replica.is_empty() {
+        return None;
+    }
+    Some((ms.parse().ok()?, u32::from_str_radix(count, 16).ok()?))
 }
 
 /// Shortens an event's body for scanning long lists.

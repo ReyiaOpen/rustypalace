@@ -1,6 +1,6 @@
 //! Settings, shared by the command line and the environment.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
 
@@ -169,6 +169,12 @@ pub struct Settings {
     /// Folder with the files of confirmed names, shared with Python MemPalace.
     #[arg(long, global = true, env = "RUSTYPALACE_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
+    /// The machines to sync the logstream with (default: peers.json in the palace folder).
+    #[arg(long, global = true, env = "RUSTYPALACE_PEERS")]
+    pub peers: Option<PathBuf>,
+    /// Seconds between syncs while the HTTP server runs. 0 turns them off.
+    #[arg(long, global = true, env = "MEMPALACE_SYNC_INTERVAL", default_value_t = 15.0)]
+    pub sync_interval: f64,
     /// Do not rebuild hallways after mining into a wing with more drawers than this. 0: no limit.
     #[arg(
         long,
@@ -194,6 +200,25 @@ impl Settings {
         }
         let home = dirs::home_dir().unwrap_or_default();
         home.join(".mempalace").join("palace").to_string_lossy().into_owned()
+    }
+
+    pub fn peers_file(&self) -> PathBuf {
+        self.peers.clone().unwrap_or_else(|| Path::new(&self.palace_path()).join("peers.json"))
+    }
+
+    pub fn host_name(&self) -> String {
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
+        let name = name.or_else(|| std::env::var("HOSTNAME").ok()).unwrap_or_default();
+        name.trim().to_owned()
+    }
+
+    /// The model that makes the vectors, in the words of the settings.
+    pub fn embedder_name(&self) -> String {
+        match self.embedder {
+            EmbedderKind::Http => self.embed_model.clone().unwrap_or_else(|| "http".into()),
+            EmbedderKind::Minilm => "minilm".into(),
+            EmbedderKind::Hash => "hash".into(),
+        }
     }
 
     pub fn state_dir(&self) -> PathBuf {

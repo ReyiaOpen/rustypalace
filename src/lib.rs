@@ -9,6 +9,7 @@ pub mod kg;
 pub mod llm;
 pub mod logstream;
 pub mod mcp;
+pub mod mesh;
 pub mod mine;
 pub mod palace;
 pub mod pg;

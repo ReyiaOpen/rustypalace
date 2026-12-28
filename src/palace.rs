@@ -308,7 +308,7 @@ impl Palace {
         Ok(hits)
     }
 
-    fn log(&self) -> Logstream<'_> {
+    pub fn log(&self) -> Logstream<'_> {
         Logstream::new(&self.store, self.notify.clone())
     }
 
@@ -735,13 +735,13 @@ impl Palace {
 
     // ------------------------------------------------------------ settings and events
 
-    async fn setting(&self, key: &str) -> Result<Option<Value>> {
+    pub(crate) async fn setting(&self, key: &str) -> Result<Option<Value>> {
         let sql = "SELECT value FROM rustypalace.settings WHERE palace = $1 AND key = $2";
         let conn = self.store.conn().await?;
         Ok(conn.query_opt(sql, &[&self.store.palace_key, &key]).await?.map(|r| r.get(0)))
     }
 
-    async fn set_setting(&self, key: &str, value: Value) -> Result<()> {
+    pub(crate) async fn set_setting(&self, key: &str, value: Value) -> Result<()> {
         let sql = "INSERT INTO rustypalace.settings VALUES ($1, $2, $3)
                    ON CONFLICT (palace, key) DO UPDATE SET value = EXCLUDED.value";
         let conn = self.store.conn().await?;
@@ -1038,6 +1038,7 @@ impl Palace {
                 ok("drawers", store.count(&Query::default()).await?.into())
             }
 
+            "mempalace_mesh_peers" => crate::mesh::estate(self).await?,
             "mempalace_event_append" => ok("event", self.log().append(Self::new_event(&a)).await?),
             "mempalace_task_create" => self.create_task(&a).await?,
             "mempalace_event_list" => {

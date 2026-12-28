@@ -482,6 +482,13 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             json!({}),
         ),
         spec(
+            "mempalace_mesh_peers",
+            Read,
+            "Show the machines this palace syncs its logstream with, and how the last sync went.",
+            &[],
+            json!({}),
+        ),
+        spec(
             "mempalace_event_append",
             Write,
             "Add an event to the log that agents share. Events cannot be changed; correct one by adding another.",

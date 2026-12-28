@@ -2,12 +2,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
 use rustypalace::config::{IndexKind, Precision, Settings};
 use rustypalace::http::{self, HttpOptions};
 use rustypalace::mcp::{self, Server};
+use rustypalace::mesh;
 use rustypalace::mine::split;
 use rustypalace::palace::{Access, Palace};
 use rustypalace::store::IndexOptions;
@@ -127,6 +128,16 @@ enum Command {
         wing: Option<String>,
         #[arg(long)]
         apply: bool,
+    },
+    /// Fetch new logstream events from the machines in peers.json, once.
+    /// `serve` does this by itself.
+    SyncPeers {
+        /// Fetch from this address only, such as https://host.example:8765.
+        #[arg(long)]
+        peer: Option<String>,
+        /// Key for --peer.
+        #[arg(long, env = "RUSTYPALACE_PEER_TOKEN", hide_env_values = true, default_value = "")]
+        token: String,
     },
     /// Run any MCP tool with JSON arguments.
     Call {
@@ -273,6 +284,22 @@ async fn main() -> Result<()> {
         Command::Sync { project_dir, wing, apply } => {
             let args = json!({"project_dir": project_dir, "wing": wing, "apply": apply});
             show(&call("mempalace_sync", args).await?);
+        }
+        Command::SyncPeers { peer, token } => {
+            let done = match peer {
+                Some(url) => {
+                    let peer = mesh::Peer { name: url.clone(), url, token, token_file: None };
+                    vec![mesh::pull(&palace, &peer).await?]
+                }
+                None => mesh::round(&palace).await?,
+            };
+            if done.is_empty() {
+                bail!("no peers in {}", cli.settings.peers_file().display());
+            }
+            show(&json!(done));
+            if done.iter().any(|r| r.get("error").is_some()) {
+                bail!("some peers could not be reached");
+            }
         }
         Command::Call { tool, arguments } => {
             let args = serde_json::from_str(&arguments)?;

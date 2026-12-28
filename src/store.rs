@@ -268,6 +268,13 @@ CREATE TABLE IF NOT EXISTS rustypalace.artifacts (
     palace text NOT NULL, id text NOT NULL, kind text NOT NULL, sha256 text NOT NULL,
     size_bytes bigint NOT NULL, content text NOT NULL, created_by text NOT NULL,
     created_at text NOT NULL, metadata jsonb NOT NULL DEFAULT '{}', PRIMARY KEY (palace, id));
+-- Where an event was written, its number there, and a clock that orders events of all machines.
+ALTER TABLE rustypalace.events ADD COLUMN IF NOT EXISTS origin_replica text,
+    ADD COLUMN IF NOT EXISTS origin_seq bigint, ADD COLUMN IF NOT EXISTS hlc text COLLATE "C";
+ALTER TABLE rustypalace.artifacts ADD COLUMN IF NOT EXISTS origin_replica text;
+CREATE UNIQUE INDEX IF NOT EXISTS events_origin
+    ON rustypalace.events (palace, origin_replica, origin_seq);
+CREATE INDEX IF NOT EXISTS events_clock ON rustypalace.events (palace, hlc);
 CREATE OR REPLACE FUNCTION rustypalace.instant(value text) RETURNS timestamptz
     LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$
 BEGIN RETURN value::timestamptz; EXCEPTION WHEN others THEN RETURN NULL; END $$;

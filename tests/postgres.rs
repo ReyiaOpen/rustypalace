@@ -642,3 +642,89 @@ async fn opening_a_palace_does_not_wait_for_writers() {
     let opened = tokio::time::timeout(Duration::from_secs(5), Palace::open(&s)).await;
     opened.expect("blocked by a writer").unwrap();
 }
+
+/// Serves a palace on a free port, for another palace to sync with.
+async fn serve(p: &std::sync::Arc<Palace>, key: &str) -> String {
+    let options = rustypalace::http::HttpOptions {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        api_key: Some(key.into()),
+        read_key: None,
+        allowed_hosts: vec![],
+        allow_files: false,
+    };
+    let app = rustypalace::http::router(p.clone(), options, Default::default()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn logstreams_sync_between_machines() {
+    let key = "a-key-of-enough-length";
+    let folder = tempfile::tempdir().unwrap();
+    let file = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
+    let (af, bf) = (file("a.json"), file("b.json"));
+    let a = std::sync::Arc::new(palace!("mesh_a", "--peers", &af));
+    let b = std::sync::Arc::new(palace!("mesh_b", "--peers", &bf));
+    let (at_a, at_b) = (serve(&a, key).await, serve(&b, key).await);
+    std::fs::write(file("key"), format!("{key}\n")).unwrap();
+    let peer = |name: &str, url: &str| json!({"name": name, "url": url, "token_file": "key"});
+    let dead = json!({"name": "dead", "url": "http://127.0.0.1:9"});
+    std::fs::write(&af, json!({"peers": [dead, peer("b", &at_b)]}).to_string()).unwrap();
+    std::fs::write(&bf, json!({"peers": [peer("a", &at_a)]}).to_string()).unwrap();
+
+    let say = |body: &str| json!({"type": "note", "stream": "s", "room": "r", "from_agent": "x", "body": body});
+    let patch = json!({"stream": "s", "room": "r", "from_agent": "x", "content": "--- a\n+++ b\n"});
+    call(&a, "mempalace_patch_submit", patch).await;
+    call(&a, "mempalace_event_append", say("from a")).await;
+    call(&b, "mempalace_event_append", say("from b")).await;
+    let done = rustypalace::mesh::round(&b).await.unwrap();
+    assert_eq!((&done[0]["pulled_events"], &done[0]["pulled_artifacts"]), (&json!(2), &json!(1)));
+    let done = rustypalace::mesh::round(&a).await.unwrap();
+    assert!(done[0]["error"].is_string(), "{done:?}");
+    assert_eq!(done[1]["pulled_events"], 1, "{done:?}");
+    assert_eq!(rustypalace::mesh::round(&b).await.unwrap()[0]["pulled_events"], 0);
+
+    let bodies = async |p: &Palace| {
+        let list = call(p, "mempalace_event_list", json!({"stream": "s"})).await;
+        let events = list["events"].as_array().unwrap().clone();
+        let mut out: Vec<_> =
+            events.into_iter().map(|e| (e["hlc"].to_string(), e["id"].to_string())).collect();
+        out.sort();
+        out
+    };
+    assert_eq!(bodies(&a).await, bodies(&b).await);
+    // An event written after a sync comes later on every machine's clock.
+    let late = call(&a, "mempalace_event_append", say("later")).await;
+    let last = bodies(&b).await.pop().unwrap().0;
+    assert!(late["event"]["hlc"].as_str().unwrap() > last.trim_matches('"'));
+    let view = call(&a, "mempalace_mesh_peers", json!({})).await;
+    assert_eq!(view["peers"][0]["reachable"], false);
+    assert_eq!(view["peers"][1]["reachable"], true);
+    assert!(!view.to_string().contains(key));
+
+    let log = a.log();
+    let origin = "rep_000000000000";
+    let good = json!({"id": "evt_1", "type": "note", "stream": "s", "room": "r", "from_agent": "x",
+        "body": "", "created_at": "2026-01-01T00:00:00Z", "origin_replica": origin,
+        "origin_seq": 1, "hlc": format!("1767225600000-000000-{origin}")});
+    for (field, value) in [
+        ("origin_replica", json!("other")),
+        ("origin_seq", json!("1")),
+        ("origin_seq", json!(0)),
+        ("hlc", json!("soon")),
+        ("type", json!("Bad Type")),
+        ("id", json!("a\nb")),
+        ("artifact_ids", json!(["art_missing"])),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value;
+        assert!(log.apply_event(&bad, origin).await.is_err(), "{field}");
+    }
+    assert!(log.apply_event(&good, origin).await.unwrap());
+    assert!(!log.apply_event(&good, origin).await.unwrap());
+    let art = json!({"id": "art_1", "kind": "note", "sha256": "00", "content": "x",
+        "created_by": "x", "created_at": "2026-01-01T00:00:00Z"});
+    assert!(log.apply_artifact(&art).await.unwrap_err().to_string().contains("hash"));
+}

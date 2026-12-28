@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
 use crate::mcp::{self, Server};
+use crate::mesh;
 use crate::palace::{Access, Palace};
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -92,6 +93,18 @@ async fn health(State(s): State<Arc<Shared>>) -> Response {
     }
 }
 
+async fn sync(
+    State(s): State<Arc<Shared>>,
+    Path(path): Path<String>,
+    Query(query): Query<Map<String, Value>>,
+) -> Response {
+    match mesh::answer(&s.palace, &path, &query).await {
+        Ok(Some(value)) => Json(value).into_response(),
+        Ok(None) => refuse(StatusCode::NOT_FOUND, "not found"),
+        Err(error) => refuse(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+    }
+}
+
 async fn tool(
     State(s): State<Arc<Shared>>,
     Extension(access): Extension<Access>,
@@ -146,6 +159,7 @@ pub fn router(
     Ok(Router::new()
         .route_service("/mcp", service)
         .route("/api/tools/{name}", post(tool))
+        .route("/sync/{path}", get(sync))
         .layer(from_fn_with_state(shared.clone(), guard))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .route("/healthz", get(health))
@@ -155,7 +169,10 @@ pub fn router(
 pub async fn serve(palace: Arc<Palace>, options: HttpOptions) -> Result<()> {
     let stop = CancellationToken::new();
     let bind = options.bind;
-    let app = router(palace, options, stop.clone())?;
+    let app = router(palace.clone(), options, stop.clone())?;
+    if palace.store.settings.sync_interval > 0.0 {
+        tokio::spawn(mesh::run(palace, stop.clone()));
+    }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("MCP server on http://{}/mcp", listener.local_addr()?);
     let shutdown = async move {
