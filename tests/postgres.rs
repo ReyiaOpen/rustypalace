@@ -12,6 +12,7 @@ use rustypalace::config::{IndexKind, Layout, Precision, Settings};
 use rustypalace::mcp;
 use rustypalace::palace::{Access, Palace};
 use rustypalace::store::{Change, IndexOptions, NewDrawer, Query};
+use rustypalace::tidy::summaries::Codes;
 use serde_json::{Map, Value, json};
 
 const FULL: Access = Access { write: true, files: true };
@@ -727,4 +728,137 @@ async fn logstreams_sync_between_machines() {
     let art = json!({"id": "art_1", "kind": "note", "sha256": "00", "content": "x",
         "created_by": "x", "created_at": "2026-01-01T00:00:00Z"});
     assert!(log.apply_artifact(&art).await.unwrap_err().to_string().contains("hash"));
+}
+
+#[tokio::test]
+async fn wings_are_split_by_project_and_renamed() {
+    for layout in ["per-palace", "shared", "schema"] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_str().unwrap();
+        let p = palace!("wings", "--layout", layout, "--state-dir", state);
+        let chat = |project: &str| format!("/u/.claude/projects/-Users-ann-dev-{project}/s.jsonl");
+        let row = |id: &str, wing: &str, source: &str| {
+            let meta = json!({"wing": wing, "room": "general", "source_file": source,
+                              "entities": "Ann;Zorb"});
+            drawer(id, &format!("text of {id}"), meta)
+        };
+        let (zorb, app) = (chat("zorb"), chat("my-app"));
+        let mut rows = vec![
+            row("a", "chats", &zorb),
+            row("b", "chats", &zorb),
+            row("c", "chats", &app),
+            row("d", "chats", "/u/notes.md"),
+            row("e", "my_app", "/u/dev/my-app/x.md"),
+            row("mark", "chats", &zorb),
+            row("f", "My-App", "/u/old.md"),
+        ];
+        rows[5].metadata.insert("is_sentinel".into(), true.into());
+        p.file(rows, Change::default()).await.unwrap();
+        let closet = row("closet", "chats", &zorb);
+        let vector = vec![vec![1.0_f32; 384]];
+        p.closets.upsert("hash", &[closet], vector, Change::default()).await.unwrap();
+
+        let plan = p.split_wing("chats", false).await.unwrap();
+        assert_eq!(plan["projects"]["-Users-ann-dev-my-app"]["how"], "existing", "{plan}");
+        assert_eq!(plan["projects"]["-Users-ann-dev-zorb"]["drawers"], 2);
+        assert_eq!(plan["unresolved"], 1);
+        // The user chooses another name.
+        let path = plan["saved_to"].as_str().unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, text.replace("\"zorb\"", "\"Zorb Two\"")).unwrap();
+        let done = p.split_wing("chats", true).await.unwrap();
+        assert_eq!((&done["moved"], &done["closets_moved"]), (&json!(3), &json!(1)), "{done}");
+        assert_eq!(done["into"]["zorb_two"], 2);
+        assert_eq!(done["hallways"]["rebuilt"], json!({"chats": 0, "zorb_two": 1, "my_app": 1}));
+        let marks = p.store.source_rows(&zorb).await.unwrap();
+        assert!(marks.iter().all(|m| m.meta("wing") == "zorb_two"), "the mark moved too");
+
+        let tunnel = json!({"source_wing": "My-App", "source_room": "general",
+                            "target_wing": "chats", "target_room": "general", "label": "x"});
+        call(&p, "mempalace_create_tunnel", tunnel).await;
+        let sql = "UPDATE rustypalace.tunnels SET source_wing = 'My-App' WHERE palace = $1
+                       AND source_wing = 'my_app'";
+        p.store.conn().await.unwrap().execute(sql, &[&p.store.palace_key]).await.unwrap();
+        let topics = json!({"topics_by_wing": {"My-App": ["a", "b"], "my_app": ["b"]}});
+        std::fs::write(dir.path().join("known_entities.json"), topics.to_string()).unwrap();
+        let audit = p.audit().await.unwrap();
+        assert_eq!(audit["naming"]["wing_drift"], json!([["My-App", "my_app"]]), "{audit}");
+        let dry = p.normalize_wings(false).await.unwrap();
+        assert_eq!(dry["wings"][0]["joins_existing_wing"], true);
+        assert_eq!(dry["wings"].as_array().unwrap().len(), 1);
+        let done = p.normalize_wings(true).await.unwrap();
+        assert_eq!(done["tunnels"], 1, "{done}");
+        assert_eq!(p.store.taxonomy().await.unwrap()["my_app"]["general"], 3);
+        let tunnels = call(&p, "mempalace_list_tunnels", json!({"wing": "my_app"})).await;
+        assert!(tunnels.to_string().contains("\"wing\":\"my_app\""), "{tunnels}");
+        let names = std::fs::read_to_string(dir.path().join("known_entities.json")).unwrap();
+        let names: Value = serde_json::from_str(&names).unwrap();
+        assert_eq!(names["topics_by_wing"], json!({"my_app": ["b", "a"]}));
+        assert_eq!(p.normalize_wings(true).await.unwrap()["wings"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn tunnels_are_proposed_and_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = palace!("proposals", "--state-dir", dir.path().to_str().unwrap());
+    let mut rows = Vec::new();
+    for wing in ["one", "two"] {
+        for i in 0..3 {
+            let meta = json!({"wing": wing, "room": "r", "entities": "Zorb Engine;Quillon Smith"});
+            rows.push(drawer(&format!("{wing}{i}"), "text", meta));
+        }
+    }
+    p.file(rows, Change::default()).await.unwrap();
+    p.rebuild_hallways(None).await.unwrap();
+    let audit = p.audit().await.unwrap();
+    assert_eq!(audit["tunnels"]["unlinked_wings"], json!(["one", "two"]), "{audit}");
+    assert_eq!(audit["scores"]["tunnels"], 0);
+    let plan = p.propose_tunnels(1, false).await.unwrap();
+    assert_eq!((&plan["candidates"], &plan["tunnels"][0]["strength"]), (&json!(2), &json!(3)));
+    assert_eq!(p.propose_tunnels(1, true).await.unwrap()["created"], 1);
+    assert_eq!(p.propose_tunnels(1, true).await.unwrap()["already_there"], 1);
+    let audit = p.audit().await.unwrap();
+    assert_eq!(audit["scores"]["tunnels"], 100);
+    // Mining works derived tunnels out again, and leaves approved ones alone.
+    rustypalace::graph::link_entities(&p.store, "one").await.unwrap();
+    let tunnels = rustypalace::graph::list_tunnels(&p.store, None).await.unwrap();
+    assert_eq!(tunnels.iter().filter(|t| t["kind"] == "approved").count(), 1);
+
+    p.store.delete(&["two0".into(), "two1".into(), "two2".into()]).await.unwrap();
+    let dry = p.prune_tunnels(false).await.unwrap();
+    assert_eq!((&dry["dangling"], &dry["useless"]), (&json!(2), &json!(2)), "{dry}");
+    assert_eq!(p.prune_tunnels(true).await.unwrap()["deleted"], 2);
+    assert_eq!(p.prune_tunnels(true).await.unwrap()["total"], 0);
+}
+
+#[tokio::test]
+async fn summaries_go_when_their_drawer_changes() {
+    for layout in ["per-palace", "shared"] {
+        let p = palace!("summaries", "--layout", layout);
+        for i in 0..3 {
+            let text = format!("We decided to use PostgreSQL for service {i}.");
+            let args = json!({"wing": "w", "room": "general", "content": text});
+            call(&p, "mempalace_add_drawer", args).await;
+        }
+        let dry = p.compress(None, &Codes::default(), true).await.unwrap();
+        assert!(dry["examples"][0].as_str().unwrap().contains("|DECISION"), "{dry}");
+        assert!(!p.summaries.exists().await.unwrap() || layout == "shared");
+        let done = p.compress(Some("w"), &Codes::default(), false).await.unwrap();
+        assert_eq!(done["drawers"], 3);
+        let ids = async || -> Vec<String> {
+            let rows = p.summaries.list(&Query::default(), None, 0, false).await.unwrap();
+            assert!(rows.iter().all(|r| r.meta("kind") == "aaak"));
+            rows.into_iter().map(|r| r.id).collect()
+        };
+        let all = ids().await;
+        assert_eq!(all.len(), 3);
+        call(&p, "mempalace_delete_drawer", json!({"drawer_id": all[0]})).await;
+        assert_eq!(ids().await, all[1..]);
+        let new = json!({"drawer_id": all[1], "content": "Something else."});
+        call(&p, "mempalace_update_drawer", new).await;
+        assert_eq!(ids().await, all[2..]);
+        call(&p, "mempalace_update_drawer", json!({"drawer_id": all[2], "room": "db"})).await;
+        assert!(ids().await.is_empty());
+    }
 }

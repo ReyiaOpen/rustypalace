@@ -23,6 +23,14 @@ pub struct Provenance {
     pub drawer: Option<String>,
 }
 
+/// A current fact, with the names of its subject and object.
+pub struct Fact {
+    pub id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
+}
+
 pub struct Graph<'a> {
     store: &'a Store,
 }
@@ -342,6 +350,67 @@ impl<'a> Graph<'a> {
             "entity": name.unwrap_or("all"), "count": facts.len(), "timeline": facts,
             "total": total, "offset": offset, "limit": limit,
         }))
+    }
+
+    /// Current facts whose predicate is not one of `vocabulary`.
+    pub async fn outside(&self, vocabulary: &[String]) -> Result<Vec<Fact>> {
+        let sql = format!(
+            "{} AND t.valid_to IS NULL AND NOT t.predicate = ANY($2)
+             ORDER BY t.valid_from NULLS FIRST, t.predicate, t.id",
+            Self::FACTS
+        );
+        let rows = self.store.conn().await?.query(&sql, &[&self.palace(), &vocabulary]).await?;
+        let fact = |r: &Row| Fact {
+            id: r.get("id"),
+            subject: r.get("subject_name"),
+            predicate: r.get("predicate"),
+            object: r.get("object_name"),
+        };
+        Ok(rows.iter().map(fact).collect())
+    }
+
+    /// Ends the current fact `id` at the instant `at`, and starts the same fact in other words.
+    /// What is known about its source stays. Returns None if the fact is no longer current.
+    pub async fn rewrite(
+        &self,
+        id: &str,
+        predicate: &str,
+        object: &str,
+        at: &str,
+    ) -> Result<Option<String>> {
+        let predicate = predicate_key(predicate);
+        let mut conn = self.store.conn().await?;
+        let tx = conn.transaction().await?;
+        self.lock(&tx).await?;
+        let sql = "UPDATE rustypalace.triples SET valid_to = $3
+                   WHERE palace = $1 AND id = $2 AND valid_to IS NULL
+                   RETURNING subject, valid_from";
+        let Some(old) = tx.query_opt(sql, &[&self.palace(), &id, &at]).await? else {
+            return Ok(None);
+        };
+        check_order(old.get(1), Some(at))?; // An error rolls the update back.
+        let (subject, object): (String, String) = (old.get(0), self.entity(&tx, object).await?);
+        let new = triple_id(&subject, &predicate, &object, Some(at), &now_iso());
+        // Another current fact may already say this.
+        let sql = "INSERT INTO rustypalace.triples (palace, id, subject, predicate, object,
+                       valid_from, confidence, source_closet, source_file, source_drawer_id)
+                   SELECT palace, $3, subject, $4, $5, $6, confidence, source_closet, source_file,
+                       source_drawer_id FROM rustypalace.triples WHERE palace = $1 AND id = $2
+                   ON CONFLICT (palace, subject, predicate, object) WHERE valid_to IS NULL
+                       DO UPDATE SET valid_to = NULL RETURNING id";
+        let args: [&(dyn tokio_postgres::types::ToSql + Sync); 6] =
+            [&self.palace(), &id, &new, &predicate, &object, &at];
+        let id = tx.query_one(sql, &args).await?.get(0);
+        tx.commit().await?;
+        Ok(Some(id))
+    }
+
+    /// How many current facts use each predicate.
+    pub async fn predicates(&self) -> Result<Vec<(String, i64)>> {
+        let sql = "SELECT predicate, count(*) FROM rustypalace.triples
+                   WHERE palace = $1 AND valid_to IS NULL GROUP BY 1 ORDER BY 1";
+        let rows = self.store.conn().await?.query(sql, &[&self.palace()]).await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
     pub async fn stats(&self) -> Result<Value> {

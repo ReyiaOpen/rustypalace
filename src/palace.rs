@@ -17,7 +17,7 @@ use crate::logstream::{EventFilter, Logstream, NewEvent, shorten};
 use crate::mine::filing::NORMALIZE_VERSION;
 use crate::mine::project::{Target, pack};
 use crate::mine::{self, Options};
-use crate::store::{Change, Drawer, NewDrawer, Query, Store};
+use crate::store::{Change, Drawer, NewDrawer, Query, SUMMARIES, Store};
 use crate::text::{
     ID_RECIPE, bm25, canonical_wing, drawer_id, now_iso, parse_instant, preview, sanitize_content,
     sanitize_fact, sanitize_name, sanitize_temporal, sha256_hex, split_chars, wing_slug,
@@ -104,6 +104,8 @@ pub struct Palace {
     pub closets: Store,
     /// Images, audio and video, which are only referred to.
     pub assets: Store,
+    /// Summaries of drawers, with the ids of their drawers.
+    pub summaries: Store,
     embedder: OnceCell<Arc<Embedder>>,
     notify: Arc<Notify>,
     listening: OnceLock<()>,
@@ -196,6 +198,7 @@ impl Palace {
         Ok(Self {
             closets: store.sibling("mempalace_closets"),
             assets: store.sibling("mempalace_assets"),
+            summaries: store.sibling(SUMMARIES),
             store,
             embedder: OnceCell::new(),
             notify: Arc::new(Notify::new()),
@@ -212,7 +215,7 @@ impl Palace {
         self.embedder.get_or_try_init(load).await
     }
 
-    async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
+    pub(crate) async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
         let embedder = self.embedder().await?;
         let vector = embedder.embed(vec![text.to_owned()]).await?.pop();
         let vector = vector.context("the embedder returned nothing")?;
@@ -225,7 +228,7 @@ impl Palace {
         self.file_in(&self.store, rows, change).await
     }
 
-    async fn file_in(
+    pub(crate) async fn file_in(
         &self,
         store: &Store,
         mut rows: Vec<NewDrawer>,

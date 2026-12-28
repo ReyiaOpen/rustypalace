@@ -59,10 +59,37 @@ too.
 the vector, not the file. `search --include-media` finds it. This was only tested with a stand-in
 server, not with a real model.
 
-**Language models** are optional. `init` uses one to sort uncertain names, and `closets` to write the
-closets, the short index entries that lift a file in search. Name it with `--llm-provider` (`ollama`,
+**Language models** are optional. `init` uses one to sort uncertain names, `closets` to write the
+closets, the short index entries that lift a file in search, and `rooms propose` and `kg normalize`
+to suggest changes. Name it with `--llm-provider` (`ollama`,
 `openai-compat` or `anthropic`), `--llm-model` and `--llm-endpoint`. A server outside your network is
 refused until you add `--accept-external-llm`, because excerpts of your files are sent to it.
+
+## Reorganise a palace
+
+Mining sorts memories by simple rules, so a palace that grew for a while is worth tidying. Start with
+`rustypalace audit`, which scores how easy it is to find things by walking through the palace, and
+names the command that helps with what it finds.
+
+| Command | What it does |
+|---|---|
+| `audit` | Scores rooms, names, tunnels and facts. `--fail-under 70` is for scheduled checks. |
+| `rooms propose --wing W` | Has a language model suggest rooms that fit the wing, from a sample. |
+| `rooms apply --wing W` | Moves each drawer to the room whose examples it is closest to. |
+| `wings split --wing W` | Gives each project whose chats landed in one wing its own wing. |
+| `wings normalize` | Renames wings such as `My-App` to `my_app`, joining spellings of one name. |
+| `tunnels propose` | Suggests links between wings that share people, files or ideas. |
+| `tunnels prune` | Deletes links to wings that are gone, repeated ones and ones on empty words. |
+| `hallways --rebuild` | Works out again which names go together in a wing. |
+| `kg normalize` | Has a language model reword facts so that they share a few predicates. |
+| `compress` | Stores a one-line summary beside each drawer, in the AAAK shorthand. |
+
+Except for `compress` and `hallways`, nothing changes until you add `--yes`. The proposals are saved
+as JSON files that you can edit first, in the format of Python MemPalace, under `~/.mempalace/plans`.
+A move of drawers and closets is one transaction, so it happens fully or not at all, and mining a
+changed file later leaves drawers where they were moved. Facts keep their history: a question about
+an earlier date still finds the old wording. Summaries leave most of the text out, search does not
+use them, and one is deleted when its drawer changes.
 
 ## Save conversations automatically
 
@@ -172,7 +199,8 @@ Some forks use these PostgreSQL extensions. RustyPalace uses neither for now.
 ## Not ported
 
 - Storage other than PostgreSQL (ChromaDB, SQLite, Qdrant, Milvus)
-- Tools that reorganise a palace after mining: `rooms`, `wings split`, `kg normalize` and `compress`
+- `hallways --prune-spellings`, because two spellings of one name are never stored here, and
+  `kg import-legacy`, which copies facts between SQLite files
 - The background daemon, backups, and repair of damaged local databases
 
 ## Development

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use anyhow::{Result, bail};
+use deadpool_postgres::Transaction;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 
@@ -310,11 +311,10 @@ pub async fn link_topics(
     replace_links(store, wing, "topic", &links).await
 }
 
-/// Links a wing to others that have hallways with the same entity. An entity found in many
-/// wings is vocabulary, and links nothing.
-pub async fn link_entities(store: &Store, wing: &str) -> Result<usize> {
+/// Entities with strong hallways in two or more wings, and how strong they are in each. An
+/// entity found in many wings is vocabulary, and links nothing.
+pub async fn shared_entities(store: &Store) -> Result<BTreeMap<String, BTreeMap<String, i64>>> {
     const MIN: i64 = 3;
-    const MOST: usize = 25;
     let sql = "SELECT e, wing, max(count) FROM rustypalace.hallways,
                    LATERAL (VALUES (entity_a), (entity_b)) AS ends(e)
                WHERE palace = $1 GROUP BY e, wing";
@@ -325,17 +325,27 @@ pub async fn link_entities(store: &Store, wing: &str) -> Result<usize> {
     let most = (wings.len() / 4).max(3);
     let useful = || rows.iter().filter(|(e, ..)| !is_generic(e));
     let names = canonical(useful().map(|(e, ..)| e.as_str()));
-    let mut entities: BTreeMap<&String, BTreeMap<&String, i64>> = BTreeMap::new();
+    let mut entities: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
     for (entity, wing, count) in useful() {
         if let Some(name) = names.get(entity) {
-            let slot = entities.entry(name).or_default().entry(wing).or_default();
+            let slot = entities.entry(name.clone()).or_default().entry(wing.clone()).or_default();
             *slot = (*slot).max(*count);
         }
     }
+    entities.retain(|_, wings| wings.len() <= most);
+    entities.values_mut().for_each(|wings| wings.retain(|_, count| *count >= MIN));
+    entities.retain(|_, wings| wings.len() > 1);
+    Ok(entities)
+}
+
+/// Links a wing to others that have hallways with the same entity.
+pub async fn link_entities(store: &Store, wing: &str) -> Result<usize> {
+    const MOST: usize = 25;
+    let entities = shared_entities(store).await?;
     let mut links: Vec<(i64, &String, &String)> = Vec::new();
-    for (name, wings) in entities.iter().filter(|(_, w)| w.len() <= most) {
-        let Some(own) = wings.get(&wing.to_owned()).filter(|n| **n >= MIN) else { continue };
-        for (other, count) in wings.iter().filter(|(w, n)| w.as_str() != wing && **n >= MIN) {
+    for (name, wings) in &entities {
+        let Some(own) = wings.get(wing) else { continue };
+        for (other, count) in wings.iter().filter(|(w, _)| w.as_str() != wing) {
             links.push((-(*own).min(*count), name, other));
         }
     }
@@ -344,6 +354,74 @@ pub async fn link_entities(store: &Store, wing: &str) -> Result<usize> {
     let links: Vec<Link> =
         links.map(|(_, n, o)| Link { other: o.clone(), name: n.clone() }).collect();
     replace_links(store, wing, "entity", &links).await
+}
+
+/// Makes a tunnel that the user approved from a list. Mining leaves it alone.
+pub async fn approve_tunnel(store: &Store, a: &str, b: &str, entity: &str) -> Result<()> {
+    let room = format!("entity:{entity}");
+    let id = tunnel_id((a, &room), (b, &room));
+    let sql = "INSERT INTO rustypalace.tunnels (palace, id, source_wing, source_room, target_wing,
+                   target_room, label, kind) VALUES ($1, $2, $3, $4, $5, $4, $6, 'approved')
+               ON CONFLICT (palace, id) DO UPDATE SET kind = EXCLUDED.kind";
+    let label = format!("shared entity: {entity}");
+    store.conn().await?.execute(sql, &[&store.palace_key, &id, &a, &room, &b, &label]).await?;
+    Ok(())
+}
+
+pub async fn delete_tunnels(store: &Store, ids: &[String]) -> Result<u64> {
+    let sql = "DELETE FROM rustypalace.tunnels WHERE palace = $1 AND id = ANY($2)";
+    Ok(store.conn().await?.execute(sql, &[&store.palace_key, &ids]).await?)
+}
+
+/// Moves tunnels and hallways to the new names of their wings. A tunnel that then has the same
+/// ends as another joins it. Returns how many tunnels changed.
+pub async fn rename_wings(
+    store: &Store,
+    tx: &Transaction<'_>,
+    renames: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let old: Vec<&String> = renames.keys().collect();
+    // Hallways follow from the drawers, so the caller rebuilds them.
+    let sql = "DELETE FROM rustypalace.hallways WHERE palace = $1 AND wing = ANY($2)";
+    tx.execute(sql, &[&store.palace_key, &old]).await?;
+    let sql = "DELETE FROM rustypalace.tunnels WHERE palace = $1
+               AND (source_wing = ANY($2) OR target_wing = ANY($2)) RETURNING *";
+    let rows = tx.query(sql, &[&store.palace_key, &old]).await?;
+    for row in &rows {
+        let text = |column: &str| row.get::<_, String>(column);
+        let new = |wing: String| renames.get(&wing).cloned().unwrap_or(wing);
+        let (a, b) = (new(text("source_wing")), new(text("target_wing")));
+        let (from, to) = (text("source_room"), text("target_room"));
+        if (&a, &from) == (&b, &to) {
+            continue;
+        }
+        let sql = "INSERT INTO rustypalace.tunnels AS t (palace, id, source_wing, source_room,
+                       target_wing, target_room, label, source_drawer_id, target_drawer_id,
+                       traversals, created_at, kind)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                   ON CONFLICT (palace, id) DO UPDATE SET
+                       traversals = t.traversals + EXCLUDED.traversals,
+                       created_at = LEAST(t.created_at, EXCLUDED.created_at)";
+        tx.execute(
+            sql,
+            &[
+                &store.palace_key,
+                &tunnel_id((&a, &from), (&b, &to)),
+                &a,
+                &from,
+                &b,
+                &to,
+                &text("label"),
+                &row.get::<_, Option<String>>("source_drawer_id"),
+                &row.get::<_, Option<String>>("target_drawer_id"),
+                &row.get::<_, i64>("traversals"),
+                &row.get::<_, chrono::DateTime<chrono::Utc>>("created_at"),
+                &text("kind"),
+            ],
+        )
+        .await?;
+    }
+    Ok(rows.len())
 }
 
 // ---------------------------------------------------------------- hallways

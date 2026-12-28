@@ -3,10 +3,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
 use rustypalace::config::{IndexKind, Precision, Settings};
+use rustypalace::graph;
 use rustypalace::hooks;
 use rustypalace::http::{self, HttpOptions};
 use rustypalace::llm::{self, Llm};
@@ -16,6 +17,7 @@ use rustypalace::mine::{closets, project, split};
 use rustypalace::palace::{Access, Palace};
 use rustypalace::setup;
 use rustypalace::store::IndexOptions;
+use rustypalace::tidy::{audit, facts, rooms, summaries};
 use serde_json::{Value, json};
 
 /// Long-term memory for AI agents, stored in PostgreSQL with pgvector.
@@ -200,12 +202,140 @@ enum Command {
         #[arg(long)]
         wing: Option<String>,
     },
+    /// Score how easy it is to find things by walking through the palace, and say what helps.
+    Audit {
+        #[arg(long)]
+        json: bool,
+        /// Exit with code 2 if the overall score is lower.
+        #[arg(long, value_name = "SCORE")]
+        fail_under: Option<i64>,
+    },
+    /// Give a wing rooms that fit what is in it.
+    #[command(subcommand)]
+    Rooms(RoomsCommand),
+    /// Split a wing that holds many projects, or tidy the names of wings.
+    #[command(subcommand)]
+    Wings(WingsCommand),
+    /// Propose tunnels between wings, or remove useless ones.
+    #[command(subcommand)]
+    Tunnels(TunnelsCommand),
+    /// List names that are often mentioned together in a wing.
+    Hallways {
+        #[arg(long)]
+        wing: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+        /// First work them out again from the drawers.
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// Tidy the knowledge graph.
+    #[command(subcommand)]
+    Kg(KgCommand),
+    /// Store a short summary beside each drawer. Drawers keep their text.
+    Compress {
+        #[arg(long)]
+        wing: Option<String>,
+        /// Show some summaries and store nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Codes for names, as {"entities": {"Alice": "ALC"}}. Taken from entities.json in this
+        /// folder if there is one.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Save conversations automatically from AI clients.
     #[command(subcommand)]
     Hook(HookCommand),
     /// Inspect PostgreSQL and manage indexes.
     #[command(subcommand)]
     Pg(PgCommand),
+}
+
+#[derive(Subcommand)]
+enum RoomsCommand {
+    /// Ask a language model for rooms, from a sample of the wing. Saves them for you to edit.
+    Propose {
+        #[arg(long)]
+        wing: String,
+        /// Drawers to show the model.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(i64).range(1..=1000))]
+        sample: i64,
+        /// Another number picks other drawers.
+        #[arg(long, default_value_t = 0)]
+        seed: i64,
+        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..=100))]
+        max_rooms: u8,
+        #[command(flatten)]
+        llm: llm::Options,
+    },
+    /// Show how many drawers would move to the saved rooms, and move them with --yes.
+    Apply {
+        #[arg(long)]
+        wing: String,
+        /// Drawers that are less similar to every room than this stay, from 0 to 1.
+        #[arg(long, default_value_t = 0.3)]
+        threshold: f64,
+        /// Rooms whose drawers may move, or `all`. Without it, the rooms that mining makes for
+        /// any project: general, technical, architecture, planning and problems.
+        #[arg(long, value_delimiter = ',')]
+        from: Option<Vec<String>>,
+        /// Show this many drawers for each room.
+        #[arg(long, default_value_t = 0)]
+        show: usize,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WingsCommand {
+    /// Give each project whose chats are in a wing its own wing. Saves a plan for you to edit,
+    /// and carries it out with --yes.
+    Split {
+        #[arg(long)]
+        wing: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Rename wings such as `My-App` or `_app` to the form that mining uses now.
+    Normalize {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TunnelsCommand {
+    /// Find names that wings share. Saves a list for you to edit, and makes the tunnels with
+    /// --yes.
+    Propose {
+        #[arg(long, default_value_t = 60)]
+        max: usize,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Find tunnels to wings that are gone, repeated ones and ones on names that say nothing.
+    /// Deletes them with --yes.
+    Prune {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum KgCommand {
+    /// Let a language model reword facts so that they share a few predicates. Saves a plan for
+    /// you to edit, and carries it out with --yes.
+    Normalize {
+        /// The predicates to use, separated by commas.
+        #[arg(long, value_delimiter = ',')]
+        vocabulary: Vec<String>,
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        llm: llm::Options,
+    },
 }
 
 #[derive(Subcommand)]
@@ -271,6 +401,11 @@ enum PgCommand {
 
 fn show(value: &Value) {
     println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+}
+
+async fn model(options: &llm::Options) -> Result<Llm> {
+    let model = Llm::connect(options).await?;
+    model.context("name a model with --llm-model, and see --help for how to reach it")
 }
 
 /// Desktop apps start hooks and servers without the user's shell settings, so those can also be
@@ -387,10 +522,7 @@ async fn start() -> Result<()> {
             show(&palace.file_diary(&folder, &wing, force).await?);
         }
         Command::Closets { wing, limit, dry_run, force, llm } => {
-            let model = if dry_run { None } else { Llm::connect(&llm).await? };
-            if model.is_none() && !dry_run {
-                bail!("name a model with --llm-model, and see --help for how to reach it");
-            }
+            let model = if dry_run { None } else { Some(model(&llm).await?) };
             let options = closets::Options { wing, limit, dry_run, force };
             let done = palace.rewrite_closets(model.as_ref(), options).await?;
             show(&done);
@@ -451,6 +583,57 @@ async fn start() -> Result<()> {
             if done.iter().any(|r| r.get("error").is_some()) {
                 bail!("some peers could not be reached");
             }
+        }
+        Command::Audit { json, fail_under } => {
+            let report = palace.audit().await?;
+            if json {
+                show(&report);
+            } else {
+                print!("{}", audit::render(&report));
+            }
+            let overall = report["scores"]["overall"].as_i64();
+            if fail_under.is_some_and(|least| overall.is_some_and(|score| score < least)) {
+                std::process::exit(2);
+            }
+        }
+        Command::Rooms(RoomsCommand::Propose { wing, sample, seed, max_rooms, llm }) => {
+            let options = rooms::Propose { wing, sample, seed, max_rooms: max_rooms.into() };
+            show(&palace.propose_rooms(&model(&llm).await?, options).await?);
+        }
+        Command::Rooms(RoomsCommand::Apply { wing, threshold, from, show: examples, yes }) => {
+            let options = rooms::Apply { wing, threshold, from, show: examples, yes };
+            show(&palace.apply_rooms(options).await?);
+        }
+        Command::Wings(WingsCommand::Split { wing, yes }) => {
+            show(&palace.split_wing(&wing, yes).await?);
+        }
+        Command::Wings(WingsCommand::Normalize { yes }) => {
+            show(&palace.normalize_wings(yes).await?);
+        }
+        Command::Tunnels(TunnelsCommand::Propose { max, yes }) => {
+            show(&palace.propose_tunnels(max, yes).await?);
+        }
+        Command::Tunnels(TunnelsCommand::Prune { yes }) => {
+            show(&palace.prune_tunnels(yes).await?);
+        }
+        Command::Hallways { wing, limit, rebuild } => {
+            if rebuild {
+                palace.rebuild_hallways(wing.as_deref()).await?;
+            }
+            show(&graph::list_hallways(&palace.store, wing.as_deref(), limit, 0).await?);
+        }
+        Command::Kg(KgCommand::Normalize { yes: true, .. }) => show(&palace.apply_facts().await?),
+        Command::Kg(KgCommand::Normalize { vocabulary, llm, .. }) => {
+            let model = Llm::connect(&llm).await?;
+            show(&palace.plan_facts(model.as_ref(), facts::vocabulary(&vocabulary)).await?);
+        }
+        Command::Compress { wing, dry_run, config } => {
+            let here = Some(PathBuf::from("entities.json")).filter(|p| p.is_file());
+            let codes = match config.or(here) {
+                Some(path) => summaries::Codes::load(&path)?,
+                None => summaries::Codes::default(),
+            };
+            show(&palace.compress(wing.as_deref(), &codes, dry_run).await?);
         }
         Command::Call { tool, arguments } => {
             let args = serde_json::from_str(&arguments)?;

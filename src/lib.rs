@@ -17,3 +17,4 @@ pub mod pg;
 pub mod setup;
 pub mod store;
 pub mod text;
+pub mod tidy;

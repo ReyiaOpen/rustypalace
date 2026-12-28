@@ -75,6 +75,26 @@ pub struct Change {
     pub journal: Vec<(String, String, Map<String, Value>)>,
 }
 
+/// Which rows of a filter to change.
+#[derive(Clone, Copy)]
+pub enum Rows<'a> {
+    All,
+    Ids(&'a [String]),
+    /// Those filed for these sources.
+    Sources(&'a [String]),
+}
+
+/// A drawer and the vector it is closest to: its position in the list and the cosine similarity.
+pub struct Closest {
+    pub id: String,
+    pub room: String,
+    pub source: String,
+    pub best: Option<(usize, f64)>,
+}
+
+/// The collection of short summaries, which belong to the drawers with the same ids.
+pub const SUMMARIES: &str = "mempalace_aaak";
+
 /// Which rows a read covers.
 #[derive(Clone, Default)]
 pub struct Query {
@@ -119,6 +139,8 @@ pub struct Store {
     /// Quoted table name, with its schema where the layout has one.
     table: String,
     schema: Option<String>,
+    /// Whether this is the main collection, and not one that is made from it.
+    holds_drawers: bool,
     index_base: String,
     /// Constant predicate that keeps a shared table to this palace and collection. It is literal
     /// text because the planner only matches partial indexes against constants.
@@ -332,6 +354,7 @@ impl Store {
             palace_key: key,
             table,
             schema,
+            holds_drawers: true,
             index_base,
             scope,
             dimension: Mutex::new(None),
@@ -343,7 +366,8 @@ impl Store {
     /// Another collection of the same palace. It shares the connections.
     pub fn sibling(&self, collection: &str) -> Self {
         let settings = Settings { collection: collection.to_owned(), ..self.settings.clone() };
-        Self::with_pool(settings, self.palace_key.clone(), self.pool.clone())
+        let store = Self::with_pool(settings, self.palace_key.clone(), self.pool.clone());
+        Self { holds_drawers: false, ..store }
     }
 
     pub async fn conn(&self) -> Result<Object> {
@@ -566,6 +590,7 @@ impl Store {
         }
         let mut conn = self.conn().await?;
         let tx = conn.transaction().await?;
+        self.drop_summaries(&tx, &[ids.as_slice(), &change.delete].concat()).await?;
         for (id, document, meta) in &change.journal {
             self.write_revision(&tx, id, document, &Value::Object(meta.clone())).await?;
         }
@@ -624,6 +649,8 @@ impl Store {
             "UPDATE {} SET metadata = $2, updated_at = now() WHERE {} AND id = $1",
             self.table, self.scope
         );
+        let ids: Vec<String> = drawers.iter().map(|d| d.id.clone()).collect();
+        self.drop_summaries(&tx, &ids).await?;
         for d in drawers {
             let (_, meta) = text::encode_record(&d.document, &d.metadata)?;
             tx.execute(&sql, &[&d.id, &meta]).await?;
@@ -637,7 +664,64 @@ impl Store {
             return Ok(0);
         }
         let sql = format!("DELETE FROM {} WHERE {} AND id = ANY($1)", self.table, self.scope);
-        Ok(self.conn().await?.execute(&sql, &[&ids]).await?)
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+        self.drop_summaries(&tx, ids).await?;
+        let deleted = tx.execute(&sql, &[&ids]).await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    /// Deletes the summaries of drawers that change, because they tell the old text and place.
+    async fn drop_summaries(&self, tx: &impl GenericClient, ids: &[String]) -> Result<()> {
+        if ids.is_empty() || !self.holds_drawers {
+            return Ok(());
+        }
+        let summaries = self.sibling(SUMMARIES);
+        let sql = "SELECT to_regclass($1) IS NOT NULL";
+        if tx.query_one(sql, &[&summaries.table]).await?.get(0) {
+            let sql = format!(
+                "DELETE FROM {} WHERE {} AND id = ANY($1)",
+                summaries.table, summaries.scope
+            );
+            tx.execute(&sql, &[&ids]).await?;
+        }
+        Ok(())
+    }
+
+    /// Adds `patch` to the metadata of the rows that `filter` and `rows` name. Rows that mark a
+    /// finished file change too, but only drawers are counted.
+    pub async fn retag(
+        &self,
+        tx: &impl GenericClient,
+        filter: &Value,
+        rows: Rows<'_>,
+        patch: &Value,
+    ) -> Result<u64> {
+        let sql = "SELECT to_regclass($1) IS NOT NULL";
+        if !tx.query_one(sql, &[&self.table]).await?.get::<_, bool>(0) {
+            return Ok(0);
+        }
+        let mut p = Params::default();
+        let patch = p.push(patch.clone());
+        let mut filter = to_sql(filter, &mut p)?;
+        match rows {
+            Rows::All => {}
+            Rows::Ids(ids) => filter += &format!(" AND id = ANY({})", p.push(ids.to_vec())),
+            Rows::Sources(sources) => {
+                let sources = p.push(sources.to_vec());
+                filter += &format!(" AND metadata->>'source_file' = ANY({sources})");
+            }
+        }
+        let sql = format!(
+            "UPDATE {} SET metadata = metadata || {patch}, updated_at = now()
+             WHERE {} AND {filter} RETURNING id, {NOT_BOOKKEEPING}",
+            self.table, self.scope
+        );
+        let changed = tx.query(&sql, &p.refs()).await?;
+        let ids: Vec<String> = changed.iter().map(|r| r.get(0)).collect();
+        self.drop_summaries(tx, &ids).await?;
+        Ok(changed.iter().filter(|r| r.get(1)).count() as u64)
     }
 
     async fn write_revision(
@@ -778,6 +862,63 @@ impl Store {
         sql += &format!(" OFFSET {}", p.push(offset));
         let rows = self.conn().await?.query(&sql, &p.refs()).await?;
         Ok(rows.iter().map(Self::row).collect())
+    }
+
+    /// Some drawers picked by chance. The same seed picks the same ones.
+    pub async fn sample(&self, query: &Query, count: i64, seed: i64) -> Result<Vec<Drawer>> {
+        if !self.exists().await? {
+            return Ok(vec![]);
+        }
+        let mut p = Params::default();
+        let filter = self.where_sql(query, &mut p)?;
+        let (seed, count) = (p.push(seed.to_string()), p.push(count));
+        let sql = format!(
+            "SELECT id, document, metadata, NULL::float8 FROM {} WHERE {filter}
+             ORDER BY md5({seed}::text || id), id LIMIT {count}",
+            self.table
+        );
+        let rows = self.conn().await?.query(&sql, &p.refs()).await?;
+        Ok(rows.iter().map(Self::row).collect())
+    }
+
+    /// The average vector of the drawers in `ids` that still exist.
+    pub async fn average(&self, ids: &[String]) -> Result<Option<Vec<f32>>> {
+        let sql = format!(
+            "SELECT avg(embedding) FROM {} WHERE {} AND id = ANY($1)",
+            self.table, self.scope
+        );
+        let row = self.conn().await?.query_one(&sql, &[&ids]).await?;
+        Ok(row.get::<_, Option<Vector>>(0).map(Vector::into))
+    }
+
+    /// Finds which of `vectors` each drawer is closest to. The server compares them.
+    pub async fn closest(&self, query: &Query, vectors: Vec<Vec<f32>>) -> Result<Vec<Closest>> {
+        let Some(dim) = self.dimension().await? else {
+            return Ok(vec![]);
+        };
+        let mut p = Params::default();
+        let vectors = p.push(vectors.into_iter().map(Vector::from).collect::<Vec<_>>());
+        let filter = self.where_sql(query, &mut p)?;
+        let column = self.vector_expr(dim);
+        // The distance from a vector of zeros is NaN, which says nothing.
+        let sql = format!(
+            "SELECT id, COALESCE(metadata->>'room', ''), COALESCE(metadata->>'source_file', ''),
+                 near.position, 1 - near.distance
+             FROM {} LEFT JOIN LATERAL (
+                 SELECT position, {column} <=> v AS distance
+                 FROM unnest({vectors}::vector[]) WITH ORDINALITY AS list(v, position)
+                 WHERE {column} <=> v <> 'NaN' ORDER BY distance, position LIMIT 1
+             ) AS near ON TRUE WHERE {filter} ORDER BY id",
+            self.table
+        );
+        let rows = self.conn().await?.query(&sql, &p.refs()).await?;
+        let closest = |r: &Row| Closest {
+            id: r.get(0),
+            room: r.get(1),
+            source: r.get(2),
+            best: r.get::<_, Option<i64>>(3).map(|i| (i as usize - 1, r.get(4))),
+        };
+        Ok(rows.iter().map(closest).collect())
     }
 
     pub async fn count(&self, query: &Query) -> Result<i64> {

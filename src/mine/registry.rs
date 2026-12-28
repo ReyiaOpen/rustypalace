@@ -1,6 +1,6 @@
 //! Names the user has confirmed, kept in the same files as Python MemPalace.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -91,6 +91,22 @@ impl Registry {
         }
         if map.is_empty() {
             self.data.shift_remove("topics_by_wing");
+        }
+    }
+
+    /// Gives the topics of renamed wings to their new names.
+    pub fn rename_wings(&mut self, renames: &BTreeMap<String, String>) {
+        let Some(Value::Object(wings)) = self.data.get_mut("topics_by_wing") else { return };
+        for (old, new) in renames {
+            let Some(Value::Array(topics)) = wings.shift_remove(old) else { continue };
+            let slot = wings.entry(new.clone()).or_insert_with(|| json!([]));
+            if let Some(have) = slot.as_array_mut() {
+                for topic in topics {
+                    if !have.contains(&topic) {
+                        have.push(topic);
+                    }
+                }
+            }
         }
     }
 

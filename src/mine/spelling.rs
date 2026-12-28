@@ -104,6 +104,11 @@ impl Path {
     }
 }
 
+/// The name of an entity without its folders and code ending, in lower case.
+pub fn stem(entity: &str) -> String {
+    Path::new(entity).stem
+}
+
 /// `git diff` names both sides of a change as `a/path` and `b/path`. Maps such pairs to the path.
 fn without_diff_prefix(names: &[&str]) -> HashMap<String, String> {
     let all: HashSet<&str> = names.iter().copied().collect();

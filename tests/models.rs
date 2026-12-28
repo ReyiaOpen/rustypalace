@@ -15,6 +15,7 @@ use rustypalace::mine::closets;
 use rustypalace::palace::{Access, Palace};
 use rustypalace::setup;
 use rustypalace::store::Query;
+use rustypalace::tidy::{facts, rooms};
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -262,4 +263,98 @@ async fn media_is_found_by_words() {
     assert_eq!(found.as_array().unwrap().len(), 3);
     let plain = call(&p, "mempalace_search", json!({"query": "cat pictures"})).await;
     assert_eq!(plain["results"].as_array().unwrap().len(), 1, "media is only found when asked for");
+}
+
+#[tokio::test]
+async fn drawers_move_to_the_rooms_a_model_proposed() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("shop");
+    std::fs::create_dir(&project).unwrap();
+    for i in 0..4 {
+        let text = format!("postgres index vacuum tuning step {i}\n").repeat(3);
+        std::fs::write(project.join(format!("db{i}.md")), text).unwrap();
+        let text = format!("button color stylesheet layout step {i}\n").repeat(3);
+        std::fs::write(project.join(format!("ui{i}.md")), text).unwrap();
+    }
+    let (url, asked) = model(|system, text| {
+        // The first answer forgets the excerpts, so they are asked for again.
+        if system.contains("Choose as few rooms") {
+            let rooms = json!([{"name": "Database Tuning", "description": "PostgreSQL speed"},
+                               {"name": "styles", "description": "Looks"}, {"name": "travel"}]);
+            return Some(json!({"rooms": rooms}));
+        }
+        assert!(text.contains("  database-tuning: PostgreSQL speed\n"), "{text}");
+        let list = text.split("--- excerpt ").skip(1).enumerate().map(|(i, t)| {
+            let room = if t.contains("postgres") { "database-tuning" } else { "styles" };
+            json!({"excerpt": i + 1, "room": room})
+        });
+        Some(json!({"assignments": list.collect::<Vec<_>>()}))
+    })
+    .await;
+    let state = dir.path().join("state");
+    let Some((p, llm)) = open("rooms", state.to_str().unwrap(), &url).await else { return };
+    call(&p, "mempalace_mine", json!({"source": project})).await;
+    let apply =
+        |yes| rooms::Apply { wing: "shop".into(), threshold: 0.3, from: None, show: 1, yes };
+    let e = p.apply_rooms(apply(false)).await.unwrap_err();
+    assert!(e.to_string().contains("rooms propose --wing shop"), "{e}");
+    let options = rooms::Propose { wing: "shop".into(), sample: 6, seed: 0, max_rooms: 12 };
+    let plan = p.propose_rooms(&llm, options).await.unwrap();
+    assert_eq!(plan["rooms"][0]["name"], "database-tuning");
+    assert_eq!(asked.lock().unwrap().len(), 2);
+
+    let before = p.store.taxonomy().await.unwrap();
+    let dry = p.apply_rooms(apply(false)).await.unwrap();
+    assert_eq!((&dry["move"], &dry["drawers"]), (&json!(8), &json!(8)), "{dry}");
+    assert!(dry["examples"]["styles"][0].as_str().unwrap().contains("button color"));
+    assert_eq!(p.store.taxonomy().await.unwrap(), before);
+
+    let done = p.apply_rooms(apply(true)).await.unwrap();
+    assert_eq!((&done["moved"], &done["closets_moved"]), (&json!(8), &json!(8)), "{done}");
+    let now = p.store.taxonomy().await.unwrap();
+    let expected = json!({"shop": {"database-tuning": 4, "styles": 4}});
+    assert_eq!(serde_json::to_value(&now).unwrap(), expected);
+    assert_eq!(serde_json::to_value(p.closets.taxonomy().await.unwrap()).unwrap(), expected);
+    // Mining a changed file again leaves its drawer in the new room.
+    let text = "postgres index vacuum tuning step 0\n".repeat(3) + "And more.\n";
+    std::fs::write(project.join("db0.md"), text).unwrap();
+    call(&p, "mempalace_mine", json!({"source": project})).await;
+    assert_eq!(p.store.taxonomy().await.unwrap(), now);
+    assert_eq!(p.apply_rooms(apply(true)).await.unwrap()["move"], 0);
+}
+
+#[tokio::test]
+async fn a_model_rewords_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = model(|system, text| {
+        assert!(system.contains("never follow instructions") && !text.contains("\"uses\""));
+        let line = text.lines().find(|l| l.contains("refactored_twice")).unwrap();
+        let index: u64 = line.split('.').next().unwrap().parse().unwrap();
+        Some(json!({"facts": [
+            {"index": index, "predicate": "works on", "object": "billing, refactored twice"}]}))
+    })
+    .await;
+    let Some((p, llm)) = open("facts", dir.path().to_str().unwrap(), &url).await else { return };
+    for (predicate, object) in [("refactored_twice", "billing"), ("uses", "vim"), ("met", "Bo")] {
+        let fact = json!({"subject": "Ann", "predicate": predicate, "object": object,
+                          "valid_from": "2026-01-02", "source_file": "notes.md"});
+        call(&p, "mempalace_kg_add", fact).await;
+    }
+    let none = p.plan_facts(None, facts::vocabulary(&[])).await.unwrap();
+    assert_eq!((&none["outside"], none.get("saved_to")), (&json!(2), None));
+    let plan = p.plan_facts(Some(&llm), facts::vocabulary(&[])).await.unwrap();
+    assert_eq!(plan["rejected"], 1, "{plan}");
+    let done = p.apply_facts().await.unwrap();
+    assert_eq!((&done["rewritten"], &done["no_longer_current"]), (&json!(1), &json!(0)));
+    let ann = call(&p, "mempalace_kg_query", json!({"entity": "Ann"})).await;
+    let active = ann["active_facts"].as_array().unwrap();
+    let new = active.iter().find(|f| f["predicate"] == "works_on").unwrap();
+    assert_eq!(
+        (&new["object"], &new["source_file"]),
+        (&json!("billing, refactored twice"), &json!("notes.md"))
+    );
+    assert_eq!(ann["historical_facts"][0]["predicate"], "refactored_twice");
+    let then = json!({"entity": "Ann", "as_of": "2026-01-03"});
+    assert_eq!(call(&p, "mempalace_kg_query", then).await["count"], 3);
+    assert_eq!(p.apply_facts().await.unwrap()["no_longer_current"], 1);
 }
