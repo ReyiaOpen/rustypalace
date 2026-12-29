@@ -1,5 +1,7 @@
 //! Runs the built program the way AI clients run their hooks.
 
+mod common;
+
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -8,15 +10,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 struct Client<'a> {
-    dsn: String,
-    palace: String,
+    palace: Vec<String>,
     state: &'a Path,
 }
 
 impl Client<'_> {
     fn run(&self, args: &[&str], input: &str) -> (String, bool) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rustypalace"));
-        command.args(["--dsn", &self.dsn, "--palace", &self.palace, "--embedder", "hash"]);
+        command.args(&self.palace).args(["--embedder", "hash"]);
         command.arg("--state-dir").arg(self.state).args(args);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
@@ -53,13 +54,9 @@ impl Client<'_> {
 
 #[test]
 fn conversations_are_saved_by_hooks() {
-    let Ok(dsn) = std::env::var("RUSTYPALACE_TEST_DSN") else {
-        eprintln!("skipped: RUSTYPALACE_TEST_DSN is not set");
-        return;
-    };
+    let Some(palace) = common::palace("hooks") else { return };
     let dir = tempfile::tempdir().unwrap();
-    let palace = format!("/test/hooks/{}", hex::encode(rand::random::<[u8; 6]>()));
-    let client = Client { dsn, palace, state: dir.path() };
+    let client = Client { palace, state: dir.path() };
     let transcript = dir.path().join("s1.jsonl");
     let write = |turns: usize| {
         let line = |role: &str, text: String| json!({"type": role, "cwd": "/work/shop", "message": {"role": role, "content": text}});
@@ -126,8 +123,8 @@ fn hooks_never_break_a_client() {
     let transcript = dir.path().join("s.jsonl");
     let line = json!({"message": {"role": "user", "content": "hello"}}).to_string() + "\n";
     std::fs::write(&transcript, line.repeat(20)).unwrap();
-    let dsn = "postgresql://nobody@127.0.0.1:9/none".to_owned();
-    let client = Client { dsn, palace: "/test/none".into(), state: dir.path() };
+    let args = ["--dsn", "postgresql://nobody@127.0.0.1:9/none", "--palace", "/test/none"];
+    let client = Client { palace: args.map(str::to_owned).into(), state: dir.path() };
     let started = Instant::now();
     for input in ["", "nonsense", "[]", "{\"session_id\": 5, \"transcript_path\": null}"] {
         for event in ["stop", "session-start", "session-end", "precompact"] {

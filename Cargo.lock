@@ -479,7 +479,7 @@ dependencies = [
  "strum",
  "strum_macros",
  "syn 3.0.12",
- "thiserror",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -2015,6 +2015,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hnswlib"
+version = "0.8.2"
+source = "git+https://github.com/chroma-core/hnswlib.git?rev=3748ae95c922c6065f38f7048cc9a8c06f969203#3748ae95c922c6065f38f7048cc9a8c06f969203"
+dependencies = [
+ "cc",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "htmd"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2572,7 +2581,7 @@ dependencies = [
  "rangemap",
  "sha2 0.10.9",
  "stringprep",
- "thiserror",
+ "thiserror 2.0.27",
  "ttf-parser",
  "weezl",
 ]
@@ -3490,7 +3499,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "web-time",
@@ -3512,7 +3521,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror",
+ "thiserror 2.0.27",
  "tinyvec",
  "tracing",
  "web-time",
@@ -3686,7 +3695,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -3882,7 +3891,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.11.3",
  "sse-stream",
- "thiserror",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -3939,7 +3948,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "thiserror",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -4081,6 +4090,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "hnswlib",
  "htmd",
  "http",
  "ignore",
@@ -4790,11 +4800,31 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
+dependencies = [
+ "thiserror-impl 1.0.69",
+]
+
+[[package]]
+name = "thiserror"
 version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 2.0.27",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4891,7 +4921,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spm_precompiled",
- "thiserror",
+ "thiserror 2.0.27",
  "unicode-normalization-alignments",
  "unicode-segmentation",
  "unicode_categories",

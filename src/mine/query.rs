@@ -104,7 +104,7 @@ impl Definition {
         let read = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         match &self.dsn_env {
             Some(name) => read(name).with_context(|| format!("the variable {name} is not set")),
-            None => Ok(read(DEFAULT_SOURCE).unwrap_or_else(|| palace.store.settings.dsn.clone())),
+            None => Ok(read(DEFAULT_SOURCE).unwrap_or_else(|| palace.store.settings.dsn().into())),
         }
     }
 }

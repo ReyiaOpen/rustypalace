@@ -5,6 +5,17 @@ use std::path::{Path, PathBuf};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+/// Where drawers, facts and messages are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Storage {
+    /// PostgreSQL when its address is given. Otherwise Chroma if the palace folder already holds a
+    /// Chroma palace, and PostgreSQL on this machine if it does not.
+    Auto,
+    Postgres,
+    /// The files of Python MemPalace, which can go on using them.
+    Chroma,
+}
+
 /// How palaces map to PostgreSQL tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Layout {
@@ -78,15 +89,12 @@ pub enum Device {
 
 #[derive(Clone, Debug, Args)]
 pub struct Settings {
-    /// PostgreSQL connection string.
-    #[arg(
-        long,
-        global = true,
-        env = "MEMPALACE_PGVECTOR_DSN",
-        hide_env_values = true,
-        default_value = "postgresql://localhost:5432/mempalace"
-    )]
-    pub dsn: String,
+    /// Where the palace is kept.
+    #[arg(long, global = true, env = "RUSTYPALACE_STORAGE", value_enum, default_value = "auto")]
+    pub storage: Storage,
+    /// PostgreSQL connection string (default: postgresql://localhost:5432/mempalace).
+    #[arg(long, global = true, env = "MEMPALACE_PGVECTOR_DSN", hide_env_values = true)]
+    pub dsn: Option<String>,
     /// Palace path. It identifies the palace; its hash is part of the table name.
     #[arg(long, global = true, env = "MEMPALACE_PALACE_PATH")]
     pub palace: Option<String>,
@@ -121,7 +129,8 @@ pub struct Settings {
     #[arg(long, global = true, env = "RUSTYPALACE_PG_CA_FILE")]
     pub pg_ca_file: Option<PathBuf>,
 
-    /// HNSW candidate list size. pgvector's default is 40.
+    /// HNSW candidate list size. pgvector's default is 40. A palace in Chroma uses four times as
+    /// many, because they cost little there.
     #[arg(long, global = true, env = "RUSTYPALACE_EF_SEARCH", default_value_t = 100)]
     pub ef_search: u32,
     /// IVFFlat lists to visit. Unset uses the square root of the list count.
@@ -216,6 +225,27 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn dsn(&self) -> &str {
+        let given = self.dsn.as_deref().filter(|dsn| !dsn.trim().is_empty());
+        given.unwrap_or("postgresql://localhost:5432/mempalace")
+    }
+
+    /// Whether the palace is one of Python MemPalace's, in Chroma.
+    pub fn uses_chroma(&self) -> bool {
+        match self.storage {
+            Storage::Postgres => false,
+            Storage::Chroma => true,
+            Storage::Auto => {
+                let folder = PathBuf::from(self.palace_path());
+                self.dsn.as_deref().is_none_or(|dsn| dsn.trim().is_empty())
+                    && crate::local::holds_chroma(&folder)
+                    // A palace that was imported stays in PostgreSQL.
+                    && crate::local::read_settings(&folder)
+                        .is_ok_and(|notes| notes.get("storage").is_none_or(|s| s != "postgres"))
+            }
+        }
+    }
+
     pub fn palace_path(&self) -> String {
         if let Some(p) = self.palace.as_deref().filter(|p| !p.trim().is_empty()) {
             let p = match (p.strip_prefix("~/"), dirs::home_dir()) {

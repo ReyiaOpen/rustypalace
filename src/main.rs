@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
-use rustypalace::config::{EmbedderKind, IndexKind, Precision, Settings};
+use rustypalace::config::{EmbedderKind, IndexKind, Precision, Settings, Storage};
 use rustypalace::create::Creation;
 use rustypalace::embed;
 use rustypalace::engine::{self, Build};
@@ -24,7 +24,8 @@ use rustypalace::store::IndexOptions;
 use rustypalace::tidy::{audit, facts, rooms, summaries};
 use serde_json::{Value, json};
 
-/// Long-term memory for AI agents, stored in PostgreSQL with pgvector.
+/// Long-term memory for AI agents, stored in PostgreSQL with pgvector, or in a palace of Python
+/// MemPalace as it is.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -36,7 +37,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create the database objects, and set a project up for mining if a folder is given.
+    /// Create the palace, and set a project up for mining if a folder is given.
+    ///
+    /// It is made in PostgreSQL, or in Chroma's files with `--storage chroma`.
     ///
     /// A new palace can choose its model with --embedder: `minilm`, which is small and fast, or
     /// `gemma`, which knows many languages. The palace remembers it, so no later command has to
@@ -554,8 +557,18 @@ async fn start() -> Result<()> {
         other => other,
     };
 
+    let mut settings = cli.settings;
+    if let Command::Import { .. } = command {
+        if settings.storage == Storage::Chroma {
+            bail!(
+                "an import brings a palace into PostgreSQL. One in Chroma can be used as it is: \
+                 run `rustypalace status --storage chroma`"
+            );
+        }
+        settings.storage = Storage::Postgres;
+    }
     let create = async |encrypt: bool, ask: Box<dyn Fn() -> _ + Send + Sync>| {
-        let (palace, say) = Palace::create(&cli.settings, Creation { encrypt, ask }).await?;
+        let (palace, say) = Palace::create(&settings, Creation { encrypt, ask }).await?;
         say.iter().for_each(|line| eprintln!("{line}"));
         anyhow::Ok(palace)
     };
@@ -564,12 +577,12 @@ async fn start() -> Result<()> {
         Command::Init { encrypt, .. } => create(*encrypt, Box::new(ask_model)).await?,
         Command::Import { options, encrypt } if !options.dry_run => {
             // Found first, so that a wrong folder does not make a palace.
-            let source = import::Source::find(&cli.settings, options)?;
-            let collection = cli.settings.collection.clone();
+            let source = import::Source::find(&settings, options)?;
+            let collection = settings.collection.clone();
             let ask = move || source.pick_model(&collection).map(Some);
             create(*encrypt, Box::new(ask)).await?
         }
-        _ => Palace::open(&cli.settings).await?,
+        _ => Palace::open(&settings).await?,
     };
     let palace = Arc::new(palace);
     let access = Access { write: true, files: true };
@@ -727,7 +740,7 @@ async fn start() -> Result<()> {
                 None => mesh::round(&palace).await?,
             };
             if done.is_empty() {
-                bail!("no peers in {}", cli.settings.peers_file().display());
+                bail!("no peers in {}", palace.store.settings.peers_file().display());
             }
             show(&json!(done));
             if done.iter().any(|r| r.get("error").is_some()) {

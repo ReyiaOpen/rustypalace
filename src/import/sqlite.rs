@@ -19,10 +19,10 @@ pub const CHROMA: &str = "chroma.sqlite3";
 pub const EXACT: &str = "sqlite_exact.sqlite3";
 
 /// Whether a file is a database. MemPalace can leave an empty file behind when it looks for one.
+/// This does not open the file: on Unix, closing it again would let go of all the locks that this
+/// process has on that database.
 pub fn is_database(path: &Path) -> bool {
-    let mut start = [0; 16];
-    let read = File::open(path).and_then(|mut f| f.read_exact(&mut start));
-    read.is_ok() && &start == b"SQLite format 3\0"
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() >= 512)
 }
 
 /// Opens one of MemPalace's databases for reading only.

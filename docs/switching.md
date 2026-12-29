@@ -3,6 +3,9 @@
 `rustypalace import` moves a palace of Python MemPalace into PostgreSQL. Nothing is mined again, and
 the old palace is only read, so you can go back to it.
 
+If your palace is in Chroma and works well there, you do not have to move it: RustyPalace can
+[use it where it is](chroma.md).
+
 1. Stop MemPalace: close the programs that use it, and run `mempalace daemon stop` if you use its
    daemon.
 2. Import the palace. Without a folder this takes `~/.mempalace/palace`:
@@ -74,8 +77,10 @@ If the vectors came from a model on a server, name it with `--embedder http`, `-
 - MemPalace's `config.json` is not read. The environment variables it knows work here too, such as
   `MEMPALACE_PALACE_PATH`. The files of people and projects in `~/.mempalace`, and the `mempalace.yaml` in
   each project, are used by both.
-- RustyPalace stores palaces only in PostgreSQL. It reads the other formats to import them, and cannot
-  work on them in place.
+- If the new palace has the folder of an old one in Chroma, the import leaves a note there
+  (`rustypalace.json`), so that the folder's name stands for the palace in PostgreSQL from then on. To use
+  the old one, add `--storage chroma`.
+- Palaces in SQLite, Qdrant and Milvus can only be imported, not used in place.
 
 Every format was tested with a palace that MemPalace itself filled (December 2026), with Qdrant 1.17,
 Milvus 2.6 and Milvus Lite 3.2. Every drawer, its metadata and its vector were compared with what

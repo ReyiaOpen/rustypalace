@@ -77,7 +77,7 @@ fn tls(settings: &Settings) -> Result<MakeRustlsConnect> {
 /// Builds the pool. `palace_key` is set on each connection for the row-level security policies.
 pub fn pool(settings: &Settings, palace_key: &str) -> Result<Pool> {
     let recycling = ManagerConfig { recycling_method: RecyclingMethod::Fast };
-    let manager = Manager::from_config(parse_dsn(&settings.dsn)?, tls(settings)?, recycling);
+    let manager = Manager::from_config(parse_dsn(settings.dsn())?, tls(settings)?, recycling);
     let key = palace_key.to_owned();
     Ok(Pool::builder(manager)
         .max_size(settings.pool_max.max(1))
@@ -123,7 +123,7 @@ pub fn listen(settings: Settings, notify: Arc<Notify>) {
 }
 
 async fn listen_once(settings: &Settings, notify: &std::sync::Weak<Notify>) -> Result<()> {
-    let config = parse_dsn(&settings.dsn)?;
+    let config = parse_dsn(settings.dsn())?;
     let (client, mut connection) = config.connect(tls(settings)?).await?;
     let weak = notify.clone();
     let mut pump = tokio::spawn(async move {

@@ -1,15 +1,17 @@
 # RustyPalace
 
-Long-term memory for AI agents, stored in PostgreSQL. RustyPalace is a Rust port of
+Long-term memory for AI agents. RustyPalace is a Rust port of
 [MemPalace](https://github.com/MemPalace/mempalace) that keeps everything in one PostgreSQL
-database, searches it with pgvector, and serves it over MCP.
+database, searches it with pgvector, and serves it over MCP. It also works directly on the palaces that
+MemPalace keeps in Chroma.
 
 It files the exact text of your code, notes and chats as *drawers*, sorted into *wings* and *rooms*.
 Search combines vector similarity with word matching. It is one program, with no Python.
 
 ## Quick start
 
-You need PostgreSQL with [pgvector](https://github.com/pgvector/pgvector), and Rust 1.92 or later.
+You need PostgreSQL with [pgvector](https://github.com/pgvector/pgvector), Rust 1.92 or later, and a
+C++ compiler. Without PostgreSQL, add `--storage chroma` to `init`; see the next section.
 
 ```sh
 docker compose up -d                  # or use your own server
@@ -28,15 +30,24 @@ downloads that model and checks its hash.
 After that, no text leaves your machine unless you name a language model or embedding server on
 another one.
 
-## Switch from MemPalace
+## Bring your MemPalace
+
+**Keep it where it is.** A palace in Chroma, which is what MemPalace makes by default, works as it is.
+No PostgreSQL is needed, and MemPalace can go on using it:
+
+```sh
+rustypalace status --storage chroma
+```
+
+[Use a palace in Chroma](docs/chroma.md) says when to choose this, and how it does with large palaces.
+
+**Or move it into PostgreSQL,** with its facts, tunnels and messages. This reads all of MemPalace's
+storage formats: Chroma, SQLite, Qdrant and Milvus. Nothing is mined again, and the old palace stays as
+it is. [How to switch](docs/switching.md) has the steps.
 
 ```sh
 rustypalace import ~/.mempalace/palace
 ```
-
-This moves a palace that Python MemPalace made into PostgreSQL, with its facts, tunnels and messages. It
-reads all of MemPalace's storage formats: Chroma, SQLite, Qdrant and Milvus. Nothing is mined again, and
-the old palace stays as it is. [How to switch](docs/switching.md) has the steps.
 
 Mining with MiniLM is about four times as fast as in MemPalace, and about 2.5 times as fast when
 MemPalace is told to use all cores (its default is half). [The comparison](docs/speed.md) has the
@@ -284,9 +295,9 @@ MCP revisions 2024-11-05 to 2026-07-28 work, both with and without the `initiali
 
 ## Use it on several machines
 
-Machines share drawers by using one PostgreSQL server. If each has its own database, `serve` can
-still sync the logstream (events, tasks and patches that agents hand to each other) between them, and
-with Python MemPalace. List the others in `peers.json` in the palace folder:
+Machines share drawers by using one PostgreSQL server. If each has its own database, or its own palace
+in Chroma, `serve` can still sync the logstream (events, tasks and patches that agents hand to each
+other) between them, and with Python MemPalace. List the others in `peers.json` in the palace folder:
 
 ```json
 {"peers": [{"name": "laptop", "url": "https://laptop.example:8765", "token_file": "laptop.key"}]}
@@ -315,6 +326,8 @@ Row-level security only protects against roles that are neither superusers nor m
 `sslmode=require` for remote servers. Connections to this machine skip TLS unless you set `sslmode`.
 
 ## Share a database with Python MemPalace
+
+This section is about PostgreSQL. For a palace in Chroma, see [its own page](docs/chroma.md).
 
 The default layout uses the table names, columns, drawer ids and settings of MemPalace's pgvector
 backend, so both programs can use one palace. Checked against the development version of MemPalace
@@ -351,20 +364,22 @@ Some forks use these PostgreSQL extensions. RustyPalace uses neither for now.
 
 ## Not ported
 
-- Storage other than PostgreSQL. Palaces in Chroma, SQLite, Qdrant and Milvus can be
+- Storage other than PostgreSQL and Chroma. Palaces in SQLite, Qdrant and Milvus can be
   [imported](docs/switching.md), but not used in place
 - `hallways --prune-spellings`, because two spellings of one name are never stored here, and
   `kg import-legacy`, which copies facts between SQLite files
-- The background daemon, backups, and repair of damaged local databases
+- The background daemon, backups, and repair of damaged local databases. MemPalace's own `repair` works on a
+  palace in Chroma that both programs use
 
 ## Development
 
 ```sh
 RUSTYPALACE_TEST_DSN=postgresql://palace:palace@localhost/mempalace cargo test
+RUSTYPALACE_TEST_STORAGE=chroma cargo test      # the same tests on palaces in Chroma
 ```
 
-Without that variable the database tests are skipped. They leave their tables behind, so use a
-throwaway database. The role must be able to create extensions, databases and roles.
+Without either variable the tests that need a palace of their own are skipped. They leave their tables
+behind, so use a throwaway database. The role must be able to create extensions, databases and roles.
 
 ## Credits
 
@@ -372,6 +387,7 @@ MIT licensed. The design, tool names and storage format come from MemPalace. The
 and search methods was informed by its open pull requests and by
 [mempalace-postgres](https://github.com/malakhov-dmitrii/mempalace-postgres) and
 [mempalace-server](https://github.com/sefodo26/mempalace-server).
+Chroma's index is written with [its own library](https://github.com/chroma-core/hnswlib) (Apache 2.0).
 Code is parsed with [Tree-sitter](https://tree-sitter.github.io) grammars. The spelling word list
 comes from [SymSpell](https://github.com/wolfgarbe/SymSpell) (MIT, Wolf Garbe).
 

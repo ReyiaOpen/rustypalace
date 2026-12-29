@@ -24,6 +24,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # The same tests on palaces in Chroma's files.
+      - run: cargo test --locked
+        env:
+          RUSTYPALACE_TEST_STORAGE: chroma
       # Runs a real model in ONNX Runtime. The machines have no GPU.
       - run: cargo run --locked -- engine install
       - run: cargo run --locked -- --embedder minilm engine check

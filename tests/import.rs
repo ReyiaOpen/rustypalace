@@ -108,6 +108,10 @@ async fn palaces_in_files_are_imported() {
         contents(old.path(), &mut before);
         let (palace, done) = import(&s, &Options::default(), false).await;
         contents(old.path(), &mut after);
+        // From now on this folder stands for the palace in PostgreSQL, also without an address.
+        let note = after.remove(&folder.join("rustypalace.json"));
+        assert_eq!(note.is_some(), name == "chroma");
+        assert!(!Settings { dsn: None, ..s.clone() }.uses_chroma());
         assert!(before == after, "{name} was changed");
         let rows = drawers(&palace).await;
         let n = rows.len();

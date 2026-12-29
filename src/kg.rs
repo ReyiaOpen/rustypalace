@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
+use crate::local::{Facts, blocking};
 use crate::store::Store;
 use crate::text::{
     entity_id, now_iso, now_z, predicate_key, sanitize_temporal, temporal_end, temporal_start,
@@ -62,7 +63,7 @@ pub struct Graph<'a> {
     store: &'a Store,
 }
 
-fn check_order(from: Option<&str>, to: Option<&str>) -> Result<()> {
+pub fn check_order(from: Option<&str>, to: Option<&str>) -> Result<()> {
     if let (Some(from), Some(to)) = (from, to)
         && temporal_end(to) < temporal_start(from)
     {
@@ -78,6 +79,22 @@ impl<'a> Graph<'a> {
 
     fn palace(&self) -> &str {
         &self.store.palace_key
+    }
+
+    /// Reads the facts of a palace in files. `None` for a palace in PostgreSQL. One that has no
+    /// facts yet gives `T`'s empty value.
+    fn local<T: Default>(&self, work: impl FnOnce(&Facts) -> Result<T>) -> Option<Result<T>> {
+        let chroma = self.store.chroma.as_ref()?;
+        Some(blocking(|| match chroma.local.facts(false)? {
+            Some(facts) => work(&facts),
+            None => Ok(T::default()),
+        }))
+    }
+
+    /// Changes the facts of a palace in files.
+    fn change_local<T>(&self, work: impl FnOnce(&mut Facts) -> Result<T>) -> Option<Result<T>> {
+        let chroma = self.store.chroma.as_ref()?;
+        Some(blocking(|| work(&mut chroma.local.writable_facts()?)))
     }
 
     /// The id of a name. In an encrypted palace it does not tell the name.
@@ -146,6 +163,11 @@ impl<'a> Graph<'a> {
     ) -> Result<String> {
         check_order(from, to)?;
         let predicate = predicate_key(predicate);
+        if let Some(id) =
+            self.change_local(|f| f.add(subject, &predicate, object, from, to, source))
+        {
+            return id;
+        }
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
         self.lock(&tx).await?;
@@ -292,6 +314,9 @@ impl<'a> Graph<'a> {
 
     /// Ends an open fact. Returns how many facts matched.
     pub async fn invalidate(&self, s: &str, p: &str, o: &str, ended: &str) -> Result<u64> {
+        if let Some(n) = self.change_local(|f| f.invalidate(s, &predicate_key(p), o, ended)) {
+            return n;
+        }
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
         self.lock(&tx).await?;
@@ -314,6 +339,9 @@ impl<'a> Graph<'a> {
         }
         let at = at.map(temporal_start).unwrap_or_else(now_z);
         let predicate = predicate_key(predicate);
+        if let Some(id) = self.change_local(|f| f.supersede(subject, &predicate, old, new, &at)) {
+            return id;
+        }
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
         self.lock(&tx).await?;
@@ -359,6 +387,9 @@ impl<'a> Graph<'a> {
         WHERE t.palace = $1";
 
     async fn facts_of(&self, id: &str, as_of: Option<&str>, direction: &str) -> Result<Vec<Value>> {
+        if let Some(facts) = self.local(|f| f.facts_of(id, as_of, direction)) {
+            return facts;
+        }
         let as_of = as_of.map(temporal_start);
         let conn = self.store.conn().await?;
         let mut out = Vec::new();
@@ -387,6 +418,9 @@ impl<'a> Graph<'a> {
         if id.chars().count() < 3 {
             return Ok(vec![]);
         }
+        if let Some(found) = self.local(|f| f.candidates(name)) {
+            return found;
+        }
         if self.store.seal.is_some() {
             // Only this program can read the names.
             let sql = "SELECT id, name FROM rustypalace.entities WHERE palace = $1";
@@ -407,16 +441,25 @@ impl<'a> Graph<'a> {
         Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
+    async fn is_known(&self, id: &str) -> Result<bool> {
+        if let Some(known) = self.local(|f| f.is_known(id)) {
+            return known;
+        }
+        let sql = "SELECT 1 FROM rustypalace.entities WHERE palace = $1 AND id = $2";
+        let conn = self.store.conn().await?;
+        Ok(conn.query_opt(sql, &[&self.palace(), &id]).await?.is_some())
+    }
+
     pub async fn query(&self, name: &str, as_of: Option<&str>, direction: &str) -> Result<Value> {
-        let id = self.id(name);
+        let id = match self.local(|f| f.id(name)) {
+            Some(id) => id?,
+            None => self.id(name),
+        };
         let mut facts = self.facts_of(&id, as_of, direction).await?;
         let mut out = json!({"entity": name, "as_of": as_of});
         if facts.is_empty() {
             let candidates = self.candidates(name).await?;
-            let conn = self.store.conn().await?;
-            let sql = "SELECT 1 FROM rustypalace.entities WHERE palace = $1 AND id = $2";
-            let known = conn.query_opt(sql, &[&self.palace(), &id]).await?.is_some();
-            drop(conn);
+            let known = self.is_known(&id).await?;
             // One clear match stands in for a name the graph does not have.
             if let ([(only, full)], false) = (candidates.as_slice(), known) {
                 facts = self.facts_of(only, as_of, direction).await?;
@@ -448,6 +491,22 @@ impl<'a> Graph<'a> {
     }
 
     pub async fn timeline(&self, name: Option<&str>, limit: i64, offset: i64) -> Result<Value> {
+        let (facts, total) = match self.local(|f| f.timeline(name, limit, offset)) {
+            Some(found) => found?,
+            None => self.stored_timeline(name, limit, offset).await?,
+        };
+        Ok(json!({
+            "entity": name.unwrap_or("all"), "count": facts.len(), "timeline": facts,
+            "total": total, "offset": offset, "limit": limit,
+        }))
+    }
+
+    async fn stored_timeline(
+        &self,
+        name: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Value>, i64)> {
         let id = name.map(|n| self.id(n));
         let filter = "($2::text IS NULL OR t.subject = $2 OR t.object = $2)";
         let conn = self.store.conn().await?;
@@ -459,15 +518,14 @@ impl<'a> Graph<'a> {
         let sql =
             format!("SELECT count(*) FROM rustypalace.triples t WHERE t.palace = $1 AND {filter}");
         let total: i64 = conn.query_one(&sql, &[&self.palace(), &id]).await?.get(0);
-        let facts: Vec<Value> = rows.iter().map(|r| self.fact(r)).collect::<Result<_>>()?;
-        Ok(json!({
-            "entity": name.unwrap_or("all"), "count": facts.len(), "timeline": facts,
-            "total": total, "offset": offset, "limit": limit,
-        }))
+        Ok((rows.iter().map(|r| self.fact(r)).collect::<Result<_>>()?, total))
     }
 
     /// Current facts whose predicate is not one of `vocabulary`.
     pub async fn outside(&self, vocabulary: &[String]) -> Result<Vec<Fact>> {
+        if let Some(facts) = self.local(|f| f.outside(vocabulary)) {
+            return facts;
+        }
         let sql = format!(
             "{} AND t.valid_to IS NULL AND NOT t.predicate = ANY($2)
              ORDER BY t.valid_from NULLS FIRST, t.predicate, t.id",
@@ -495,6 +553,9 @@ impl<'a> Graph<'a> {
         at: &str,
     ) -> Result<Option<String>> {
         let predicate = predicate_key(predicate);
+        if let Some(id) = self.change_local(|f| f.rewrite(id, &predicate, object, at)) {
+            return id;
+        }
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
         self.lock(&tx).await?;
@@ -523,6 +584,9 @@ impl<'a> Graph<'a> {
 
     /// How many current facts use each predicate.
     pub async fn predicates(&self) -> Result<Vec<(String, i64)>> {
+        if let Some(found) = self.local(Facts::predicates) {
+            return found;
+        }
         let sql = "SELECT predicate, count(*) FROM rustypalace.triples
                    WHERE palace = $1 AND valid_to IS NULL GROUP BY 1 ORDER BY 1";
         let rows = self.store.conn().await?.query(sql, &[&self.palace()]).await?;
@@ -530,23 +594,20 @@ impl<'a> Graph<'a> {
     }
 
     pub async fn stats(&self) -> Result<Value> {
-        let row = self
-            .store
-            .conn()
-            .await?
-            .query_one(
-                "SELECT (SELECT count(*) FROM rustypalace.entities WHERE palace = $1),
-                     count(*), count(*) FILTER (WHERE valid_to IS NULL),
-                     COALESCE(array_agg(DISTINCT predicate ORDER BY predicate), '{}')
-                 FROM rustypalace.triples WHERE palace = $1",
-                &[&self.palace()],
-            )
-            .await?;
-        let (triples, current): (i64, i64) = (row.get(1), row.get(2));
+        let (entities, triples, current, kinds) = match self.local(Facts::stats) {
+            Some(found) => found?,
+            None => {
+                let sql = "SELECT (SELECT count(*) FROM rustypalace.entities WHERE palace = $1),
+                               count(*), count(*) FILTER (WHERE valid_to IS NULL),
+                               COALESCE(array_agg(DISTINCT predicate ORDER BY predicate), '{}')
+                           FROM rustypalace.triples WHERE palace = $1";
+                let row = self.store.conn().await?.query_one(sql, &[&self.palace()]).await?;
+                (row.get(0), row.get(1), row.get(2), row.get(3))
+            }
+        };
         Ok(json!({
-            "entities": row.get::<_, i64>(0), "triples": triples, "current_facts": current,
-            "expired_facts": triples - current,
-            "relationship_types": row.get::<_, Vec<String>>(3),
+            "entities": entities, "triples": triples, "current_facts": current,
+            "expired_facts": triples - current, "relationship_types": kinds,
         }))
     }
 }

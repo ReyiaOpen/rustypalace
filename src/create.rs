@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::config::{EmbedderKind, Settings};
-use crate::embed::{GEMMA_NAME, HASH_NAME, MINILM_NAME};
+use crate::embed::{Embedder, GEMMA_NAME, HASH_NAME, MINILM_NAME};
 use crate::import;
+use crate::local::{Local, blocking};
 use crate::seal::Seal;
 use crate::store::Store;
 
@@ -75,69 +76,46 @@ impl Model {
     }
 }
 
-const FIND: &str = "SELECT key, value FROM rustypalace.settings
-                    WHERE palace = $1 AND key IN ('embedder', 'encryption')";
-const SAVE: &str = "INSERT INTO rustypalace.settings VALUES ($1, $2, $3)
-                    ON CONFLICT (palace, key) DO UPDATE SET value = EXCLUDED.value";
-
 async fn records(store: &Store) -> Result<(Option<Model>, Option<Value>)> {
-    let (mut model, mut encryption) = (None, None);
-    for row in store.conn().await?.query(FIND, &[&store.palace_key]).await? {
-        let value: Value = row.get(1);
-        match row.get(0) {
-            "embedder" => {
-                let read = serde_json::from_value(value);
-                model = Some(read.context("this palace uses a model that this version lacks")?);
-            }
-            _ => encryption = Some(value),
-        }
-    }
-    Ok((model, encryption))
+    let model = store.setting("embedder").await?.map(serde_json::from_value).transpose();
+    let model = model.context("this palace uses a model that this version lacks")?;
+    Ok((model, store.setting("encryption").await?))
 }
 
 /// The model of a palace without a record, from what either program noted while filing.
 async fn found(store: &Store) -> Result<Option<Model>> {
+    let collection = &store.settings.collection;
+    if let Some(chroma) = &store.chroma {
+        let name = match chroma.local.noted_model(collection)? {
+            Some(name) => Some(name),
+            None => chroma.model()?,
+        };
+        return Ok(name.as_deref().map(Model::named));
+    }
     let sql = "SELECT model FROM rustypalace.embedders WHERE palace = $1 AND collection = $2";
-    let args: [&(dyn tokio_postgres::types::ToSql + Sync); 2] =
-        [&store.palace_key, &store.settings.collection];
-    if let Some(row) = store.conn().await?.query_opt(sql, &args).await? {
+    let conn = store.conn().await?;
+    if let Some(row) = conn.query_opt(sql, &[&store.palace_key, collection]).await? {
         return Ok(Some(Model::named(row.get(0))));
     }
-    let path = Path::new(&store.settings.palace_path()).join(PYTHON_NOTE);
-    let note: Value = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => return Ok(None),
-    };
-    Ok(note[&store.settings.collection]["model_name"].as_str().map(Model::named))
+    let folder = Local::new(Path::new(&store.settings.palace_path()));
+    Ok(folder.noted_model(collection).unwrap_or_default().as_deref().map(Model::named))
 }
-
-pub const PYTHON_NOTE: &str = "mempalace_embedder.json";
 
 /// Leaves the note by which Python MemPalace knows the model of a palace, so that it refuses to
 /// mix vectors too. It only matters on machines where both programs run. The note of a palace that
 /// MemPalace stores in another place is about those vectors, and stays as it is.
-fn note_for_python(settings: &Settings, model: &Model) -> Result<()> {
-    let (name, dimension) = match model.kind {
-        EmbedderKind::Minilm => ("minilm", 384),
-        EmbedderKind::Gemma => ("embeddinggemma", 384),
+fn note_for_python(store: &Store, model: &Model) -> Result<()> {
+    let name = match model.kind {
+        EmbedderKind::Minilm => "minilm",
+        EmbedderKind::Gemma => "embeddinggemma",
         _ => return Ok(()),
     };
-    let folder = settings.palace_path();
-    if import::holds_python_palace(Path::new(&folder)) {
+    let folder = store.settings.palace_path();
+    let folder = Path::new(&folder);
+    if store.chroma.is_none() && import::holds_python_palace(folder) {
         return Ok(());
     }
-    let path = Path::new(&folder).join(PYTHON_NOTE);
-    let mut note = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?,
-        Err(_) => json!({}),
-    };
-    ensure!(note.is_object(), "{} is damaged", path.display());
-    note[&settings.collection] = json!({"model_name": name, "dimension": dimension});
-    std::fs::create_dir_all(&folder)?;
-    let partial = path.with_extension(format!("{}.part", std::process::id()));
-    std::fs::write(&partial, serde_json::to_vec_pretty(&note)?)?;
-    std::fs::rename(partial, path)?;
-    Ok(())
+    Local::new(folder).note_model(&store.settings.collection, name, 384)
 }
 
 /// Whether nothing was ever stored in this palace.
@@ -145,11 +123,42 @@ async fn is_empty(store: &Store) -> Result<bool> {
     if store.dimension().await?.is_some() {
         return Ok(false);
     }
+    if store.chroma.is_some() {
+        // Only the vectors have to come from one model, and there are none.
+        return Ok(true);
+    }
     let tables = ["revisions", "entities", "tunnels", "hallways", "events", "artifacts"];
     let checks = tables
         .map(|table| format!("NOT EXISTS (SELECT 1 FROM rustypalace.{table} WHERE palace = $1)"));
     let sql = format!("SELECT {}", checks.join(" AND "));
     Ok(store.conn().await?.query_one(&sql, &[&store.palace_key]).await?.get(0))
+}
+
+/// Compares the model with the vectors of a palace that MemPalace made, once. Many of those have
+/// no note about their model, and two models can make vectors of the same size.
+pub async fn check_vectors(store: &Store, embedder: &Embedder) -> Result<()> {
+    const CHECKED: &str = "vectors_checked_with";
+    let Some(chroma) = &store.chroma else { return Ok(()) };
+    if store.setting(CHECKED).await?.is_some_and(|v| v == embedder.name()) {
+        return Ok(());
+    }
+    let examples = blocking(|| chroma.examples(50))?;
+    let stored = examples.iter().map(|(text, vector)| (text.as_str(), vector.as_slice()));
+    match import::same_model(embedder, stored).await? {
+        Some(true) => {
+            if let Err(e) = store.set_setting(CHECKED, &embedder.name().into()).await {
+                tracing::debug!("cannot note that the vectors were checked: {e:#}");
+            }
+            Ok(())
+        }
+        Some(false) => bail!(
+            "the vectors of this palace do not come from {}. Name the model that made them with \
+             --embedder, or bring the palace to PostgreSQL with `rustypalace import`, which can \
+             make new ones",
+            embedder.name()
+        ),
+        None => Ok(()),
+    }
 }
 
 /// What to do about a palace that is being created.
@@ -200,15 +209,14 @@ pub async fn settle(
             if let Some(current) = current.filter(|c| !c.accepts(model)) {
                 refuse(&current, model)?;
             }
-            let args = [&store.palace_key, "embedder"];
-            let value = serde_json::to_value(model)?;
-            store.conn().await?.execute(SAVE, &[&args[0], &args[1], &value]).await?;
-            if let Err(e) = note_for_python(settings, model) {
+            store.set_setting("embedder", &serde_json::to_value(model)?).await?;
+            if let Err(e) = note_for_python(store, model) {
                 tracing::debug!("no note for Python MemPalace: {e:#}");
             }
             saved = Some(model.clone());
         }
         if encrypt && encryption.is_none() {
+            ensure!(store.chroma.is_none(), "only a palace in PostgreSQL can be encrypted");
             ensure!(empty, "only a new palace can be encrypted, and this one already holds data");
             let (_, record, made) = Seal::create(settings, &store.palace_key)?;
             // Of two processes that do this at once, the first one wins.

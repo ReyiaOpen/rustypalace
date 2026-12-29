@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::audit::{GENERIC_ROOMS, drift_key};
-use super::{load_plan, save_plan};
+use super::{Move, load_plan, relocate, save_plan};
 use crate::llm::Llm;
 use crate::mine::Busy;
 use crate::palace::Palace;
@@ -327,25 +327,23 @@ impl Palace {
         }
         let stamp = now_iso();
         let patch = |room: &str| json!({"room": room, "last_modified": stamp});
-        let (mut moved, mut closets) = (0, 0);
-        let mut conn = self.store.conn().await?;
-        let tx = conn.transaction().await?;
-        for ((old, new), ids) in &moves {
+        let drawers = moves.iter().map(|((old, new), ids)| {
             let filter = match old.as_str() {
                 "" => json!({"wing": wing}),
                 old => json!({"wing": wing, "room": old}),
             };
-            moved += self.store.retag(&tx, &filter, Rows::Ids(ids), &patch(new)).await?;
-        }
-        for ((old, new), sources) in &follow {
+            Move { store: &self.store, filter, rows: Rows::Ids(ids), patch: patch(new) }
+        });
+        let closets = follow.iter().map(|((old, new), sources)| {
             let filter = json!({"wing": wing, "room": old});
-            let new = patch(&set.rooms[*new].name);
-            closets += self.closets.retag(&tx, &filter, Rows::Sources(sources), &new).await?;
-        }
-        tx.commit().await?;
-        drop(conn);
-        out["moved"] = moved.into();
-        out["closets_moved"] = closets.into();
+            let (rows, patch) = (Rows::Sources(sources), patch(&set.rooms[*new].name));
+            Move { store: &self.closets, filter, rows, patch }
+        });
+        let all: Vec<Move> = drawers.chain(closets).collect();
+        let (counts, _) = relocate(&self.store, &all, &BTreeMap::new(), || Ok(())).await?;
+        let (drawers, closets) = counts.split_at(moves.len());
+        out["moved"] = drawers.iter().sum::<u64>().into();
+        out["closets_moved"] = closets.iter().sum::<u64>().into();
         if parted > 0 {
             out["files_in_several_rooms"] = parted.into();
             out["note"] = "the closets of those files stayed, so a search in one of the new rooms \

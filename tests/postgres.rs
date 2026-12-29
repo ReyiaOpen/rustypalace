@@ -1,7 +1,10 @@
-//! Tests against a real PostgreSQL server with pgvector.
+//! Tests against a real PostgreSQL server with pgvector, or against palaces in Chroma's files.
 //!
-//! Set RUSTYPALACE_TEST_DSN to run them. The role needs to create extensions and schemas.
-//! Each test uses its own palace name, and leaves its tables behind for inspection.
+//! Set RUSTYPALACE_TEST_DSN to run them on a server. The role needs to create extensions and
+//! schemas. With RUSTYPALACE_TEST_STORAGE=chroma they need none, and those about PostgreSQL itself
+//! do nothing. Each test uses its own palace, and leaves it behind for inspection.
+
+mod common;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,13 +29,13 @@ struct Cli {
 }
 
 fn settings(name: &str, extra: &[&str]) -> Option<Settings> {
-    let Ok(dsn) = std::env::var("RUSTYPALACE_TEST_DSN") else {
-        eprintln!("skipped: RUSTYPALACE_TEST_DSN is not set");
+    let only_postgres = ["shared", "schema", "--rls", "--lexical", "--palace-key-file"];
+    if common::on_chroma() && extra.iter().any(|arg| only_postgres.contains(arg)) {
         return None;
-    };
-    let unique = format!("/test/{name}/{}", hex::encode(rand::random::<[u8; 6]>()));
-    let mut args = vec!["test", "--dsn", &dsn, "--palace", &unique, "--embedder", "hash"];
-    args.extend(extra);
+    }
+    let palace = common::palace(name)?;
+    let mut args = vec!["test", "--embedder", "hash"];
+    args.extend(palace.iter().map(String::as_str).chain(extra.iter().copied()));
     Some(Cli::parse_from(args).settings)
 }
 
@@ -43,6 +46,15 @@ async fn call(p: &Palace, tool: &str, args: Value) -> Value {
 async fn fails(p: &Palace, tool: &str, args: Value) -> String {
     let result = mcp::run(p, tool, args.as_object().unwrap().clone(), FULL).await;
     format!("{:#}", result.unwrap_err())
+}
+
+/// Ends a test that is about PostgreSQL itself.
+macro_rules! needs_postgres {
+    () => {
+        if common::on_chroma() {
+            return;
+        }
+    };
 }
 
 macro_rules! palace {
@@ -121,9 +133,9 @@ async fn row_level_security_holds_without_the_scope_predicate() {
     let conn = admin.store.conn().await.unwrap();
     conn.batch_execute(&format!("CREATE DATABASE {name}")).await.unwrap();
     conn.batch_execute(&format!("CREATE ROLE {name} LOGIN PASSWORD 'rls'")).await.unwrap();
-    let (base, _) = s.dsn.rsplit_once('/').unwrap();
+    let (base, _) = s.dsn().rsplit_once('/').unwrap();
     let host = base.rsplit_once('@').map_or("localhost", |(_, h)| h);
-    let owner = Settings { dsn: format!("{base}/{name}"), ..s.clone() };
+    let owner = Settings { dsn: Some(format!("{base}/{name}")), ..s.clone() };
     let owner = Palace::open(&owner).await.unwrap();
     let grants = format!(
         "GRANT USAGE ON SCHEMA rustypalace TO {name};
@@ -137,7 +149,7 @@ async fn row_level_security_holds_without_the_scope_predicate() {
     let role = format!("postgresql://{name}:rls@{host}/{name}");
     for (key, visible) in [(owner.store.palace_key.as_str(), 1i64), ("someone_else", 0)] {
         let pool =
-            rustypalace::pg::pool(&Settings { dsn: role.clone(), ..s.clone() }, key).unwrap();
+            rustypalace::pg::pool(&Settings { dsn: Some(role.clone()), ..s.clone() }, key).unwrap();
         let conn = pool.get().await.unwrap();
         let row = conn.query_one("SELECT count(*) FROM rustypalace.records", &[]).await.unwrap();
         assert_eq!(row.get::<_, i64>(0), visible, "{key}");
@@ -157,6 +169,7 @@ fn scattered(n: usize) -> Vec<Vec<f32>> {
 
 #[tokio::test]
 async fn every_index_finds_neighbours_and_filtered_rows() {
+    needs_postgres!();
     const N: usize = 3000;
     let kinds = [
         (IndexKind::Hnsw, Precision::Full),
@@ -216,6 +229,7 @@ async fn every_index_finds_neighbours_and_filtered_rows() {
 
 #[tokio::test]
 async fn the_planner_uses_each_index() {
+    needs_postgres!();
     for layout in ["per-palace", "shared"] {
         let p = palace!("plan", "--layout", layout, "--pool-max", "1");
         let n = 5000;
@@ -303,6 +317,9 @@ async fn filters_run_in_sql() {
         (json!({"tag": {"$exists": false}}), "c"),
         (json!({"list": [1]}), "b"),
     ] {
+        if common::on_chroma() && filter.get("list").is_some() {
+            continue; // Chroma cannot compare lists.
+        }
         let rows = p.store.list(&Query::filter(filter.clone()), None, 0, false).await.unwrap();
         let ids: String = rows.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(ids, expected, "{filter}");
@@ -617,13 +634,14 @@ async fn a_new_palace_is_empty_not_broken() {
 /// Needs the self-signed certificate that Debian's PostgreSQL packages install.
 #[tokio::test]
 async fn certificates_are_checked() {
+    needs_postgres!();
     let mut s = settings("tls", &[]);
     let Some(s) = s.as_mut() else { return };
     let cert = std::path::Path::new("/etc/ssl/certs/ssl-cert-snakeoil.pem");
-    if !cert.exists() || !s.dsn.contains("@localhost/") {
+    if !cert.exists() || !s.dsn().contains("@localhost/") {
         return;
     }
-    s.dsn = s.dsn.replace("@localhost/", "@127.0.0.1/") + "?sslmode=require";
+    s.dsn = Some(s.dsn().replace("@localhost/", "@127.0.0.1/") + "?sslmode=require");
     s.pg_ca_file = Some(cert.into());
     // The certificate is trusted here, but it names another host.
     let error = format!("{:#}", Palace::open(s).await.err().unwrap());
@@ -751,7 +769,7 @@ async fn wings_are_split_by_project_and_renamed() {
             row("c", "chats", &app),
             row("d", "chats", "/u/notes.md"),
             row("e", "my_app", "/u/dev/my-app/x.md"),
-            row("mark", "chats", &zorb),
+            row("sentinel_chats_mark", "chats", &zorb),
             row("f", "My-App", "/u/old.md"),
         ];
         rows[5].metadata.insert("is_sentinel".into(), true.into());
@@ -778,9 +796,16 @@ async fn wings_are_split_by_project_and_renamed() {
         let tunnel = json!({"source_wing": "My-App", "source_room": "general",
                             "target_wing": "chats", "target_room": "general", "label": "x"});
         call(&p, "mempalace_create_tunnel", tunnel).await;
-        let sql = "UPDATE rustypalace.tunnels SET source_wing = 'My-App' WHERE palace = $1
-                       AND source_wing = 'my_app'";
-        p.store.conn().await.unwrap().execute(sql, &[&p.store.palace_key]).await.unwrap();
+        if common::on_chroma() {
+            let folder = std::path::PathBuf::from(p.store.settings.palace_path());
+            let file = folder.with_file_name("tunnels.json");
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, text.replace("\"my_app\"", "\"My-App\"")).unwrap();
+        } else {
+            let sql = "UPDATE rustypalace.tunnels SET source_wing = 'My-App' WHERE palace = $1
+                           AND source_wing = 'my_app'";
+            p.store.conn().await.unwrap().execute(sql, &[&p.store.palace_key]).await.unwrap();
+        }
         let topics = json!({"topics_by_wing": {"My-App": ["a", "b"], "my_app": ["b"]}});
         std::fs::write(dir.path().join("known_entities.json"), topics.to_string()).unwrap();
         let audit = p.audit().await.unwrap();
@@ -1043,6 +1068,7 @@ async fn an_encrypted_palace_shows_the_database_nothing() {
 
 #[tokio::test]
 async fn a_query_is_mined_and_kept_up_to_date() {
+    needs_postgres!();
     let p = palace!("query");
     let conn = p.store.conn().await.unwrap();
     let t = format!("notes_{}", hex::encode(rand::random::<[u8; 6]>()));

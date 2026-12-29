@@ -11,6 +11,7 @@ pub mod http;
 pub mod import;
 pub mod kg;
 pub mod llm;
+pub mod local;
 pub mod logstream;
 pub mod mcp;
 pub mod memory;

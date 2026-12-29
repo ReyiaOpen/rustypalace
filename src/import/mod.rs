@@ -5,7 +5,7 @@
 mod files;
 mod lite;
 mod remote;
-mod sqlite;
+pub(crate) mod sqlite;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::config::{EmbedderKind, Settings};
-use crate::create::PYTHON_NOTE;
 use crate::embed::Embedder;
+use crate::local::{Local, MODELS, holds_chroma};
 use crate::mine::Busy;
 use crate::palace::Palace;
 use crate::store::{Change, NewDrawer, Store};
@@ -71,7 +71,7 @@ struct Record {
 }
 
 /// Where a reader puts what it finds. It waits while the database is behind.
-struct Out {
+pub(crate) struct Out {
     batch: Vec<Record>,
     to: mpsc::Sender<Vec<Record>>,
 }
@@ -235,7 +235,7 @@ impl Source {
         {
             return Ok(Some(name));
         }
-        let Ok(bytes) = std::fs::read(self.folder.join(PYTHON_NOTE)) else { return Ok(None) };
+        let Ok(bytes) = std::fs::read(self.folder.join(MODELS)) else { return Ok(None) };
         let note: Value = serde_json::from_slice(&bytes).unwrap_or_default();
         Ok(note[collection]["model_name"].as_str().map(str::to_owned))
     }
@@ -331,12 +331,11 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 
 /// Whether stored vectors are the ones this model makes. Embeds a few texts again to find out,
 /// because a name alone can be wrong or missing. `None` when there is nothing to compare.
-async fn same_model(embedder: &Embedder, records: &[Record]) -> Result<Option<bool>> {
-    let mut sample: Vec<(&str, &[f32])> = records
-        .iter()
-        .filter_map(|r| Some((r.document.as_str(), r.vector.as_deref()?)))
-        .filter(|(text, _)| text.trim().len() >= 20)
-        .collect();
+pub async fn same_model(
+    embedder: &Embedder,
+    stored: impl Iterator<Item = (&str, &[f32])>,
+) -> Result<Option<bool>> {
+    let mut sample: Vec<_> = stored.filter(|(text, _)| text.trim().len() >= 20).collect();
     sample.sort_by_key(|(text, _)| text.len());
     sample.truncate(5);
     if sample.is_empty() {
@@ -395,7 +394,9 @@ impl Palace {
             // The vector of a picture or sound is not one of its title.
             let is_media = *name == self.assets.settings.collection;
             if same.is_none() && !is_media {
-                *same = same_model(embedder, &batch).await?;
+                let stored =
+                    batch.iter().filter_map(|r| Some((r.document.as_str(), r.vector.as_deref()?)));
+                *same = same_model(embedder, stored).await?;
             }
             let keep = same.unwrap_or(false);
             if is_media {
@@ -480,6 +481,11 @@ impl Palace {
         });
         self.import_files(&source, &mut out, &mut warnings).await?;
         if !dry_run {
+            let folder = Path::new(self.store.settings.palace_path().as_str()).to_owned();
+            if source.folder == folder && holds_chroma(&folder) {
+                // Without an address in the settings, the old palace would be used otherwise.
+                Local::new(&folder).set_setting("storage", "postgres".into())?;
+            }
             let wings: Vec<String> = self.store.taxonomy().await?.into_keys().collect();
             out["hallways"] = self.refresh_hallways(wings.iter().map(String::as_str)).await?;
         }

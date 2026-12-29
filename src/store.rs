@@ -1,6 +1,7 @@
 //! Drawer storage on PostgreSQL and pgvector.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use tokio_postgres::Row;
 
 use crate::config::{IndexKind, Layout, Lexical, Precision, Settings};
 use crate::filter::{Params, to_sql};
+use crate::local::{self, Local, blocking};
 use crate::memory::{self, Entry, Memory};
 use crate::pg::{self, quote_ident, quote_literal};
 use crate::seal::Seal;
@@ -86,6 +88,12 @@ pub enum Rows<'a> {
     Sources(&'a [String]),
 }
 
+/// Keeps other mines out until it is dropped.
+pub enum MiningLock {
+    Postgres(deadpool_postgres::ClientWrapper),
+    Files(local::Mining),
+}
+
 /// A drawer and the vector it is closest to: its position in the list and the cosine similarity.
 pub struct Closest {
     pub id: String,
@@ -106,6 +114,10 @@ pub struct Query {
 }
 
 impl Query {
+    pub fn is_filtered(&self) -> bool {
+        self.filter.is_some() || self.since.is_some() || self.before.is_some()
+    }
+
     pub fn filter(filter: Value) -> Self {
         Self { filter: Some(filter), ..Self::default() }
     }
@@ -134,7 +146,10 @@ struct Cached<T> {
 }
 
 pub struct Store {
-    pub pool: Pool,
+    /// The connections to PostgreSQL. A palace in Chroma has none.
+    pub pool: Option<Pool>,
+    /// This collection, when the palace is in Chroma.
+    pub chroma: Option<local::Collection>,
     pub settings: Settings,
     /// Identifies the palace in the `rustypalace` side tables.
     pub palace_key: String,
@@ -344,11 +359,24 @@ impl Store {
             bail!("row-level security applies to the shared layout only; add --layout shared");
         }
         let key = palace_key(settings)?;
+        if settings.uses_chroma() {
+            if settings.rls || settings.layout != Layout::PerPalace {
+                bail!("a palace in Chroma has no table layouts and no row-level security");
+            }
+            let local = Arc::new(Local::new(Path::new(&settings.palace_path())));
+            let chroma = local::Collection::new(local, &settings.collection);
+            return Ok(Self::with(settings.clone(), key, None, Some(chroma)));
+        }
         let pool = crate::pg::pool(settings, &key)?;
-        Ok(Self::with_pool(settings.clone(), key, pool))
+        Ok(Self::with(settings.clone(), key, Some(pool), None))
     }
 
-    fn with_pool(settings: Settings, key: String, pool: Pool) -> Self {
+    fn with(
+        settings: Settings,
+        key: String,
+        pool: Option<Pool>,
+        chroma: Option<local::Collection>,
+    ) -> Self {
         let collection = slug(&settings.collection, "collection");
         let (schema, name) = match settings.layout {
             Layout::PerPalace => (None, clamp(&format!("{key}_{collection}"))),
@@ -373,6 +401,7 @@ impl Store {
         };
         Self {
             pool,
+            chroma,
             settings,
             palace_key: key,
             seal: None,
@@ -391,12 +420,59 @@ impl Store {
     /// Another collection of the same palace. It shares the connections.
     pub fn sibling(&self, collection: &str) -> Self {
         let settings = Settings { collection: collection.to_owned(), ..self.settings.clone() };
-        let store = Self::with_pool(settings, self.palace_key.clone(), self.pool.clone());
+        let chroma = self.chroma.as_ref().map(|c| c.sibling(collection));
+        let store = Self::with(settings, self.palace_key.clone(), self.pool.clone(), chroma);
         Self { holds_drawers: false, seal: self.seal.clone(), ..store }
     }
 
     pub async fn conn(&self) -> Result<Object> {
-        self.pool.get().await.map_err(pg::explain)
+        let pool = self.pool.as_ref().context("this needs a palace in PostgreSQL")?;
+        pool.get().await.map_err(pg::explain).map_err(|e| match &self.settings.dsn {
+            Some(_) => e,
+            None => e.context(
+                "no address of a PostgreSQL server was given, and there is none on this machine. \
+                 Name one with --dsn, or keep the palace in files with --storage chroma",
+            ),
+        })
+    }
+
+    /// One of the values that are kept with a palace.
+    pub async fn setting(&self, key: &str) -> Result<Option<Value>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.local.setting(key));
+        }
+        let sql = "SELECT value FROM rustypalace.settings WHERE palace = $1 AND key = $2";
+        let found = self.conn().await?.query_opt(sql, &[&self.palace_key, &key]).await?;
+        Ok(found.map(|r| r.get(0)))
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &Value) -> Result<()> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.local.set_setting(key, value.clone()));
+        }
+        let sql = "INSERT INTO rustypalace.settings VALUES ($1, $2, $3)
+                   ON CONFLICT (palace, key) DO UPDATE SET value = EXCLUDED.value";
+        self.conn().await?.execute(sql, &[&self.palace_key, &key, value]).await?;
+        Ok(())
+    }
+
+    /// Fails when the storage does not answer.
+    pub async fn ping(&self) -> Result<()> {
+        match &self.chroma {
+            Some(chroma) => blocking(|| chroma.exists()).map(drop),
+            None => Ok(self.conn().await?.simple_query("SELECT 1").await.map(drop)?),
+        }
+    }
+
+    /// Lets go of what is open or remembered.
+    pub fn reconnect(&self) {
+        if let Some(pool) = &self.pool {
+            pool.retain(|_, _| false);
+        }
+        if let Some(chroma) = &self.chroma {
+            chroma.local.forget();
+        }
+        self.forget();
     }
 
     /// The setup this configuration needs: a name, a digest and the statements.
@@ -435,6 +511,9 @@ impl Store {
     /// A finished setup is left alone: even `CREATE INDEX IF NOT EXISTS` locks the table before
     /// it looks, which would stall writers and can deadlock with a concurrent index build.
     pub async fn init(&self) -> Result<()> {
+        if self.chroma.is_some() {
+            return Ok(());
+        }
         let parts = self.setup_parts();
         let mut conn = self.conn().await?;
         let ready = Self::setup_state(&conn).await?;
@@ -483,12 +562,18 @@ impl Store {
     }
 
     pub async fn exists(&self) -> Result<bool> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.exists());
+        }
         let row = self.conn().await?;
         Ok(row.query_one("SELECT to_regclass($1) IS NOT NULL", &[&self.table]).await?.get(0))
     }
 
     /// Vector size of this collection, or `None` before the first write.
     pub async fn dimension(&self) -> Result<Option<usize>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.dimension());
+        }
         if let Some(d) = *self.dimension.lock().unwrap() {
             return Ok(Some(d));
         }
@@ -532,6 +617,9 @@ impl Store {
             && have != dimension
         {
             bail!("this palace holds {have}-dimension vectors, but {model} makes {dimension}");
+        }
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.check_model(model, dimension, record));
         }
         let conn = self.conn().await?;
         let args: [&(dyn tokio_postgres::types::ToSql + Sync); 2] =
@@ -598,7 +686,9 @@ impl Store {
                 bail!("the embedder returned vectors of different sizes");
             }
             self.check_model(model, first.len(), true).await?;
-            self.ensure_table(first.len()).await?;
+            if self.chroma.is_none() {
+                self.ensure_table(first.len()).await?;
+            }
         } else if !self.exists().await? {
             return Ok(());
         }
@@ -608,6 +698,9 @@ impl Store {
                 bail!("a drawer id cannot contain a null byte");
             }
             last.insert(&row.id, i);
+        }
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.upsert(model, rows, &vectors, &change));
         }
         let (mut ids, mut docs, mut metas) = (vec![], vec![], vec![]);
         let (mut vecs, mut sealed): (Vec<Vector>, Vec<Vec<u8>>) = (vec![], vec![]);
@@ -686,6 +779,9 @@ impl Store {
 
     /// Changes metadata only, keeping text and vectors.
     pub async fn set_metadata(&self, drawers: &[Drawer]) -> Result<()> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.set_metadata(drawers));
+        }
         let mut conn = self.conn().await?;
         let tx = conn.transaction().await?;
         let sql = format!(
@@ -703,6 +799,9 @@ impl Store {
     }
 
     pub async fn delete(&self, ids: &[String]) -> Result<u64> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.delete(ids));
+        }
         if ids.is_empty() || !self.exists().await? {
             return Ok(0);
         }
@@ -909,6 +1008,11 @@ impl Store {
     }
 
     pub async fn save_revision(&self, drawer_id: &str, document: &str, meta: &Value) -> Result<()> {
+        if let Some(chroma) = &self.chroma {
+            let meta = meta.as_object().cloned().unwrap_or_default();
+            let text = (drawer_id.to_owned(), document.to_owned(), meta);
+            return blocking(|| chroma.local.keep_revisions(&[text]));
+        }
         self.write_revision(&self.conn().await?, drawer_id, document, meta).await
     }
 
@@ -937,6 +1041,9 @@ impl Store {
     }
 
     pub async fn drop_revisions(&self, ids: &[String]) -> Result<u64> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.local.drop_revisions(ids));
+        }
         let sql = "DELETE FROM rustypalace.revisions
                    WHERE palace = $1 AND collection = $2 AND drawer_id = ANY($3)";
         let conn = self.conn().await?;
@@ -970,6 +1077,9 @@ impl Store {
 
     /// Which of these drawers are stored.
     pub async fn known(&self, ids: &[String]) -> Result<HashSet<String>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.known(ids));
+        }
         if ids.is_empty() || !self.exists().await? {
             return Ok(HashSet::new());
         }
@@ -979,6 +1089,9 @@ impl Store {
     }
 
     pub async fn get(&self, ids: &[String]) -> Result<Vec<Drawer>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.get(ids));
+        }
         if !self.exists().await? {
             return Ok(vec![]);
         }
@@ -992,6 +1105,9 @@ impl Store {
 
     /// Every row filed for a source, with the bookkeeping rows other reads leave out.
     pub async fn source_rows(&self, source: &str) -> Result<Vec<Drawer>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.source_rows(source));
+        }
         if !self.exists().await? {
             return Ok(vec![]);
         }
@@ -1011,6 +1127,9 @@ impl Store {
         fields: &[&str],
         sources: &[String],
     ) -> Result<Vec<(Vec<Option<String>>, i64)>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.source_states(fields, sources));
+        }
         if sources.is_empty() || !self.exists().await? {
             return Ok(vec![]);
         }
@@ -1049,6 +1168,9 @@ impl Store {
         offset: i64,
         recent: bool,
     ) -> Result<Vec<Drawer>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.list(query, limit, offset, recent));
+        }
         if !self.exists().await? {
             return Ok(vec![]);
         }
@@ -1072,6 +1194,9 @@ impl Store {
 
     /// Some drawers picked by chance. The same seed picks the same ones.
     pub async fn sample(&self, query: &Query, count: i64, seed: i64) -> Result<Vec<Drawer>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.sample(query, count, seed));
+        }
         if !self.exists().await? {
             return Ok(vec![]);
         }
@@ -1089,6 +1214,9 @@ impl Store {
 
     /// The average vector of the drawers in `ids` that still exist.
     pub async fn average(&self, ids: &[String]) -> Result<Option<Vec<f32>>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.average(ids));
+        }
         if let Some(seal) = &self.seal {
             let memory = self.remember(seal).await?;
             let vectors: Vec<&[f32]> =
@@ -1107,6 +1235,9 @@ impl Store {
 
     /// Finds which of `vectors` each drawer is closest to. The server compares them.
     pub async fn closest(&self, query: &Query, vectors: Vec<Vec<f32>>) -> Result<Vec<Closest>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.closest(query, &vectors));
+        }
         let Some(dim) = self.dimension().await? else {
             return Ok(vec![]);
         };
@@ -1153,6 +1284,9 @@ impl Store {
     }
 
     pub async fn count(&self, query: &Query) -> Result<i64> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.count(query));
+        }
         if !self.exists().await? {
             return Ok(0);
         }
@@ -1177,6 +1311,9 @@ impl Store {
         fields: &[&str],
         filter: Option<Value>,
     ) -> Result<Vec<(Vec<String>, i64)>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.group(fields, filter));
+        }
         if !self.exists().await? {
             return Ok(vec![]);
         }
@@ -1234,6 +1371,15 @@ impl Store {
         };
         if dim != vector.len() {
             bail!("this palace holds {dim}-dimension vectors, but the query has {}", vector.len());
+        }
+        if let Some(chroma) = &self.chroma {
+            let width = match self.settings.exact {
+                true => usize::MAX,
+                // In a palace of 500,000 drawers, a search with 100 candidates misses one in six
+                // of the closest drawers. With 400 it finds nearly all, and takes 4 ms longer.
+                false => self.settings.ef_search as usize * 4,
+            };
+            return blocking(|| chroma.nearest(vector, limit.max(0) as usize, query, width));
         }
         if let Some(seal) = &self.seal {
             let only = self.covered(query).await?;
@@ -1341,6 +1487,9 @@ impl Store {
         let tokens = if useful.is_empty() { tokens } else { useful };
         if tokens.is_empty() || !self.exists().await? {
             return Ok(vec![]);
+        }
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.lexical(&tokens, vector, limit.max(0) as usize, query));
         }
         let dim = match vector {
             Some(v) => self.dimension().await?.filter(|d| *d == v.len()),
@@ -1457,14 +1606,17 @@ impl Store {
     }
 
     /// Takes the palace's mining lock. It is held until the returned connection is dropped.
-    pub async fn mining_lock(&self) -> Result<Option<deadpool_postgres::ClientWrapper>> {
+    pub async fn mining_lock(&self) -> Result<Option<MiningLock>> {
+        if let Some(chroma) = &self.chroma {
+            return Ok(blocking(|| chroma.local.mining())?.map(MiningLock::Files));
+        }
         let conn = Object::take(self.conn().await?);
         let lock = lock_id(&format!("mine:{}", self.palace_key));
         let sql = "SELECT pg_try_advisory_lock($1, $2)";
         // A mine that just ended frees the lock when the server notices that its connection closed.
         for _ in 0..10 {
             if conn.query_one(sql, &[&LOCK_CLASS, &lock]).await?.get(0) {
-                return Ok(Some(conn));
+                return Ok(Some(MiningLock::Postgres(conn)));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1620,8 +1772,17 @@ impl Store {
     }
 
     pub async fn describe(&self) -> Result<Value> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.describe());
+        }
         let conn = self.conn().await?;
         let server: String = conn.query_one("SHOW server_version", &[]).await?.get(0);
+        let folder = PathBuf::from(self.settings.palace_path());
+        let dimension = self.dimension().await?;
+        let hint = (dimension.is_none() && local::holds_chroma(&folder)).then_some(
+            "nothing is stored here yet, but the palace folder holds a palace in Chroma. Use that \
+             one with --storage chroma, or bring it here with `rustypalace import`",
+        );
         let sql = "SELECT name::text, installed_version::text FROM pg_available_extensions
                    WHERE name IN ('vector', 'pg_trgm') ORDER BY 1";
         let extensions: Map<String, Value> = conn
@@ -1644,20 +1805,25 @@ impl Store {
                 json!({"name": name, "definition": definition, "valid": valid})
             })
             .collect();
-        Ok(json!({
+        let mut out = json!({
+            "storage": "postgresql",
             "server_version": server,
             "extensions": extensions,
             "layout": format!("{:?}", self.settings.layout),
             "table": self.table,
             "palace_key": self.palace_key,
-            "dimension": self.dimension().await?,
+            "dimension": dimension,
             "drawers": self.count(&Query::default()).await?,
             "table_bytes": size,
             "indexes": indexes,
             "row_level_security": self.settings.rls,
             "embedder": self.settings.embedder_name(),
             "encrypted": self.seal.is_some(),
-        }))
+        });
+        if let Some(hint) = hint {
+            out["hint"] = hint.into();
+        }
+        Ok(out)
     }
 }
 

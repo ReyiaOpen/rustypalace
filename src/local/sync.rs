@@ -1,0 +1,322 @@
+//! Brings Chroma's vector index up to date. MemPalace turns vector search off when too many writes
+//! wait for it, so this must not lag behind. The work is done in a copy, which then takes the
+//! place of the old index at once: a program that stops halfway leaves the old one as it was.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use hnswlib::{HnswDistanceFunction, HnswIndex, HnswIndexInitConfig, HnswIndexLoadConfig};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use serde_json::Value;
+
+use super::Local;
+use super::chroma::{Kind, Parts, applied, find, set_applied};
+use super::index::{NOTES, Notes, floats, is_written, space};
+use super::lock::Turn;
+
+/// Milliseconds between the signs that tell MemPalace of an update.
+const PAUSES: [u64; 7] = [50, 70, 90, 110, 130, 170, 230];
+
+/// How Chroma was told to keep the index of a collection.
+struct Options {
+    space: String,
+    neighbours: usize,
+    construction: usize,
+    /// How many writes may wait.
+    threshold: i64,
+}
+
+impl Options {
+    fn read(db: &Connection, parts: &Parts) -> Result<Self> {
+        let sql = "SELECT schema_str FROM collections WHERE id = ?1";
+        let schema: Option<String> = db.query_row(sql, [&parts.collection], |r| r.get(0))?;
+        let schema: Value = serde_json::from_str(schema.as_deref().unwrap_or("null"))?;
+        let own = &schema["keys"]["#embedding"]["float_list"]["vector_index"]["config"]["hnsw"];
+        let number = |key: &str, old: &str, default: i64| -> Result<i64> {
+            let sql = "SELECT int_value FROM collection_metadata
+                       WHERE collection_id = ?1 AND key = 'hnsw:' || ?2";
+            let noted: Option<Option<i64>> =
+                db.query_row(sql, (&parts.collection, old), |r| r.get(0)).optional()?;
+            Ok(own[key].as_i64().or(noted.flatten()).filter(|n| *n > 0).unwrap_or(default))
+        };
+        Ok(Self {
+            space: space(db, parts)?,
+            neighbours: number("max_neighbors", "M", 16)? as usize,
+            construction: number("ef_construction", "construction_ef", 100)? as usize,
+            threshold: number("sync_threshold", "sync_threshold", 1_000)?,
+        })
+    }
+}
+
+/// What became of a drawer since the index was written.
+#[derive(Default)]
+struct Fate {
+    /// Whether the index holds it, and whether that vector must go first.
+    known: bool,
+    dropped: bool,
+    /// The write with its newest vector.
+    vector: Option<i64>,
+    last: i64,
+}
+
+/// Updates the index when enough writes wait. The caller has the turn to write.
+pub fn tend(local: &Local, name: &str, turn: &Turn) -> Result<()> {
+    let Some((db, lists)) = local.chroma()? else { return Ok(()) };
+    let Some(parts) = find(&db, name, lists)? else { return Ok(()) };
+    let options = Options::read(&db, &parts)?;
+    let (from, to) = (applied(&db, &parts.vectors)?, applied(&db, &parts.table)?);
+    if to - from < options.threshold {
+        return Ok(());
+    }
+    let sql = "SELECT count(*) FROM embeddings_queue WHERE topic = ?1 AND seq_id > ?2";
+    let waiting: i64 = db.query_row(sql, (parts.topic(), from), |r| r.get(0))?;
+    // While this program goes on writing, each update of a large index would copy all of it.
+    let mining = *turn.long.lock().unwrap();
+    let sql = "SELECT count(*) FROM embeddings WHERE segment_id = ?1";
+    let enough = match mining {
+        true => {
+            let all: i64 = db.query_row(sql, [&parts.table], |r| r.get(0))?;
+            (all / 5).max(options.threshold).max(2_000)
+        }
+        false => options.threshold,
+    };
+    if waiting < enough {
+        return Ok(());
+    }
+    drop(db);
+    let _writing = turn.write()?;
+    update(local, &parts, &options, to)
+}
+
+fn update(local: &Local, parts: &Parts, options: &Options, to: i64) -> Result<()> {
+    let (mut db, _) = local.chroma()?.context("the palace is gone")?;
+    let folder = local.folder.join(&parts.vectors);
+    let work = local.folder.join(".mempalace");
+    let old = work.join(format!("index-{}.old", parts.vectors));
+    if !folder.exists() && old.exists() {
+        std::fs::rename(&old, &folder)?;
+    }
+    let from = applied(&db, &parts.vectors)?;
+    if from >= to {
+        return Ok(()); // Another task of this process did it while this one waited.
+    }
+    let had = is_written(&folder);
+    let mut notes = if had { Notes::read(&folder)? } else { Notes::default() };
+
+    let mut fates: HashMap<String, Fate> = HashMap::new();
+    {
+        let mut find = db.prepare(
+            "SELECT seq_id, operation, id, vector IS NOT NULL FROM embeddings_queue
+             WHERE topic = ?1 AND seq_id > ?2 AND seq_id <= ?3 ORDER BY seq_id",
+        )?;
+        let mut rows = find.query((parts.topic(), from, to))?;
+        while let Some(row) = rows.next()? {
+            let (number, kind, id): (i64, _, String) =
+                (row.get(0)?, Kind::of(row.get(1)?)?, row.get(2)?);
+            let fate = fates.entry(id).or_insert_with_key(|id| {
+                let known = notes.id_to_label.contains_key(id);
+                Fate { known, ..Fate::default() }
+            });
+            let stored = fate.vector.is_some() || (fate.known && !fate.dropped);
+            match kind {
+                Kind::Delete => {
+                    fate.vector = None;
+                    fate.dropped = fate.known;
+                }
+                Kind::Add if stored => {}
+                Kind::Update if !stored => {}
+                _ if row.get(3)? => fate.vector = Some(number),
+                _ => {}
+            }
+            fate.last = number;
+        }
+    }
+    fates.retain(|_, fate| fate.vector.is_some() || fate.dropped);
+
+    if !fates.is_empty() {
+        let dimension = parts.dimension.context("the collection has no dimension")?;
+        let fresh = work.join(format!("index-{}.new", parts.vectors));
+        for leftover in [&fresh, &old] {
+            if leftover.exists() {
+                std::fs::remove_dir_all(leftover)?;
+            }
+        }
+        std::fs::create_dir_all(&fresh)?;
+        let done =
+            build(&db, options, dimension, &mut notes, &fates, had.then_some(&folder), &fresh)
+                .and_then(|()| exchange(&fresh, &folder, &old));
+        if done.is_err() {
+            let _ = std::fs::remove_dir_all(&fresh);
+        }
+        done?;
+        let _ = std::fs::remove_dir_all(&old);
+    }
+
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    set_applied(&tx, &parts.vectors, to)?;
+    let sql = "SELECT json_extract(config_json_str, '$.automatically_purge')
+               FROM embeddings_queue_config LIMIT 1";
+    let purge: Option<Option<bool>> = tx.query_row(sql, [], |r| r.get(0)).optional()?;
+    if purge.flatten().unwrap_or(false) {
+        // Chroma keeps the last write, so that the numbers go on from there.
+        let done = to.min(applied(&tx, &parts.table)?);
+        let sql = "DELETE FROM embeddings_queue WHERE topic = ?1 AND seq_id < ?2";
+        tx.execute(sql, (parts.topic(), done))?;
+    }
+    tx.commit()?;
+    drop(db);
+    // MemPalace holds the index in memory, and opens it again when it sees a new time on the
+    // database. At the end of some calls it takes the time that the file has then as its own
+    // doing, so a change during such a call goes unseen. Hence the time changes more than once.
+    for pause in PAUSES {
+        std::thread::sleep(Duration::from_millis(pause));
+        touch(&local.database())?;
+    }
+    Ok(())
+}
+
+/// Gives a database the present time. Opening it for that would be wrong: closing it again would
+/// let go of all the locks that this process has on it.
+#[cfg(unix)]
+fn touch(path: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the name ends in a zero and lives until the call returns. No times means now.
+    let done = unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), std::ptr::null(), 0) };
+    ensure!(done == 0, "{}: {}", path.display(), std::io::Error::last_os_error());
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn touch(path: &Path) -> Result<()> {
+    let file = std::fs::File::options().append(true).open(path)?;
+    Ok(file.set_modified(std::time::SystemTime::now())?)
+}
+
+/// Writes the new index to the folder `fresh`.
+fn build(
+    db: &Connection,
+    options: &Options,
+    dimension: usize,
+    notes: &mut Notes,
+    fates: &HashMap<String, Fate>,
+    now: Option<&PathBuf>,
+    fresh: &Path,
+) -> Result<()> {
+    let distance_function = match options.space.as_str() {
+        "cosine" => HnswDistanceFunction::Cosine,
+        "ip" => HnswDistanceFunction::InnerProduct,
+        _ => HnswDistanceFunction::Euclidean,
+    };
+    let mut index = match now {
+        Some(now) => {
+            for file in std::fs::read_dir(now)? {
+                let file = file?;
+                if file.file_type()?.is_file() {
+                    std::fs::copy(file.path(), fresh.join(file.file_name()))?;
+                }
+            }
+            HnswIndex::load(HnswIndexLoadConfig {
+                distance_function,
+                dimensionality: dimension as i32,
+                persist_path: fresh.to_owned(),
+                ef_search: 100,
+            })?
+        }
+        None => HnswIndex::init(HnswIndexInitConfig {
+            distance_function,
+            dimensionality: dimension as i32,
+            max_elements: fates.len().max(100).next_power_of_two(),
+            m: options.neighbours,
+            ef_construction: options.construction,
+            ef_search: 100,
+            random_seed: 0,
+            persist_path: Some(fresh.to_owned()),
+        })?,
+    };
+    for (id, _) in fates.iter().filter(|(_, fate)| fate.dropped) {
+        notes.id_to_seq_id.remove(id);
+        if let Some(label) = notes.id_to_label.remove(id) {
+            notes.label_to_id.remove(&label);
+            index.delete(label as usize)?;
+        }
+    }
+    let mut writes: Vec<(i64, u32)> = Vec::new();
+    let mut order: Vec<(&String, &Fate)> = fates.iter().collect();
+    order.sort_by_key(|(_, fate)| fate.last);
+    for (id, fate) in order {
+        let Some(vector) = fate.vector else { continue };
+        let label = *notes.id_to_label.entry(id.clone()).or_insert_with(|| {
+            notes.total_elements_added += 1;
+            notes.total_elements_added
+        });
+        notes.label_to_id.insert(label, id.clone());
+        notes.id_to_seq_id.insert(id.clone(), fate.last as u64);
+        writes.push((vector, label));
+    }
+    let needed = index.len_with_deleted() + writes.len();
+    if needed > index.capacity() {
+        index.resize(needed.next_power_of_two())?;
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut find = db.prepare("SELECT vector FROM embeddings_queue WHERE seq_id = ?1")?;
+    for part in writes.chunks(2_000) {
+        let mut vectors = Vec::with_capacity(part.len());
+        for (number, label) in part {
+            let vector = find.query_row([number], |r| Ok(floats(r.get_ref(0)?.as_blob()?)))?;
+            ensure!(vector.len() == dimension, "a vector in the queue has another size");
+            vectors.push((*label as usize, vector));
+        }
+        let add = |vectors: &[(usize, Vec<f32>)]| -> Result<()> {
+            for (label, vector) in vectors {
+                index.add(*label, vector)?;
+            }
+            Ok(())
+        };
+        // The first few make the graph that the others connect to.
+        let alone = if index.len_with_deleted() == 0 { vectors.len().min(100) } else { 0 };
+        add(&vectors[..alone])?;
+        std::thread::scope(|scope| {
+            let parts = vectors[alone..].chunks(vectors.len().div_ceil(workers));
+            let jobs: Vec<_> = parts.map(|part| scope.spawn(|| add(part))).collect();
+            jobs.into_iter().try_for_each(|job| job.join().expect("an index thread"))
+        })?;
+    }
+    index.save()?;
+    drop(index);
+    notes.dimensionality = Some(dimension as i32);
+    let mut file = std::io::BufWriter::new(std::fs::File::create(fresh.join(NOTES))?);
+    serde_pickle::to_writer(&mut file, notes, Default::default())?;
+    file.into_inner()?.sync_all()?;
+    for file in std::fs::read_dir(fresh)? {
+        std::fs::File::open(file?.path())?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Puts the folder `fresh` in the place of `folder`, and the one that was there in `old`.
+fn exchange(fresh: &Path, folder: &Path, old: &Path) -> Result<()> {
+    if !folder.exists() {
+        return Ok(std::fs::rename(fresh, folder)?);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (a, b) = (name(fresh)?, name(folder)?);
+        let at = libc::AT_FDCWD;
+        // SAFETY: both names are strings that end in a zero and live until the call returns.
+        let done =
+            unsafe { libc::renameat2(at, a.as_ptr(), at, b.as_ptr(), libc::RENAME_EXCHANGE) };
+        if done == 0 {
+            return Ok(std::fs::rename(fresh, old)?);
+        }
+    }
+    // Not every file system can exchange two folders. If this stops between the two steps, the
+    // next write finds the old folder and puts it back.
+    std::fs::rename(folder, old)?;
+    std::fs::rename(fresh, folder)?;
+    Ok(())
+}

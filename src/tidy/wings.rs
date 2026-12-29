@@ -9,8 +9,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{load_plan, save_plan};
-use crate::graph;
+use super::{Move, load_plan, relocate, save_plan};
 use crate::mine::Busy;
 use crate::mine::registry::Registry;
 use crate::palace::Palace;
@@ -177,17 +176,20 @@ impl Palace {
             }
         }
         let (stamp, filter) = (now_iso(), json!({"wing": wing}));
-        let (mut moved, mut closets) = (BTreeMap::new(), 0);
-        let mut conn = self.store.conn().await?;
-        let tx = conn.transaction().await?;
+        let mut moves = Vec::new();
         for (target, sources) in &into {
-            let (rows, patch) =
-                (Rows::Sources(sources), json!({"wing": target, "last_modified": stamp}));
-            moved.insert(*target, self.store.retag(&tx, &filter, rows, &patch).await?);
-            closets += self.closets.retag(&tx, &filter, rows, &patch).await?;
+            for store in [&self.store, &self.closets] {
+                let patch = json!({"wing": target, "last_modified": stamp});
+                let rows = Rows::Sources(sources);
+                moves.push(Move { store, filter: filter.clone(), rows, patch });
+            }
         }
-        tx.commit().await?;
-        drop(conn);
+        let (counts, _) = relocate(&self.store, &moves, &BTreeMap::new(), || Ok(())).await?;
+        let (mut moved, mut closets) = (BTreeMap::new(), 0);
+        for (target, count) in into.keys().zip(counts.chunks(2)) {
+            moved.insert(*target, count[0]);
+            closets += count[1];
+        }
         let hallways = self.refresh_hallways([wing.as_str()].into_iter().chain(into.into_keys()));
         Ok(json!({
             "wing": wing, "moved": moved.values().sum::<u64>(), "into": moved,
@@ -230,21 +232,19 @@ impl Palace {
         // Fails before anything changes if the file of topics cannot be written.
         registry.rename_wings(&renames);
         let stamp = now_iso();
-        let mut conn = self.store.conn().await?;
-        let tx = conn.transaction().await?;
+        let mut moves = Vec::new();
         for (old, new) in &renames {
-            let (filter, patch) =
-                (json!({"wing": old}), json!({"wing": new, "last_modified": stamp}));
             for store in [&self.store, &self.closets, &self.assets] {
-                store.retag(&tx, &filter, Rows::All, &patch).await?;
+                let patch = json!({"wing": new, "last_modified": stamp});
+                moves.push(Move { store, filter: json!({"wing": old}), rows: Rows::All, patch });
             }
         }
-        out["tunnels"] = graph::rename_wings(&self.store, &tx, &renames).await?.into();
-        if topics.iter().any(|(w, _)| renames.contains_key(w)) {
-            registry.save()?;
-        }
-        tx.commit().await?;
-        drop(conn);
+        let last = || match topics.iter().any(|(w, _)| renames.contains_key(w)) {
+            true => registry.save().map(drop),
+            false => Ok(()),
+        };
+        let (_, tunnels) = relocate(&self.store, &moves, &renames, last).await?;
+        out["tunnels"] = tunnels.into();
         let wings: BTreeSet<&str> = renames.values().map(String::as_str).collect();
         out["hallways"] = self.refresh_hallways(wings).await?;
         Ok(out)

@@ -1,0 +1,183 @@
+//! Palaces in the files of Python MemPalace: drawers in Chroma, and facts, links and messages in
+//! databases of their own beside it. MemPalace can go on using such a palace.
+
+mod chroma;
+mod facts;
+mod filter;
+mod index;
+pub mod links;
+pub mod lock;
+mod log;
+mod names;
+mod revisions;
+mod sync;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Map, Value, json};
+
+pub use chroma::{Collection, Retag};
+pub use facts::Facts;
+use index::Index;
+use lock::{FileLock, Turn};
+pub use log::{Log, Selection};
+
+/// Runs work that waits for the disk. The other tasks of this thread move to another one.
+pub fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
+/// Writes a file so that a reader sees either the old or the new one.
+pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let partial = path.with_file_name(format!(".{name}.{:08x}.part", rand::random::<u32>()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let done = options.open(&partial).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&partial, path)
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    done.with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// The files of one palace.
+pub struct Local {
+    pub folder: PathBuf,
+    /// Where MemPalace keeps its locks: always in the user's own folder.
+    state: PathBuf,
+    /// Chroma's vector index of each collection, once a search has needed it.
+    indexes: Mutex<HashMap<String, Arc<RwLock<Option<Index>>>>>,
+    counts: chroma::Counts,
+}
+
+impl Local {
+    pub fn new(folder: &Path) -> Self {
+        let state = dirs::home_dir().unwrap_or_default().join(".mempalace");
+        Self {
+            folder: folder.to_owned(),
+            state,
+            indexes: Mutex::default(),
+            counts: Mutex::default(),
+        }
+    }
+
+    fn index(&self, collection: &str) -> Arc<RwLock<Option<Index>>> {
+        self.indexes.lock().unwrap().entry(collection.to_owned()).or_default().clone()
+    }
+
+    /// Lets go of the vector indexes. The next search opens them again.
+    pub fn forget(&self) {
+        self.indexes.lock().unwrap().clear();
+        self.counts.lock().unwrap().clear();
+    }
+
+    /// Waits for the turn to write this palace.
+    fn turn(&self) -> Result<Arc<Turn>> {
+        Turn::wait(&self.folder, &self.state, lock::PATIENCE)?.map_err(|holder| {
+            anyhow!("{holder} is writing this palace. Try again when it has finished")
+        })
+    }
+
+    /// The turn to mine, which keeps other programs from writing until it is dropped. `None` when
+    /// another program has it, or when this one is mining already.
+    pub fn mining(self: &Arc<Self>) -> Result<Option<Mining>> {
+        let Ok(turn) = Turn::wait(&self.folder, &self.state, Duration::from_secs(1))? else {
+            return Ok(None);
+        };
+        let mut long = turn.long.lock().unwrap();
+        if std::mem::replace(&mut *long, true) {
+            return Ok(None);
+        }
+        drop(long);
+        Ok(Some(Mining { local: self.clone(), turn }))
+    }
+}
+
+pub struct Mining {
+    local: Arc<Local>,
+    turn: Arc<Turn>,
+}
+
+impl Drop for Mining {
+    /// Ends the mine. What it wrote goes into the vector index now.
+    fn drop(&mut self) {
+        *self.turn.long.lock().unwrap() = false;
+        blocking(|| self.local.tend_all(&self.turn));
+    }
+}
+
+/// Reads the settings that RustyPalace keeps with a palace in files.
+pub fn read_settings(folder: &Path) -> Result<Map<String, Value>> {
+    read_object(&folder.join(SETTINGS))
+}
+
+fn read_object(path: &Path) -> Result<Map<String, Value>> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("{} is damaged", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => bail!("cannot read {}: {e}", path.display()),
+    }
+}
+
+impl Local {
+    /// Changes one of the small files that hold settings.
+    fn change(&self, name: &str, change: impl FnOnce(&mut Map<String, Value>)) -> Result<()> {
+        std::fs::create_dir_all(&self.folder)?;
+        let path = self.folder.join(name);
+        let _lock = FileLock::wait(&path, &self.state)?;
+        let mut all = read_object(&path)?;
+        let before = all.clone();
+        change(&mut all);
+        if all != before {
+            replace(&path, &serde_json::to_vec_pretty(&all)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<Value>> {
+        Ok(read_settings(&self.folder)?.remove(key))
+    }
+
+    pub fn set_setting(&self, key: &str, value: Value) -> Result<()> {
+        self.change(SETTINGS, |all| drop(all.insert(key.to_owned(), value)))
+    }
+
+    /// The model that MemPalace noted for a collection.
+    pub fn noted_model(&self, collection: &str) -> Result<Option<String>> {
+        let all = read_object(&self.folder.join(MODELS))?;
+        let name = all.get(collection).and_then(|note| note["model_name"].as_str());
+        Ok(name.filter(|name| !name.is_empty()).map(str::to_owned))
+    }
+
+    /// Notes the model where MemPalace looks for it, so that neither program mixes two models.
+    pub fn note_model(&self, collection: &str, name: &str, dimension: usize) -> Result<()> {
+        let note = json!({"model_name": name, "dimension": dimension});
+        self.change(MODELS, |all| drop(all.insert(collection.to_owned(), note)))
+    }
+}
+
+/// Whether a folder holds a palace in Chroma.
+pub fn holds_chroma(folder: &Path) -> bool {
+    crate::import::sqlite::is_database(&folder.join(chroma::FILE))
+}
+
+const SETTINGS: &str = "rustypalace.json";
+/// Where MemPalace notes which model made the vectors of each collection.
+pub const MODELS: &str = "mempalace_embedder.json";

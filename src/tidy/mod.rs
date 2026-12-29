@@ -8,6 +8,7 @@ pub mod rooms;
 pub mod summaries;
 pub mod wings;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -16,10 +17,12 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::graph;
+use crate::local::links::rename_wings;
+use crate::local::{Retag, blocking};
 use crate::mine::Busy;
 use crate::mine::registry::write_json;
 use crate::palace::Palace;
-use crate::store::{Query, Store};
+use crate::store::{Query, Rows, Store};
 use crate::text::canonical_wing;
 
 /// The file where a plan waits for the user to read and change it.
@@ -39,6 +42,61 @@ fn load_plan<T: DeserializeOwned>(store: &Store, name: &str, first: &str) -> Res
     let text = std::fs::read(&path)
         .with_context(|| format!("there is no plan at {}; run `{first}` first", path.display()))?;
     serde_json::from_slice(&text).with_context(|| format!("{} is not valid", path.display()))
+}
+
+/// Drawers of one collection that get another wing or room.
+struct Move<'a> {
+    store: &'a Store,
+    filter: Value,
+    rows: Rows<'a>,
+    patch: Value,
+}
+
+/// Makes all moves in one transaction, and moves tunnels to the new names of their wings. `last`
+/// runs right before the transaction ends. Returns how many drawers each move changed, and how
+/// many tunnels changed.
+async fn relocate(
+    store: &Store,
+    moves: &[Move<'_>],
+    renames: &BTreeMap<String, String>,
+    last: impl FnOnce() -> Result<()>,
+) -> Result<(Vec<u64>, usize)> {
+    if let Some(chroma) = &store.chroma {
+        let moves: Vec<Retag> = moves
+            .iter()
+            .map(|m| Retag {
+                collection: &m.store.settings.collection,
+                filter: &m.filter,
+                rows: m.rows,
+                patch: &m.patch,
+            })
+            .collect();
+        return blocking(|| {
+            let mut tunnels = 0;
+            let counts = chroma.retag(&moves, |_| {
+                if !renames.is_empty() {
+                    let local = &chroma.local;
+                    local.drop_hallways(&renames.keys().collect::<Vec<_>>())?;
+                    tunnels = local.change_tunnels(|all| Ok(rename_wings(all, renames)))?;
+                }
+                last()
+            })?;
+            Ok((counts, tunnels))
+        });
+    }
+    let mut conn = store.conn().await?;
+    let tx = conn.transaction().await?;
+    let mut counts = Vec::new();
+    for m in moves {
+        counts.push(m.store.retag(&tx, &m.filter, m.rows, &m.patch).await?);
+    }
+    let tunnels = match renames.is_empty() {
+        true => 0,
+        false => graph::rename_wings(store, &tx, renames).await?,
+    };
+    last()?;
+    tx.commit().await?;
+    Ok((counts, tunnels))
 }
 
 impl Palace {

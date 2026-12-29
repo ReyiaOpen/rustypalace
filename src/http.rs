@@ -86,10 +86,10 @@ async fn guard(State(s): State<Arc<Shared>>, mut request: Request<Body>, next: N
 }
 
 async fn health(State(s): State<Arc<Shared>>) -> Response {
-    let ping = async { anyhow::Ok(s.palace.store.conn().await?.simple_query("SELECT 1").await?) };
+    let ping = s.palace.store.ping();
     match tokio::time::timeout(std::time::Duration::from_secs(5), ping).await {
         Ok(Ok(_)) => Json(json!({"status": "ok"})).into_response(),
-        _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "PostgreSQL is not reachable"),
+        _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "the storage of the palace is not reachable"),
     }
 }
 

@@ -205,6 +205,10 @@ impl Palace {
 
     async fn start(settings: &Settings, creation: Option<Creation>) -> Result<(Self, Vec<String>)> {
         let mut store = Store::new(settings)?;
+        if let (Some(chroma), Some(_)) = (&store.chroma, &creation) {
+            // So that the next command finds the palace here.
+            crate::local::blocking(|| chroma.local.found())?;
+        }
         store.init().await?;
         let mut settings = settings.clone();
         let (seal, say) = create::settle(&store, &mut settings, creation).await?;
@@ -226,7 +230,11 @@ impl Palace {
     }
 
     pub async fn embedder(&self) -> Result<&Arc<Embedder>> {
-        let load = || async { Embedder::load(&self.store.settings).await.map(Arc::new) };
+        let load = || async {
+            let embedder = Arc::new(Embedder::load(&self.store.settings).await?);
+            create::check_vectors(&self.store, &embedder).await?;
+            anyhow::Ok(embedder)
+        };
         self.embedder.get_or_try_init(load).await
     }
 
@@ -357,7 +365,8 @@ impl Palace {
         }
         let mut rooms: BTreeMap<String, Vec<Drawer>> = BTreeMap::new();
         for d in found {
-            rooms.entry(d.meta("room").to_owned()).or_default().push(d);
+            let room = Some(d.meta("room")).filter(|r| !r.is_empty()).unwrap_or("general");
+            rooms.entry(room.to_owned()).or_default().push(d);
         }
         let mut lines = Vec::new();
         for (room, drawers) in rooms {
@@ -852,19 +861,11 @@ impl Palace {
     // ------------------------------------------------------------ settings and events
 
     pub(crate) async fn setting(&self, key: &str) -> Result<Option<Value>> {
-        let sql = "SELECT value FROM rustypalace.settings WHERE palace = $1 AND key = $2";
-        let conn = self.store.conn().await?;
-        let found = conn.query_opt(sql, &[&self.store.palace_key, &key]).await?;
-        found.map(|r| self.store.reveal_value(r.get(0))).transpose()
+        self.store.setting(key).await?.map(|value| self.store.reveal_value(value)).transpose()
     }
 
     pub(crate) async fn set_setting(&self, key: &str, value: Value) -> Result<()> {
-        let sql = "INSERT INTO rustypalace.settings VALUES ($1, $2, $3)
-                   ON CONFLICT (palace, key) DO UPDATE SET value = EXCLUDED.value";
-        let value = self.store.hide_value(&value)?;
-        let conn = self.store.conn().await?;
-        conn.execute(sql, &[&self.store.palace_key, &key, &value]).await?;
-        Ok(())
+        self.store.set_setting(key, &self.store.hide_value(&value)?).await
     }
 
     fn event_filter(a: &Args, newest_first: bool) -> EventFilter {
@@ -1164,8 +1165,7 @@ impl Palace {
                 None => json!({"status": "none", "count": 0, "timestamp": null}),
             },
             "mempalace_reconnect" => {
-                store.pool.retain(|_, _| false);
-                store.forget();
+                store.reconnect();
                 ok("drawers", store.count(&Query::default()).await?.into())
             }
 
@@ -1184,9 +1184,11 @@ impl Palace {
                 json!({"count": events.len(), "events": events})
             }
             "mempalace_event_wait" => {
-                self.listening.get_or_init(|| {
-                    crate::pg::listen(store.settings.clone(), self.notify.clone());
-                });
+                if store.pool.is_some() {
+                    self.listening.get_or_init(|| {
+                        crate::pg::listen(store.settings.clone(), self.notify.clone());
+                    });
+                }
                 let timeout = Duration::from_millis(a.int("timeout_ms", 60_000, 0, 300_000) as u64);
                 self.log().wait(&Self::event_filter(&a, false), timeout).await?
             }

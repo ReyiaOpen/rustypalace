@@ -1,5 +1,7 @@
 //! Tests what language models are asked and what becomes of their answers, with a stand-in
-//! server. Set RUSTYPALACE_TEST_DSN to run them.
+//! server. Set RUSTYPALACE_TEST_DSN or RUSTYPALACE_TEST_STORAGE to run them.
+
+mod common;
 
 use std::sync::{Arc, Mutex};
 
@@ -52,26 +54,9 @@ async fn model(reply: fn(&str, &str) -> Option<Value>) -> (String, Asked) {
 }
 
 async fn open(name: &str, state: &str, url: &str) -> Option<(Palace, Llm)> {
-    let Ok(dsn) = std::env::var("RUSTYPALACE_TEST_DSN") else {
-        eprintln!("skipped: RUSTYPALACE_TEST_DSN is not set");
-        return None;
-    };
-    let unique = format!("{state}/{name}-{}", hex::encode(rand::random::<[u8; 6]>()));
-    let cli = Cli::parse_from([
-        "test",
-        "--dsn",
-        &dsn,
-        "--palace",
-        &unique,
-        "--embedder",
-        "hash",
-        "--state-dir",
-        state,
-        "--llm-endpoint",
-        url,
-        "--llm-model",
-        "m",
-    ]);
+    let more = ["--state-dir", state, "--llm-endpoint", url, "--llm-model", "m"];
+    let args = ["test", "--embedder", "hash"].into_iter().chain(more).map(str::to_owned);
+    let cli = Cli::parse_from(args.chain(common::palace(name)?));
     let llm = Llm::connect(&cli.llm).await.unwrap().unwrap();
     Some((Palace::open(&cli.settings).await.unwrap(), llm))
 }
@@ -220,7 +205,7 @@ async fn embedder() -> String {
 
 #[tokio::test]
 async fn media_is_found_by_words() {
-    let Ok(dsn) = std::env::var("RUSTYPALACE_TEST_DSN") else { return };
+    let Some(palace) = common::palace("media") else { return };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Holiday");
     std::fs::create_dir_all(root.join(".thumbs")).unwrap();
@@ -233,21 +218,9 @@ async fn media_is_found_by_words() {
     ] {
         std::fs::write(root.join(name), bytes).unwrap();
     }
-    let unique = format!("/test/media/{}", hex::encode(rand::random::<[u8; 6]>()));
     let url = embedder().await;
-    let cli = Cli::parse_from([
-        "test",
-        "--dsn",
-        &dsn,
-        "--palace",
-        &unique,
-        "--embedder",
-        "http",
-        "--embed-url",
-        &url,
-        "--embed-model",
-        "m",
-    ]);
+    let args = ["test", "--embedder", "http", "--embed-url", &url, "--embed-model", "m"];
+    let cli = Cli::parse_from(args.map(str::to_owned).into_iter().chain(palace));
     let p = Palace::open(&cli.settings).await.unwrap();
     let note = json!({"wing": "holiday", "room": "notes", "content": "zebra crossing"});
     let note = call(&p, "mempalace_add_drawer", note).await["drawer_id"].clone();

@@ -1,5 +1,7 @@
 //! Runs the built program as an MCP server and talks to it with the SDK's own client.
 
+mod common;
+
 use std::process::Stdio;
 
 use rmcp::ServiceExt;
@@ -14,13 +16,8 @@ const FULL: &str = "full-key-0123456789";
 const READ: &str = "read-key-0123456789";
 
 fn command() -> Option<Command> {
-    let Ok(dsn) = std::env::var("RUSTYPALACE_TEST_DSN") else {
-        eprintln!("skipped: RUSTYPALACE_TEST_DSN is not set");
-        return None;
-    };
     let mut c = Command::new(env!("CARGO_BIN_EXE_rustypalace"));
-    let palace = format!("/test/mcp/{}", hex::encode(rand::random::<[u8; 6]>()));
-    c.args(["--dsn", &dsn, "--palace", &palace, "--embedder", "hash"]).kill_on_drop(true);
+    c.args(common::palace("mcp")?).args(["--embedder", "hash"]).kill_on_drop(true);
     Some(c)
 }
 
