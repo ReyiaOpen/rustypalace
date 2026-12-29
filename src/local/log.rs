@@ -9,7 +9,7 @@ use super::facts::shared;
 use super::lock::FileLock;
 use super::{Local, read_object, replace};
 use crate::import::sqlite;
-use crate::logstream::next_clock;
+use crate::logstream::{next_clock, same_event};
 use crate::text::parse_instant;
 
 const FILE: &str = "logstream.sqlite3";
@@ -217,14 +217,33 @@ impl Log {
     }
 
     /// Adds an event of another machine. Returns whether it was new.
-    pub fn apply(&mut self, event: &Value) -> Result<bool> {
-        if event["origin_replica"] == self.replica.as_str() {
+    /// `direct` says that it comes from the machine that wrote it.
+    pub fn apply(&mut self, new: &Value, direct: bool) -> Result<bool> {
+        if new["origin_replica"] == self.replica.as_str() {
             return Ok(false);
         }
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let new = insert(&tx, event, event["origin_seq"].as_i64())?.is_some();
+        let seq = new["origin_seq"].as_i64();
+        if direct {
+            let sql =
+                format!("{EVENTS} WHERE origin_replica = ?1 AND (origin_seq = ?2 OR id = ?3)");
+            let args = (new["origin_replica"].as_str(), seq, new["id"].as_str());
+            let mut find = tx.prepare(&sql)?;
+            let stored: Vec<Value> =
+                find.query_map(args, event)?.collect::<rusqlite::Result<_>>()?;
+            if stored.len() == 1 && same_event(&stored[0], new) {
+                return Ok(false);
+            }
+            for old in stored {
+                let (id, origin) = (old["id"].as_str(), &new["origin_replica"]);
+                tracing::warn!("event {id:?} was not what {origin} wrote, and is replaced");
+                tx.execute("DELETE FROM event_artifacts WHERE event_id = ?1", [id])?;
+                tx.execute("DELETE FROM events WHERE id = ?1", [id])?;
+            }
+        }
+        let added = insert(&tx, new, seq)?.is_some();
         tx.commit()?;
-        Ok(new)
+        Ok(added)
     }
 
     fn read(&self, end: &str, args: &[&dyn ToSql]) -> Result<Vec<Value>> {
@@ -299,6 +318,11 @@ impl Log {
             ],
         )?;
         Ok(new == 1)
+    }
+
+    pub fn drop_artifact(&self, id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM artifacts WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     pub fn artifact(&self, id: &str) -> Result<Option<Value>> {

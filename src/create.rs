@@ -11,7 +11,7 @@ use crate::config::{EmbedderKind, Settings};
 use crate::embed::{Embedder, GEMMA_NAME, HASH_NAME, MINILM_NAME};
 use crate::import;
 use crate::local::{Local, blocking};
-use crate::seal::Seal;
+use crate::seal::{self, Seal};
 use crate::store::Store;
 
 /// The embedding model recorded with a palace. Keys for servers are never recorded.
@@ -248,6 +248,8 @@ pub async fn settle(
     }
     if let Some(record) = encryption {
         seal = Some(Arc::new(Seal::open(settings, &store.palace_key, &record)?));
+    } else if store.chroma.is_none() {
+        seal::check_open(settings, &store.palace_key)?;
     }
     Ok((seal, say))
 }

@@ -208,9 +208,10 @@ static MARKERS: LazyLock<[(&str, Vec<Regex>); 5]> = LazyLock::new(|| {
 
 /// Splits text into memories, each with its type. No text is dropped: what matches nothing is
 /// "general".
-pub fn extract(text: &str, size: usize) -> Vec<(String, &'static str)> {
+/// `marked` says that user turns, and nothing else, start with `>`.
+pub fn extract(text: &str, size: usize, marked: bool) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
-    for segment in segments(text) {
+    for segment in segments(text, marked) {
         let content = segment.trim();
         if !content.is_empty() {
             let kind = classify(&prose(&segment));
@@ -291,12 +292,16 @@ fn prose(text: &str) -> String {
 }
 
 /// Splits at speaker turns, or at paragraphs when there are fewer than three turns.
-fn segments(text: &str) -> Vec<String> {
+fn segments(text: &str, marked: bool) -> Vec<String> {
     static TURN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:>\s|(?i:Human|User|Q|Assistant|AI|A|Claude|ChatGPT)\s*:)").unwrap()
     });
     let lines: Vec<&str> = text.split('\n').collect();
-    let turn = |line: &str| TURN.is_match(line.trim());
+    // Inside a turn, `User:` is something that somebody wrote.
+    let turn = |line: &str| match marked {
+        true => line.trim_start().starts_with('>'),
+        false => TURN.is_match(line.trim()),
+    };
     if lines.iter().filter(|l| turn(l)).count() >= 3 {
         let mut out: Vec<Vec<&str>> = vec![vec![]];
         for line in lines {
@@ -321,11 +326,8 @@ fn slices(content: &str, size: usize) -> Vec<String> {
     let (mut out, mut start) = (Vec::new(), 0);
     while start < chars.len() {
         let mut end = (start + size).min(chars.len());
-        if end < chars.len()
-            && let Some(cut) =
-                (start + 1..end).rev().find(|i| matches!(chars[*i], ' ' | '\n' | '\t'))
-        {
-            end = cut + 1;
+        if end < chars.len() {
+            end = super::convo::cut(&chars, start + 1, end);
         }
         out.push(chars[start..end].iter().collect());
         start = end;
@@ -339,7 +341,7 @@ mod tests {
 
     #[test]
     fn memories_get_types() {
-        let of = |t: &str| extract(t, 800)[0].1;
+        let of = |t: &str| extract(t, 800, false)[0].1;
         assert_eq!(
             of("We decided to go with Postgres instead of SQLite because of locks."),
             "decision"
@@ -353,7 +355,7 @@ mod tests {
     #[test]
     fn nothing_is_dropped() {
         let text = "word ".repeat(400);
-        let all: String = extract(&text, 300).into_iter().map(|(t, _)| t).collect();
+        let all: String = extract(&text, 300, false).into_iter().map(|(t, _)| t).collect();
         assert_eq!(all, text.trim());
     }
 }

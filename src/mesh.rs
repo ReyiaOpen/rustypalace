@@ -5,16 +5,19 @@
 //! of Python MemPalace, so the two programs can sync with each other. As there, only events and
 //! artifacts travel. Machines that should share drawers can use one PostgreSQL database.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::logstream::MAX_SEQ;
+use crate::logstream::{Logstream, MAX_SEQ, check_artifact, check_event};
 use crate::palace::Palace;
 use crate::store::Query;
 use crate::text::now_z;
@@ -22,8 +25,12 @@ use crate::text::now_z;
 const PAGE: i64 = 500;
 /// Pages fetched for one origin in one round. The next round carries on.
 const MAX_PAGES: usize = 200;
-/// Room for a full page of the largest events.
 const MAX_ANSWER: usize = 256 << 20;
+/// A page ends after the event with which it gets this long. JSON writes some characters as six,
+/// so a page of the largest events could be longer than any peer accepts.
+const FULL_PAGE: usize = 32 << 20;
+/// How many of the events that were left out are named in a report.
+const MAX_NAMED: usize = 20;
 
 #[derive(Clone)]
 pub struct Peer {
@@ -90,70 +97,188 @@ impl Link {
         Ok(Self { client, base: peer.url.trim_end_matches('/').to_owned(), key: peer.key()? })
     }
 
-    async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
+    /// Fetches the bytes of an answer.
+    async fn fetch(&self, path: &str, query: &[(&str, String)]) -> Result<Answer> {
         let mut request = self.client.get(format!("{}{path}", self.base)).query(query);
         if !self.key.is_empty() {
             request = request.bearer_auth(&self.key);
         }
         let response = request.send().await.map_err(|e| e.without_url())?;
-        ensure!(response.status().is_success(), "{path} answered {}", response.status());
+        let status = response.status();
+        if matches!(status.as_u16(), 400 | 404) {
+            return Ok(Answer::Refused(status));
+        }
+        ensure!(status.is_success(), "{path} answered {status}");
         let (mut body, mut parts) = (Vec::new(), response.bytes_stream());
         while let Some(part) = parts.next().await {
             body.extend_from_slice(&part?);
-            ensure!(body.len() <= MAX_ANSWER, "{path} sent too much");
+            if body.len() > MAX_ANSWER {
+                return Ok(Answer::TooMuch);
+            }
         }
-        serde_json::from_slice(&body).with_context(|| format!("{path} did not answer with JSON"))
+        Ok(Answer::Body(body))
     }
+
+    async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
+        match self.fetch(path, query).await? {
+            Answer::Body(body) => serde_json::from_slice(&body)
+                .with_context(|| format!("{path} did not answer with JSON")),
+            Answer::TooMuch => bail!("{path} sent too much"),
+            Answer::Refused(status) => bail!("{path} answered {status}"),
+        }
+    }
+
+    /// Fetches the next events of one machine. They are not read yet, so that one that cannot be
+    /// read does not stand in the way of the others.
+    async fn page(&self, origin: &str, after: i64, limit: &mut i64) -> Result<Vec<Box<RawValue>>> {
+        #[derive(Deserialize)]
+        struct Page {
+            events: Vec<Box<RawValue>>,
+        }
+        const PATH: &str = "/sync/ops";
+        loop {
+            let query = [
+                ("origin", origin.to_owned()),
+                ("after", after.to_string()),
+                ("limit", limit.to_string()),
+            ];
+            match self.fetch(PATH, &query).await? {
+                Answer::Body(body) => {
+                    let page: Page = serde_json::from_slice(&body)
+                        .with_context(|| format!("{PATH} did not answer with a list of events"))?;
+                    return Ok(page.events);
+                }
+                // Versions that do not limit the size of a page send fewer events when asked.
+                Answer::TooMuch if *limit > 1 => *limit = (*limit / 8).max(1),
+                Answer::TooMuch => bail!("{PATH} sent too much"),
+                Answer::Refused(status) => bail!("{PATH} answered {status}"),
+            }
+        }
+    }
+}
+
+enum Answer {
+    Body(Vec<u8>),
+    TooMuch,
+    /// The peer says that there is no such thing.
+    Refused(reqwest::StatusCode),
+}
+
+/// A peer that answered, and what it said it has.
+struct Contact {
+    link: Link,
+    remote: Value,
+}
+
+impl Contact {
+    async fn open(peer: &Peer) -> Result<Self> {
+        let link = Link::open(peer)?;
+        let remote = link.get("/sync/version_vector", &[]).await?;
+        ensure!(remote["version_vector"].is_object(), "version_vector is not an object");
+        Ok(Self { link, remote })
+    }
+
+    fn replica(&self) -> Option<&str> {
+        self.remote["replica_id"].as_str()
+    }
+}
+
+/// Which peer is which machine, by the name of its replica. `now` and `before` hold what each
+/// peer says now, and what it said when it was first met. When several claim one name, only the
+/// one that had it before is believed, and if none had, nobody is.
+fn owners<'a>(now: &[Option<&'a str>], before: &[Option<&'a str>]) -> HashMap<&'a str, usize> {
+    let mut claims: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, (now, before)) in now.iter().zip(before).enumerate() {
+        if let Some(name) = now.or(*before) {
+            claims.entry(name).or_default().push(i);
+        }
+    }
+    let settle = |(name, all): (&'a str, Vec<usize>)| {
+        let had: Vec<usize> = all.iter().copied().filter(|i| before[*i] == Some(name)).collect();
+        match (all.as_slice(), had.as_slice()) {
+            ([one], _) | (_, [one]) => Some((name, *one)),
+            _ => None,
+        }
+    };
+    claims.into_iter().filter_map(settle).collect()
+}
+
+/// Whose events to take from a peer.
+struct Terms<'a> {
+    /// The replica that this peer is, if that is believed.
+    direct: Option<&'a str>,
+    /// Other machines that were reached in this round, and can speak for themselves.
+    present: HashSet<&'a str>,
 }
 
 /// Fetches what one peer has and this palace lacks. An event is added only after its artifacts,
 /// and adding twice changes nothing, so a round that breaks off is finished by the next one.
-pub async fn pull(palace: &Palace, peer: &Peer) -> Result<Value> {
-    let (link, log) = (Link::open(peer)?, palace.log());
-    let remote = link.get("/sync/version_vector", &[]).await?;
+///
+/// Events can also come from a machine that did not write them, which may have changed them or
+/// made them up. So `read`, which says how far each machine's own word was read, only counts what
+/// came from the machine itself, and nothing that others say can move it.
+async fn pull(
+    palace: &Palace,
+    peer: &Peer,
+    contact: &Contact,
+    terms: &Terms<'_>,
+    read: &mut Map<String, Value>,
+) -> Result<Value> {
+    let (link, log, remote) = (&contact.link, palace.log(), &contact.remote);
     let theirs = remote["version_vector"].as_object().context("version_vector is not an object")?;
     let (own, ours) = (log.replica().await?, log.version_vector().await?);
     let (mut events, mut artifacts, mut origins) = (0, 0, Map::new());
+    let (mut skipped, mut unknown) = (Vec::new(), None);
     for (origin, top) in theirs {
         let top = top.as_i64().filter(|n| (0..=MAX_SEQ).contains(n));
         let top = top.with_context(|| format!("version_vector[{origin:?}] is not a number"))?;
-        if *origin == own {
+        if *origin == own || terms.present.contains(origin.as_str()) {
             continue;
         }
-        let mut after = ours.get(origin).and_then(Value::as_i64).unwrap_or(0);
-        let mut pulled = 0;
+        let direct = terms.direct == Some(origin.as_str());
+        let have = ours.get(origin).and_then(Value::as_i64).unwrap_or(0);
+        let mut after = have;
+        if direct {
+            after = read.get(origin).and_then(Value::as_i64).unwrap_or(0).min(have);
+            if have > top {
+                unknown = Some(format!(
+                    "there are events here in the name of {}, up to number {have}, that it does \
+                     not know: it only has {top}",
+                    peer.name
+                ));
+            }
+        }
+        let (mut pulled, mut limit) = (0, PAGE);
         for _ in 0..MAX_PAGES {
             if after >= top {
                 break;
             }
-            let query = [
-                ("origin", origin.clone()),
-                ("after", after.to_string()),
-                ("limit", PAGE.to_string()),
-            ];
-            let page = link.get("/sync/ops", &query).await?;
-            let page = page["events"].as_array().context("events is not a list")?;
+            let page = link.page(origin, after, &mut limit).await?;
             if page.is_empty() {
                 break;
             }
-            for event in page {
-                // A peer that keeps sending the same page would hold this round for ever.
-                let seq = event["origin_seq"].as_i64().filter(|n| *n > after);
-                let seq = seq.with_context(|| format!("{origin} did not go on after {after}"))?;
-                for id in event["artifact_ids"].as_array().into_iter().flatten() {
-                    let id = id.as_str().context("an artifact id is not a string")?;
-                    if log.has_artifact(id).await? {
-                        continue;
-                    }
-                    let found = link.get("/sync/artifact", &[("id", id.to_owned())]).await?;
-                    if log.apply_artifact(&found["artifact"]).await? {
-                        artifacts += 1;
-                    }
+            for raw in page {
+                #[derive(Deserialize)]
+                struct Place {
+                    origin_seq: i64,
                 }
-                if log.apply_event(event, origin).await? {
-                    pulled += 1;
+                // A peer that keeps sending the same page would hold this round for ever.
+                let place = serde_json::from_str::<Place>(raw.get()).ok();
+                let seq = place.map(|p| p.origin_seq).filter(|n| *n > after);
+                let seq = seq.with_context(|| format!("{origin} did not go on after {after}"))?;
+                match take(&log, link, &raw, origin, direct).await? {
+                    Ok((new, more)) => {
+                        pulled += usize::from(new);
+                        artifacts += more;
+                    }
+                    Err(why) => {
+                        skipped.push(json!({"origin": origin, "seq": seq, "why": why.to_string()}));
+                    }
                 }
                 after = seq;
+                if direct {
+                    read.insert(origin.clone(), after.into());
+                }
             }
         }
         if pulled > 0 {
@@ -161,12 +286,72 @@ pub async fn pull(palace: &Palace, peer: &Peer) -> Result<Value> {
             origins.insert(origin.clone(), pulled.into());
         }
     }
+    let count = skipped.len();
+    skipped.truncate(MAX_NAMED);
     Ok(json!({
         "peer_name": peer.name, "peer_url": peer.url, "peer_replica": remote["replica_id"],
         "pulled_events": events, "pulled_artifacts": artifacts, "per_origin": origins,
+        "skipped_events": count, "skipped": skipped, "warning": unknown,
         "remote_version_vector": theirs, "remote_profile": remote["profile"],
         "remote_profiles": remote["profiles"],
     }))
+}
+
+/// Adds one event and its artifacts. The inner error says why the event can never be added, and
+/// the outer one that something else went wrong, so that it should be tried again.
+async fn take(
+    log: &Logstream<'_>,
+    link: &Link,
+    raw: &RawValue,
+    origin: &str,
+    direct: bool,
+) -> Result<Result<(bool, usize)>> {
+    let event = serde_json::from_str(raw.get()).map_err(anyhow::Error::from);
+    let event = match event.and_then(|e: Value| check_event(&e, origin)) {
+        Ok(event) => event,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut added = 0;
+    for id in event["artifact_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let have = match direct {
+            // Another machine may have sent something else under this id.
+            true => log.get_artifact(id).await?,
+            false if log.has_artifact(id).await? => continue,
+            false => None,
+        };
+        let Answer::Body(body) = link.fetch("/sync/artifact", &[("id", id.to_owned())]).await?
+        else {
+            return Ok(Err(anyhow!("its artifact {id:?} cannot be fetched")));
+        };
+        let found = serde_json::from_slice::<Value>(&body).map_err(anyhow::Error::from);
+        let checked = found.and_then(|found| {
+            let checked = check_artifact(&found["artifact"])?;
+            ensure!(checked["id"] == id, "another artifact came in place of {id:?}");
+            Ok(checked)
+        });
+        match (checked, have) {
+            (Ok(new), Some(old)) if new["sha256"] == old["sha256"] => {}
+            (Ok(new), Some(old)) => {
+                if new["origin_replica"] != origin || old["origin_replica"] != origin {
+                    return Ok(Err(anyhow!("there is another artifact {id:?} here")));
+                }
+                tracing::warn!("artifact {id:?} was not what {origin:?} wrote, and is replaced");
+                log.drop_artifact(id).await?;
+                added += usize::from(log.store_artifact(&new).await?);
+            }
+            (Ok(artifact), None) => added += usize::from(log.store_artifact(&artifact).await?),
+            (Err(e), _) => return Ok(Err(e)),
+        }
+    }
+    Ok(Ok((log.store_event(&event, direct).await?, added)))
+}
+
+/// Pulls from one address that is not in `peers.json`. Nothing is known about who answers there, so
+/// its word about any machine counts no more than that of others.
+pub async fn pull_once(palace: &Palace, peer: &Peer) -> Result<Value> {
+    let contact = Contact::open(peer).await?;
+    let terms = Terms { direct: None, present: HashSet::new() };
+    pull(palace, peer, &contact, &terms, &mut Map::new()).await
 }
 
 /// Pulls from every peer once and records how it went. A peer that is down does not stop the rest.
@@ -177,21 +362,46 @@ pub async fn round(palace: &Palace) -> Result<Vec<Value>> {
     }
     let before = state(palace).await?;
     let (mut known, mut statuses) = (object(&before["profiles"]), Map::new());
+    let mut read = object(&before["read"]);
+    // All are asked first, to know which machines can speak for themselves.
+    let contacts = futures_util::future::join_all(peers.iter().map(Contact::open)).await;
+    let now: Vec<_> = contacts.iter().map(|c| c.as_ref().ok()?.replica()).collect();
+    let was: Vec<_> =
+        peers.iter().map(|p| before["peers"][&p.name]["replica_id"].as_str()).collect();
+    let owners = owners(&now, &was);
     let mut out = Vec::new();
-    for peer in peers {
+    for (i, (peer, contact)) in peers.iter().zip(&contacts).enumerate() {
         let mut status = object(&before["peers"][&peer.name]);
         status.insert("url".into(), peer.url.as_str().into());
-        let result = match pull(palace, &peer).await {
-            Ok(done) => {
+        let believed = now[i].is_none_or(|name| owners.get(name) == Some(&i));
+        let done = match contact {
+            Err(e) => Err(anyhow!("{e:#}")),
+            Ok(contact) => {
+                let others = owners.iter().filter(|(_, at)| **at != i && contacts[**at].is_ok());
+                let present = others.map(|(name, _)| *name).collect();
+                let terms = Terms { direct: now[i].filter(|_| believed), present };
+                pull(palace, peer, contact, &terms, &mut read).await
+            }
+        };
+        let result = match done {
+            Ok(mut done) => {
+                if !believed {
+                    done["warning"] = format!(
+                        "it says that it is {}, and so does another peer. If both are one machine, \
+                         keep one of them in peers.json. Otherwise one of them is not what it says",
+                        now[i].unwrap_or_default()
+                    )
+                    .into();
+                }
                 status.extend(object(&json!({
-                    "replica_id": done["peer_replica"], "reachable": true, "last_error": null,
+                    "replica_id": now[i].filter(|_| believed), "reachable": true, "last_error": null,
                     "last_success_at": now_z(), "last_pulled_events": done["pulled_events"],
                     "last_pulled_artifacts": done["pulled_artifacts"],
+                    "last_skipped": done["skipped"], "warning": done["warning"],
                     "remote_version_vector": done["remote_version_vector"],
                 })));
                 let mut told = object(&done["remote_profiles"]);
-                if let Some(id) =
-                    done["peer_replica"].as_str().filter(|_| done["remote_profile"].is_object())
+                if let Some(id) = now[i].filter(|_| believed && done["remote_profile"].is_object())
                 {
                     status.insert("profile".into(), done["remote_profile"].clone());
                     told.insert(id.to_owned(), done["remote_profile"].clone());
@@ -202,15 +412,17 @@ pub async fn round(palace: &Palace) -> Result<Vec<Value>> {
             Err(e) => {
                 let error = format!("{e:#}");
                 status.extend(object(&json!({
-                    "reachable": false, "last_error": error, "last_error_at": now_z(),
+                    "reachable": contact.is_ok(), "last_error": error, "last_error_at": now_z(),
                 })));
                 json!({"peer_name": peer.name, "peer_url": peer.url, "error": error})
             }
         };
-        statuses.insert(peer.name, status.into());
+        statuses.insert(peer.name.clone(), status.into());
         out.push(result);
     }
-    let state = json!({"peers": statuses, "profiles": known, "written_at": now_z()});
+    let state = json!({
+        "peers": statuses, "profiles": known, "read": read, "written_at": now_z(),
+    });
     palace.set_setting("mesh", state).await?;
     Ok(out)
 }
@@ -276,8 +488,16 @@ pub async fn answer(
         }
         "ops" => {
             let origin = text("origin");
-            let events =
+            let mut events =
                 log.operations(origin, number("after", 0)?, number("limit", PAGE)?).await?;
+            let mut size = 0;
+            let fits = events.iter().take_while(|e| {
+                let room = size < FULL_PAGE;
+                size += e.to_string().len();
+                room
+            });
+            let fits = fits.count();
+            events.truncate(fits);
             json!({"origin": origin, "count": events.len(), "events": events})
         }
         "artifact" => match log.get_artifact(text("id")).await? {
@@ -337,6 +557,17 @@ pub async fn run(palace: Arc<Palace>, stop: CancellationToken) {
             Ok(results) => {
                 for r in results {
                     let name = r["peer_name"].as_str().unwrap_or_default();
+                    if let Some(warning) = r["warning"].as_str() {
+                        trouble += &format!("peer sync with {name}: {warning}\n");
+                    }
+                    for left in r["skipped"].as_array().into_iter().flatten() {
+                        trouble += &format!(
+                            "peer sync with {name}: event {} of {} was left out: {}\n",
+                            left["seq"],
+                            left["origin"].as_str().unwrap_or_default(),
+                            left["why"].as_str().unwrap_or_default()
+                        );
+                    }
                     if let Some(error) = r["error"].as_str() {
                         trouble += &format!("peer sync with {name}: {error}\n");
                     } else if r["pulled_events"] != 0 {
@@ -349,5 +580,21 @@ pub async fn run(palace: Arc<Palace>, stop: CancellationToken) {
             tracing::warn!("{}", trouble.trim_end());
         }
         said = trouble;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_belongs_to_the_peer_that_had_it() {
+        let both = [Some("a"), Some("a")];
+        // Nobody was met before, so nobody is believed.
+        assert_eq!(owners(&both, &[None, None]).get("a"), None);
+        assert_eq!(owners(&both, &[None, Some("a")]).get("a"), Some(&1));
+        // Also while the peer that had it is away.
+        assert_eq!(owners(&[Some("a"), None], &[None, Some("a")]).get("a"), Some(&1));
+        assert_eq!(owners(&[Some("b"), None], &[Some("a"), None]).get("b"), Some(&0));
     }
 }

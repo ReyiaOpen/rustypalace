@@ -125,6 +125,9 @@ prints the speed of each, how similar their vectors are, and what is wrong if th
 | `diary FOLDER` | Daily notes named by date, such as `2026-05-01.md`, one drawer or more for each `## ` entry. |
 | `split FOLDER` | Cuts transcript files that hold several sessions into one file each. |
 
+In chats, only what the user wrote starts with `>`. A line that starts with it elsewhere, such as a quote
+in an answer, is filed as `\>`, so that nobody else's words pass for the user's.
+
 Files that did not change are skipped. When a chat changes, its earlier text is kept as a revision.
 
 ## Mine a database
@@ -145,7 +148,8 @@ query again (`mempalace_mine` with `mode: query`), but cannot bring their own. W
 `RUSTYPALACE_SOURCE_DSN` or `--dsn-env`, the palace's own database is read.
 
 - The query runs in a read-only transaction. Use a role that can only read what you want mined.
-- `--id` names the columns that identify a row (default: `id`). They become part of the drawer's source.
+- `--id` names the columns that identify a row (default: `id`). They become part of the drawer's source,
+  joined by `/`. With several columns, a `/` inside a value is written `%2F`, and a `%` as `%25`.
 - `--text` picks the columns to remember (default: all others), and `--meta` keeps columns beside them.
 - `--prune` deletes the drawers of rows that the query no longer returns. It does nothing if the query
   returns no rows or some rows could not be read.
@@ -186,8 +190,9 @@ restarted.
 
 It protects against someone who can read the database, its backups or its disk. It does not protect
 against someone on your machine, or an MCP client with a key to your server. Plans that the reorganising
-commands write to `~/.mempalace/plans` are not encrypted. Someone who can write to the database could
-still delete, swap or restore old rows unnoticed.
+commands write to `~/.mempalace/plans` are not encrypted. Someone who can write to the database cannot
+add text of their own, which RustyPalace refuses to read. They could still delete, swap or restore old
+rows, or move them to another wing or room, unnoticed.
 
 PostgreSQL cannot search what it cannot read, so the first search loads the vectors and hashes of the
 words into memory, and later ones only load what changed. On 4 cores, with MiniLM-sized vectors:
@@ -317,6 +322,12 @@ other) between them, and with Python MemPalace. List the others in `peers.json` 
 Each server asks its peers for news every 15 seconds (`--sync-interval`). `rustypalace sync-peers`
 does it once.
 
+List every machine that writes events on every other one, if they can reach each other. A machine that is
+listed speaks for itself: its events are taken from nobody else while it is there, and replace what
+others sent in its name. For a machine that is not listed, or is away, the word of the peers that pass its
+events on is all there is, because events are not signed. An event that cannot be read is left out and
+named in the log, and does not stop the ones after it.
+
 ## Choose how PostgreSQL is used
 
 | Choice | Options |
@@ -343,7 +354,8 @@ This section is about PostgreSQL. For a palace in Chroma, see [its own page](doc
 The default layout uses the table names, columns, drawer ids and settings of MemPalace's pgvector
 backend, so both programs can use one palace. Checked against the development version of MemPalace
 from December 2026: both cut the same project, chat and diary files into drawers with the same ids and
-text, and each skips what the other has filed. MemPalace 3.12.1 cuts chats a little differently.
+text, and each skips what the other has filed. The one exception is a chat with quoted lines, which
+RustyPalace marks (see "What it reads"). MemPalace 3.12.1 cuts chats a little differently.
 
 - **Source code is cut differently** unless you pass `--plain-code`. Both programs can still read and
   search it. A file stays as it is until it changes, and then the program that mines it next decides

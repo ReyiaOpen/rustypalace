@@ -20,6 +20,9 @@ use crate::text::{now_z, preview, sanitize_temporal, sha256_hex, stamped_id, tem
 const MAX_BODY: usize = 256 * 1024;
 const MAX_ARTIFACT: usize = 4 * 1024 * 1024;
 const MAX_METADATA: usize = 64 * 1024;
+/// How deep metadata may be nested. Programs that read an event put it inside other JSON, and
+/// commonly refuse all of it from 128 levels on, so what is kept here must stay well below.
+const MAX_NESTING: usize = 64;
 const STATUSES: &[&str] =
     &["open", "claimed", "ready", "applied", "blocked", "failed", "superseded"];
 /// The largest whole number that every JSON reader keeps exact.
@@ -119,10 +122,26 @@ fn metadata(value: &Map<String, Value>) -> Result<Value> {
     if encoded.len() > MAX_METADATA {
         bail!("metadata exceeds maximum size of {MAX_METADATA} bytes");
     }
-    if encoded.contains("\\u0000") {
-        bail!("metadata contains null bytes");
-    }
+    plain(&value, 0)?;
     Ok(value)
+}
+
+/// Refuses null bytes and deep nesting, in a value that serde_json has read.
+fn plain(value: &Value, depth: usize) -> Result<()> {
+    ensure!(depth <= MAX_NESTING, "metadata is nested more than {MAX_NESTING} levels deep");
+    let clean = |text: &str| !text.contains('\0');
+    match value {
+        Value::String(s) => ensure!(clean(s), "metadata contains null bytes"),
+        Value::Array(items) => items.iter().try_for_each(|v| plain(v, depth + 1))?,
+        Value::Object(fields) => {
+            for (key, v) in fields {
+                ensure!(clean(key), "metadata contains null bytes");
+                plain(v, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn event(store: &Store, row: &Row) -> Result<Value> {
@@ -398,8 +417,18 @@ impl<'a> Logstream<'a> {
         Ok(out)
     }
 
+    /// Removes an artifact that another one is about to replace.
+    pub async fn drop_artifact(&self, id: &str) -> Result<()> {
+        if let Some(done) = self.change_local(|log| log.drop_artifact(id)) {
+            return done;
+        }
+        let sql = "DELETE FROM rustypalace.artifacts WHERE palace = $1 AND id = $2";
+        self.store.conn().await?.execute(sql, &[&self.store.palace_key, &id]).await?;
+        Ok(())
+    }
+
     /// Stores an artifact whose fields are checked already. Returns whether it is new.
-    async fn store_artifact(&self, a: &Value) -> Result<bool> {
+    pub async fn store_artifact(&self, a: &Value) -> Result<bool> {
         if let Some(new) = self.change_local(|log| log.put_artifact(a)) {
             return new;
         }
@@ -534,61 +563,46 @@ impl<'a> Logstream<'a> {
     /// Adds an event from another machine exactly as it was written there. Returns whether it was
     /// new. It passes the checks local events pass, because a peer can send anything.
     pub async fn apply_event(&self, e: &Value, origin: &str) -> Result<bool> {
-        let given = |field: &str| match &e[field] {
-            Value::Null => Ok(None),
-            Value::String(s) => Ok(Some(s.clone())),
-            _ => bail!("{field} is not a string"),
-        };
-        let needed = |field: &str| routing(&given(field)?.unwrap_or_default(), field);
-        let maybe = |field: &str| optional(&given(field)?, field);
-        let id = needed("id")?;
-        ensure!(needed("origin_replica")? == origin, "event {id:?} is not from {origin:?}");
-        let seq = e["origin_seq"].as_i64().filter(|n| (1..=MAX_SEQ).contains(n));
-        let seq = seq.with_context(|| format!("event {id:?} has no valid origin_seq"))?;
-        let hlc = needed("hlc")?;
-        ensure!(clock(&hlc).is_some(), "event {id:?} has no valid hlc");
-        let kind = event_type(&needed("type")?)?;
-        let status = status(&given("status")?)?;
-        let body = given("body")?.unwrap_or_default();
-        payload(&body, MAX_BODY, "body")?;
-        let meta = match &e["metadata"] {
-            Value::Null => Map::new(),
-            Value::Object(o) => o.clone(),
-            _ => bail!("metadata is not an object"),
-        };
-        let mut artifacts: Vec<String> = Vec::new();
-        for id in e["artifact_ids"].as_array().into_iter().flatten() {
-            let id = routing(id.as_str().unwrap_or_default(), "artifact_id")?;
-            if !artifacts.contains(&id) {
-                artifacts.push(id);
-            }
-        }
-        let meta = metadata(&meta)?;
-        let mut checked = json!({
-            "id": id, "type": kind, "status": status, "body": body, "metadata": meta,
-            "artifact_ids": artifacts, "origin_seq": seq, "origin_replica": origin, "hlc": hlc,
-        });
-        for field in ["stream", "room", "from_agent", "created_at"] {
-            checked[field] = needed(field)?.into();
-        }
-        for field in ["topic", "to_agent", "correlation_id", "branch", "base_commit"] {
-            checked[field] = maybe(field)?.into();
-        }
-        if let Some(new) = self.change_local(|log| log.apply(&checked)) {
+        self.store_event(&check_event(e, origin)?, false).await
+    }
+
+    /// Adds an event that `check_event` returned. `direct` says that it comes from the machine
+    /// that wrote it. Then it takes the place of anything that another machine sent in its name.
+    pub async fn store_event(&self, checked: &Value, direct: bool) -> Result<bool> {
+        if let Some(new) = self.change_local(|log| log.apply(checked, direct)) {
             return new;
         }
         let field = |name: &str| checked[name].as_str();
+        let (id, origin) = (field("id").unwrap_or_default(), field("origin_replica"));
+        let seq = checked["origin_seq"].as_i64();
+        let list = checked["artifact_ids"].as_array().into_iter().flatten();
+        let artifacts: Vec<&str> = list.filter_map(Value::as_str).collect();
         let palace = &self.store.palace_key;
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
         tx.execute(LOCK_LOG, &[palace]).await?;
-        if self.replica_in(&tx).await? == origin {
+        if Some(self.replica_in(&tx).await?.as_str()) == origin {
             return Ok(false);
         }
         let sql = "SELECT a FROM unnest($2::text[]) a WHERE NOT EXISTS
                    (SELECT 1 FROM rustypalace.artifacts WHERE palace = $1 AND id = a) LIMIT 1";
         if let Some(row) = tx.query_opt(sql, &[palace, &artifacts]).await? {
             bail!("event {id:?} needs artifact {:?}, which is not here", row.get::<_, String>(0));
+        }
+        if direct {
+            let find = "SELECT * FROM rustypalace.events WHERE palace = $1 AND origin_replica = $2
+                        AND (origin_seq = $3 OR id = $4)";
+            let rows = tx.query(find, &[palace, &origin, &seq, &id]).await?;
+            let same = |r: &Row| event(self.store, r).is_ok_and(|e| same_event(&e, checked));
+            if rows.len() == 1 && same(&rows[0]) {
+                return Ok(false);
+            }
+            for row in rows {
+                let id: String = row.get("id");
+                tracing::warn!("event {id:?} was not what {origin:?} wrote, and is replaced");
+                let sql = "DELETE FROM rustypalace.events WHERE palace = $1 AND id = $2";
+                tx.execute(sql, &[palace, &id]).await?;
+            }
         }
         let new = tx
             .execute(
@@ -600,7 +614,7 @@ impl<'a> Logstream<'a> {
                 &[
                     palace,
                     &id,
-                    &kind,
+                    &field("type"),
                     &field("stream"),
                     &field("room"),
                     &field("topic"),
@@ -609,14 +623,14 @@ impl<'a> Logstream<'a> {
                     &field("correlation_id"),
                     &field("branch"),
                     &field("base_commit"),
-                    &status,
-                    &self.store.hide(&body)?,
-                    &self.store.hide_value(&meta)?,
+                    &field("status"),
+                    &self.store.hide(field("body").unwrap_or_default())?,
+                    &self.store.hide_value(&checked["metadata"])?,
                     &artifacts,
                     &field("created_at"),
                     &origin,
                     &seq,
-                    &hlc,
+                    &field("hlc"),
                 ],
             )
             .await?;
@@ -627,24 +641,78 @@ impl<'a> Logstream<'a> {
 
     /// Adds an artifact from another machine, after checking its hash. Returns whether it was new.
     pub async fn apply_artifact(&self, a: &Value) -> Result<bool> {
-        let text = |field: &str| a[field].as_str().unwrap_or_default();
-        let id = routing(text("id"), "id")?;
-        let (kind, content) = (text("kind"), text("content"));
-        ensure!(KINDS.contains(&kind), "artifact {id:?} has an unknown kind {kind:?}");
-        ensure!(!content.is_empty(), "artifact {id:?} is empty");
-        payload(content, MAX_ARTIFACT, "content")?;
-        let digest = sha256_hex(content.as_bytes());
-        ensure!(text("sha256") == digest, "artifact {id:?} does not match its hash");
-        let origin = a["origin_replica"].as_str().map(str::to_owned);
-        let meta = a["metadata"].as_object().cloned().unwrap_or_default();
-        self.store_artifact(&json!({
-            "id": id, "kind": kind, "sha256": digest, "size_bytes": content.len(),
-            "content": content, "created_by": routing(text("created_by"), "created_by")?,
-            "created_at": routing(text("created_at"), "created_at")?, "metadata": metadata(&meta)?,
-            "origin_replica": optional(&origin, "origin_replica")?,
-        }))
-        .await
+        self.store_artifact(&check_artifact(a)?).await
     }
+}
+
+/// Whether an event that is stored is the one that is given.
+pub fn same_event(stored: &Value, given: &Value) -> bool {
+    given.as_object().is_some_and(|fields| fields.iter().all(|(k, v)| stored[k] == *v))
+}
+
+/// Checks an event from another machine, and returns it with only the fields that are known.
+pub fn check_event(e: &Value, origin: &str) -> Result<Value> {
+    let given = |field: &str| match &e[field] {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        _ => bail!("{field} is not a string"),
+    };
+    let needed = |field: &str| routing(&given(field)?.unwrap_or_default(), field);
+    let maybe = |field: &str| optional(&given(field)?, field);
+    let id = needed("id")?;
+    ensure!(needed("origin_replica")? == origin, "event {id:?} is not from {origin:?}");
+    let seq = e["origin_seq"].as_i64().filter(|n| (1..=MAX_SEQ).contains(n));
+    let seq = seq.with_context(|| format!("event {id:?} has no valid origin_seq"))?;
+    let hlc = needed("hlc")?;
+    ensure!(clock(&hlc).is_some(), "event {id:?} has no valid hlc");
+    let kind = event_type(&needed("type")?)?;
+    let status = status(&given("status")?)?;
+    let body = given("body")?.unwrap_or_default();
+    payload(&body, MAX_BODY, "body")?;
+    let meta = match &e["metadata"] {
+        Value::Null => Map::new(),
+        Value::Object(o) => o.clone(),
+        _ => bail!("metadata is not an object"),
+    };
+    let mut artifacts: Vec<String> = Vec::new();
+    for id in e["artifact_ids"].as_array().into_iter().flatten() {
+        let id = routing(id.as_str().unwrap_or_default(), "artifact_id")?;
+        if !artifacts.contains(&id) {
+            artifacts.push(id);
+        }
+    }
+    let meta = metadata(&meta)?;
+    let mut checked = json!({
+        "id": id, "type": kind, "status": status, "body": body, "metadata": meta,
+        "artifact_ids": artifacts, "origin_seq": seq, "origin_replica": origin, "hlc": hlc,
+    });
+    for field in ["stream", "room", "from_agent", "created_at"] {
+        checked[field] = needed(field)?.into();
+    }
+    for field in ["topic", "to_agent", "correlation_id", "branch", "base_commit"] {
+        checked[field] = maybe(field)?.into();
+    }
+    Ok(checked)
+}
+
+/// Checks an artifact from another machine, and its hash.
+pub fn check_artifact(a: &Value) -> Result<Value> {
+    let text = |field: &str| a[field].as_str().unwrap_or_default();
+    let id = routing(text("id"), "id")?;
+    let (kind, content) = (text("kind"), text("content"));
+    ensure!(KINDS.contains(&kind), "artifact {id:?} has an unknown kind {kind:?}");
+    ensure!(!content.is_empty(), "artifact {id:?} is empty");
+    payload(content, MAX_ARTIFACT, "content")?;
+    let digest = sha256_hex(content.as_bytes());
+    ensure!(text("sha256") == digest, "artifact {id:?} does not match its hash");
+    let origin = a["origin_replica"].as_str().map(str::to_owned);
+    let meta = a["metadata"].as_object().cloned().unwrap_or_default();
+    Ok(json!({
+        "id": id, "kind": kind, "sha256": digest, "size_bytes": content.len(),
+        "content": content, "created_by": routing(text("created_by"), "created_by")?,
+        "created_at": routing(text("created_at"), "created_at")?, "metadata": metadata(&meta)?,
+        "origin_replica": optional(&origin, "origin_replica")?,
+    }))
 }
 
 /// The clock values from here on are of a machine whose clock is wrong.

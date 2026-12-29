@@ -17,6 +17,8 @@ const MARK: &str = "rpenc1:";
 /// Holds the encrypted part of a drawer's metadata.
 const SEALED: &str = "_sealed";
 const CHECK: &str = "rustypalace";
+const FOREIGN: &str = "this palace is encrypted, but something in it is not; it was changed \
+    outside RustyPalace";
 
 /// Metadata that stays readable, because PostgreSQL filters, sorts and counts by it. Everything
 /// else is encrypted, also fields that a later version adds.
@@ -139,6 +141,22 @@ fn write_key(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Checks a palace that the database says is not encrypted. If this machine made a key for it, the
+/// record was removed, and trusting that would let the database pass off any text as the palace's.
+pub fn check_open(settings: &Settings, palace: &str) -> Result<()> {
+    let path = default_file(settings, palace);
+    ensure!(
+        !path.exists(),
+        "there is a key for this palace in {}, but the database says that it is not encrypted. If \
+         you made the palace again without encryption, move that file away",
+        path.display()
+    );
+    if settings.palace_key_file.is_some() {
+        tracing::warn!("a palace key was named, but this palace is not encrypted");
+    }
+    Ok(())
+}
+
 impl Seal {
     fn new(key: &[u8; 32], salt: &[u8], palace: &str) -> Result<Self> {
         let data = derive(key, salt, "rustypalace data")?;
@@ -205,9 +223,10 @@ impl Seal {
         Ok(format!("{MARK}{}", STANDARD_NO_PAD.encode(self.close_bytes(text.as_bytes())?)))
     }
 
-    /// Decrypts text. Text without the mark was never encrypted, and is returned as it is.
+    /// Decrypts text. All text in an encrypted palace has the mark, because only a new palace can be
+    /// encrypted. So text without it was put there by somebody who does not have the key.
     pub fn reveal(&self, text: &str) -> Result<String> {
-        let Some(sealed) = text.strip_prefix(MARK) else { return Ok(text.to_owned()) };
+        let sealed = text.strip_prefix(MARK).context(FOREIGN)?;
         let sealed = STANDARD_NO_PAD.decode(sealed).context("stored text is damaged")?;
         String::from_utf8(self.open_bytes(&sealed)?).context("stored text is damaged")
     }
@@ -234,7 +253,7 @@ impl Seal {
     pub fn reveal_value(&self, value: Value) -> Result<Value> {
         match value[SEALED].as_str() {
             Some(sealed) => Ok(serde_json::from_str(&self.reveal(sealed)?)?),
-            None => Ok(value),
+            None => bail!(FOREIGN),
         }
     }
 
@@ -251,6 +270,8 @@ impl Seal {
 
     pub fn reveal_metadata(&self, mut meta: Value) -> Result<Value> {
         let sealed = meta.as_object_mut().and_then(|m| m.remove(SEALED));
+        let open = meta.as_object().into_iter().flatten().all(|(k, _)| Self::is_readable(k));
+        ensure!(open, FOREIGN);
         if let Some(sealed) = sealed.as_ref().and_then(Value::as_str) {
             let secret: Map<String, Value> = serde_json::from_str(&self.reveal(sealed)?)?;
             meta.as_object_mut().expect("it held the sealed part").extend(secret);
@@ -281,6 +302,8 @@ mod tests {
             assert!(other.unwrap().reveal(&closed).is_err());
         }
         assert!(seal.reveal(&closed[..closed.len() - 4]).is_err());
+        assert!(seal.reveal("the plan").is_err());
+        assert!(seal.reveal_value(json!({"who": "Ana"})).is_err());
     }
 
     #[test]
@@ -291,5 +314,8 @@ mod tests {
         assert_eq!(closed["wing"], "w");
         assert!(closed["entities"].is_null() && closed["anything_new"].is_null());
         assert_eq!(seal.reveal_metadata(closed).unwrap(), meta);
+        assert!(seal.reveal_metadata(meta).is_err());
+        let open = json!({"wing": "w", "chunk_index": 0});
+        assert_eq!(seal.reveal_metadata(open.clone()).unwrap(), open);
     }
 }
