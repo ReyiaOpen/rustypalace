@@ -1,16 +1,22 @@
 //! Turns text into vectors.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
+use prost::Message;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
-use tokio::io::AsyncWriteExt;
+use tokio::sync::oneshot;
+use tract_onnx::pb::ModelProto;
 use tract_onnx::prelude::*;
 
-use crate::config::{EmbedderKind, Settings};
+use crate::config::{Device, EmbedderKind, Settings};
+use crate::engine::{self, Graph, Library};
+use crate::mine::project;
 use crate::text::{sha256_hex, tokenize};
 
 const HASH_DIMENSION: usize = 384;
@@ -43,21 +49,6 @@ const GEMMA_TOKENS: usize = 2048;
 /// the 768 numbers. Doing the same lets both programs use one palace.
 const GEMMA_PREFIX: &str = "task: sentence similarity | query: ";
 const GEMMA_DIMENSION: usize = 384;
-
-type Model = Arc<TypedRunnableModel>;
-
-/// A model that runs in this process.
-pub struct Local {
-    kind: EmbedderKind,
-    model: Model,
-    tokenizer: Tokenizer,
-}
-
-pub enum Embedder {
-    Local(Box<Local>),
-    Http { client: reqwest::Client, url: String, model: String, key: Option<String> },
-    Hash,
-}
 
 fn present(dir: &Path, files: &[&str]) -> bool {
     files.iter().all(|f| dir.join(f).is_file())
@@ -101,44 +92,17 @@ async fn fetch_gemma(dir: &Path) -> Result<()> {
         }
         tracing::info!("downloading {name} of EmbeddingGemma (about 330 MB in all)");
         tokio::fs::create_dir_all(dir).await?;
-        let partial = dir.join(format!("{name}.{}.part", std::process::id()));
-        let fetched = async {
-            let mut response =
-                reqwest::get(format!("{GEMMA_URL}/{path}")).await?.error_for_status()?;
-            let mut file = tokio::fs::File::create(&partial).await?;
-            let mut hash = Sha256::new();
-            while let Some(part) = response.chunk().await.context("the download was cut off")? {
-                hash.update(&part);
-                file.write_all(&part).await?;
-            }
-            file.sync_all().await?;
-            let digest = hex::encode(hash.finalize());
-            ensure!(digest == expected, "{name} has an unexpected hash: {digest}");
-            tokio::fs::rename(&partial, dir.join(name)).await?;
-            anyhow::Ok(())
-        };
-        let fetched = fetched.await;
-        if fetched.is_err() {
-            let _ = tokio::fs::remove_file(&partial).await;
-        }
-        fetched?;
+        engine::download(&format!("{GEMMA_URL}/{path}"), expected, &dir.join(name)).await?;
     }
     Ok(())
 }
 
-/// Reads EmbeddingGemma's graph and fills in what this engine needs to be told.
-fn read_gemma(dir: &Path) -> Result<InferenceModel> {
-    let onnx = tract_onnx::onnx().with_ignore_output_shapes(true).with_ignore_value_info(true);
-    let mut proto = onnx.proto_model_for_path(dir.join("model_quantized.onnx"))?;
+/// EmbeddingGemma's graph, changed so that it picks the rows it needs from its table of tokens
+/// and then expands them. The file does it the other way round, which takes 768 MB. The numbers
+/// are the same.
+fn gemma_graph(dir: &Path) -> Result<ModelProto> {
+    let mut proto = tract_onnx::onnx().proto_model_for_path(dir.join("model_quantized.onnx"))?;
     let nodes = &mut proto.graph.as_mut().context("the model file has no graph")?.node;
-    // The file leaves the number of heads out. The model has three for queries, and one that the
-    // keys share.
-    for node in nodes.iter_mut().filter(|n| n.op_type == "RotaryEmbedding") {
-        let heads = if node.name.contains("k_rotary") { 1 } else { 3 };
-        node.attribute.iter_mut().filter(|a| a.name == "num_heads").for_each(|a| a.i = heads);
-    }
-    // The file expands its whole table of tokens and then picks a few rows, which takes 768 MB.
-    // Picking the rows first gives the same numbers.
     let table = "model.embed_tokens.weight_quantized";
     let expand = nodes
         .iter()
@@ -156,70 +120,392 @@ fn read_gemma(dir: &Path) -> Result<InferenceModel> {
     expanded.input[0] = "rustypalace_rows".into();
     picked.input[0] = table.into();
     (nodes[expand], nodes[pick]) = (picked, expanded);
-    let folder = dir.to_str().context("the model folder's name is not valid text")?;
-    let parsed = onnx.parse(&proto, Some(folder))?;
-    ensure!(parsed.unresolved_inputs.is_empty(), "the model file is incomplete");
-    let mut graph = parsed.model;
-    graph.select_outputs_by_name(["sentence_embedding"])?;
-    Ok(graph)
+    Ok(proto)
+}
+
+/// Prepares a model for the engine that is part of this program.
+fn built_in(kind: EmbedderKind, dir: &Path) -> Result<Arc<TypedRunnableModel>> {
+    let mut graph = if kind == EmbedderKind::Gemma {
+        let mut proto = gemma_graph(dir)?;
+        // The file leaves the number of heads out. The model has three for queries, and one that
+        // the keys share.
+        let nodes = proto.graph.iter_mut().flat_map(|g| &mut g.node);
+        for node in nodes.filter(|n| n.op_type == "RotaryEmbedding") {
+            let heads = if node.name.contains("k_rotary") { 1 } else { 3 };
+            node.attribute.iter_mut().filter(|a| a.name == "num_heads").for_each(|a| a.i = heads);
+        }
+        let folder = dir.to_str().context("the model folder's name is not valid text")?;
+        let onnx = tract_onnx::onnx().with_ignore_output_shapes(true).with_ignore_value_info(true);
+        let parsed = onnx.parse(&proto, Some(folder))?;
+        ensure!(parsed.unresolved_inputs.is_empty(), "the model file is incomplete");
+        let mut graph = parsed.model;
+        graph.select_outputs_by_name([kind_of(kind).output])?;
+        graph
+    } else {
+        tract_onnx::onnx().model_for_path(dir.join("model.onnx"))?
+    };
+    let length = graph.symbols.sym("S");
+    for i in 0..graph.input_outlets()?.len() {
+        let shape = tvec!(1.to_dim(), length.to_dim());
+        graph.set_input_fact(i, InferenceFact::dt_shape(i64::datum_type(), shape))?;
+    }
+    graph.into_optimized()?.into_runnable()
+}
+
+/// What sets one local model apart from the other.
+struct Traits {
+    prefix: &'static str,
+    max_tokens: usize,
+    inputs: &'static [&'static str],
+    output: &'static str,
+}
+
+fn kind_of(kind: EmbedderKind) -> Traits {
+    match kind {
+        EmbedderKind::Gemma => Traits {
+            prefix: GEMMA_PREFIX,
+            max_tokens: GEMMA_TOKENS,
+            inputs: &["input_ids", "attention_mask"],
+            output: "sentence_embedding",
+        },
+        _ => Traits {
+            prefix: "",
+            max_tokens: MINILM_TOKENS,
+            inputs: &["input_ids", "attention_mask", "token_type_ids"],
+            output: "last_hidden_state",
+        },
+    }
+}
+
+enum Engine {
+    /// The one that is part of this program.
+    BuiltIn(Arc<TypedRunnableModel>),
+    Onnx {
+        model: Box<engine::Model>,
+        gpu: bool,
+        /// Loads the model again for the CPU, for texts that the GPU fails on.
+        spare: Option<Spare>,
+    },
+}
+
+struct Spare {
+    dir: PathBuf,
+    library: Library,
+    model: OnceLock<Result<engine::Model, String>>,
+}
+
+fn on_onnx(kind: EmbedderKind, dir: &Path, library: &Library, gpu: bool) -> Result<engine::Model> {
+    let graph = match kind {
+        EmbedderKind::Gemma => Graph::Memory(gemma_graph(dir)?.encode_to_vec(), dir.to_owned()),
+        _ => Graph::File(dir.join("model.onnx")),
+    };
+    let Traits { inputs, output, .. } = kind_of(kind);
+    engine::Model::load(library, &graph, inputs, output, gpu)
+}
+
+/// Text that every engine must turn into the same vector, and those vectors: 384 numbers for
+/// MiniLM, and then 384 for EmbeddingGemma.
+const REFERENCE: &str = "The invoices table was split because one tenant filled it.";
+const REFERENCE_VECTORS: &[u8] = include_bytes!("reference.bin");
+
+fn reference(kind: EmbedderKind) -> Vec<f32> {
+    let skip = if kind == EmbedderKind::Gemma { 384 } else { 0 };
+    let numbers = REFERENCE_VECTORS.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b));
+    numbers.skip(skip).take(384).collect()
+}
+
+pub(crate) fn similarity(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+/// One text on its way through the model.
+struct Job {
+    tokens: Vec<u32>,
+    reply: oneshot::Sender<Result<Vec<f32>>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<Job>,
+    closed: bool,
+}
+
+/// A model that runs in this process. Its threads take texts from one queue, so files that are
+/// mined side by side share batches and keep every core busy.
+pub struct Local {
+    kind: EmbedderKind,
+    engine: Engine,
+    tokenizer: Tokenizer,
+    queue: Mutex<Queue>,
+    more: Condvar,
 }
 
 impl Local {
-    fn load(kind: EmbedderKind, dir: &Path) -> Result<Self> {
-        let (mut graph, max_length) = match kind {
-            EmbedderKind::Gemma => (read_gemma(dir)?, GEMMA_TOKENS),
-            _ => (tract_onnx::onnx().model_for_path(dir.join("model.onnx"))?, MINILM_TOKENS),
-        };
-        let length = graph.symbols.sym("S");
-        let inputs = graph.input_outlets()?.len();
-        for i in 0..inputs {
-            let shape = tvec!(1.to_dim(), length.to_dim());
-            graph.set_input_fact(i, InferenceFact::dt_shape(i64::datum_type(), shape))?;
-        }
-        let model = graph.into_optimized()?.into_runnable()?;
+    fn load(
+        kind: EmbedderKind,
+        dir: &Path,
+        library: Option<&Library>,
+        device: Device,
+    ) -> Result<Arc<Self>> {
         let load = Tokenizer::from_file(dir.join("tokenizer.json"));
         let mut tokenizer = load.map_err(|e| anyhow::anyhow!("cannot load the tokenizer: {e}"))?;
         tokenizer.with_padding(None);
+        let max_length = kind_of(kind).max_tokens;
         let truncation = tokenizers::TruncationParams { max_length, ..Default::default() };
         tokenizer.with_truncation(Some(truncation)).map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(Self { kind, model, tokenizer })
+        let with = |engine, tokenizer| Self {
+            kind,
+            engine,
+            tokenizer,
+            queue: Mutex::default(),
+            more: Condvar::new(),
+        };
+        if let Some(library) = library.filter(|l| l.cuda && device != Device::Cpu) {
+            let on_gpu = || {
+                let model = on_onnx(kind, dir, library, true)?;
+                let spare = (device == Device::Auto).then(|| Spare {
+                    dir: dir.to_owned(),
+                    library: library.clone(),
+                    model: OnceLock::new(),
+                });
+                let local =
+                    with(Engine::Onnx { model: model.into(), gpu: true, spare }, tokenizer.clone());
+                // A GPU that does not support the model fully can give wrong numbers.
+                let vector = local.run_main(&[&local.tokens(REFERENCE)?])?.remove(0);
+                let same = similarity(&vector, &reference(kind));
+                ensure!(same > 0.999, "it makes other vectors than it should ({same:.4})");
+                anyhow::Ok(local)
+            };
+            match on_gpu() {
+                Ok(local) => return Ok(Arc::new(local)),
+                Err(e) if device == Device::Cuda => {
+                    bail!("cannot use the GPU: {}", engine::gpu_problem(&e));
+                }
+                Err(e) => tracing::warn!("using the CPU: {}", engine::gpu_problem(&e)),
+            }
+        }
+        let engine = match library.map(|library| on_onnx(kind, dir, library, false)) {
+            Some(Ok(model)) => Engine::Onnx { model: model.into(), gpu: false, spare: None },
+            Some(Err(e)) => {
+                tracing::warn!("ONNX Runtime is not used: {e:#}");
+                Engine::BuiltIn(built_in(kind, dir)?)
+            }
+            None => Engine::BuiltIn(built_in(kind, dir)?),
+        };
+        Ok(Arc::new(with(engine, tokenizer)))
     }
 
-    fn embed(&self, text: &str) -> Result<Vec<f32>> {
-        let gemma = self.kind == EmbedderKind::Gemma;
-        let prefixed = if gemma { format!("{GEMMA_PREFIX}{text}") } else { text.to_owned() };
-        let tokens = self.tokenizer.encode(prefixed, true).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let tensor = |ids: &[u32]| -> Result<TValue> {
-            let ids: Vec<i64> = ids.iter().map(|i| i64::from(*i)).collect();
-            Ok(Tensor::from_shape(&[1, ids.len()], &ids)?.into_tvalue())
-        };
-        let mask = tensor(tokens.get_attention_mask())?;
-        if gemma {
+    fn on_gpu(&self) -> bool {
+        matches!(self.engine, Engine::Onnx { gpu: true, .. })
+    }
+
+    fn tokens(&self, text: &str) -> Result<Vec<u32>> {
+        let text = format!("{}{text}", kind_of(self.kind).prefix);
+        let tokens = self.tokenizer.encode(text, true).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut ids = tokens.get_ids().to_vec();
+        if self.kind == EmbedderKind::Gemma {
             // The tokenizer knows marks for images that this model has no numbers for.
             let known = self.tokenizer.get_vocab_size(false) as u32;
             let unknown = self.tokenizer.token_to_id("<unk>").context("no token for unknowns")?;
-            let ids = tokens.get_ids().iter().map(|i| if *i < known { *i } else { unknown });
-            let output = self.model.run(tvec!(tensor(&ids.collect::<Vec<_>>())?, mask))?;
-            let output = output[0].clone().into_tensor().cast_to::<f32>()?.into_owned();
-            let values = unsafe { output.as_slice_unchecked::<f32>() };
-            ensure!(values.len() >= GEMMA_DIMENSION, "the model returned too few numbers");
-            let vector = &values[..GEMMA_DIMENSION];
-            ensure!(vector.iter().all(|x| x.is_finite()), "the model returned invalid numbers");
-            return Ok(normalize(vector.to_vec()));
+            ids.iter_mut().filter(|i| **i >= known).for_each(|i| *i = unknown);
         }
-        // The average of the token vectors.
-        let (ids, types) = (tensor(tokens.get_ids())?, tensor(tokens.get_type_ids())?);
-        let output = self.model.run(tvec!(ids, mask, types))?;
-        let shape = output[0].shape().to_vec();
-        ensure!(shape.len() == 3, "the model returned an unexpected shape {shape:?}");
-        let output = output[0].clone().into_tensor().cast_to::<f32>()?.into_owned();
-        let values = unsafe { output.as_slice_unchecked::<f32>() };
-        let mut sum = vec![0f32; shape[2]];
-        for token in values.chunks_exact(shape[2]) {
-            sum.iter_mut().zip(token).for_each(|(s, v)| *s += v);
-        }
-        Ok(normalize(sum))
+        Ok(ids)
     }
+
+    /// The vectors of several texts. What a GPU has no memory for is done in smaller parts, and
+    /// at last on the CPU.
+    fn run(&self, texts: &[&[u32]]) -> Result<Vec<Vec<f32>>> {
+        let failed = match self.run_main(texts) {
+            Ok(vectors) => return Ok(vectors),
+            Err(e) => e,
+        };
+        if texts.len() > 1 {
+            let (first, second) = texts.split_at(texts.len() / 2);
+            let mut vectors = self.run(first)?;
+            vectors.extend(self.run(second)?);
+            return Ok(vectors);
+        }
+        let Engine::Onnx { spare: Some(spare), .. } = &self.engine else { return Err(failed) };
+        let model = spare.model.get_or_init(|| {
+            tracing::warn!("the GPU failed, so the CPU does what it cannot: {failed:#}");
+            on_onnx(self.kind, &spare.dir, &spare.library, false).map_err(|e| format!("{e:#}"))
+        });
+        match model {
+            Ok(model) => self.run_onnx(model, texts),
+            Err(e) => bail!("{e}"),
+        }
+    }
+
+    fn run_main(&self, texts: &[&[u32]]) -> Result<Vec<Vec<f32>>> {
+        let graph = match &self.engine {
+            Engine::Onnx { model, .. } => return self.run_onnx(model, texts),
+            Engine::BuiltIn(graph) => graph,
+        };
+        let mut out = Vec::with_capacity(texts.len());
+        for text in texts {
+            let inputs = self.inputs(&[text], text.len());
+            let inputs = inputs.into_iter().map(|numbers| {
+                Ok(Tensor::from_shape(&[1, numbers.len()], &numbers)?.into_tvalue())
+            });
+            let output = graph.run(inputs.collect::<TractResult<_>>()?)?;
+            let shape = output[0].shape().to_vec();
+            let output = output[0].clone().into_tensor().cast_to::<f32>()?.into_owned();
+            // SAFETY: the tensor was just cast to this type.
+            let values = unsafe { output.as_slice_unchecked::<f32>() };
+            out.extend(self.vectors(&[text], &shape, values)?);
+        }
+        Ok(out)
+    }
+
+    fn run_onnx(&self, model: &engine::Model, texts: &[&[u32]]) -> Result<Vec<Vec<f32>>> {
+        let length = texts.iter().map(|t| t.len()).max().unwrap_or(0);
+        let (shape, values) = model.run(texts.len(), length, self.inputs(texts, length))?;
+        self.vectors(texts, &shape, &values)
+    }
+
+    /// The tokens, a mask of which are real, and for MiniLM their types, which are all zero.
+    fn inputs(&self, texts: &[&[u32]], length: usize) -> Vec<Vec<i64>> {
+        let fill = |number: fn(&u32) -> i64| -> Vec<i64> {
+            let padded = |t: &&[u32]| {
+                let mut row: Vec<i64> = t.iter().map(number).collect();
+                row.resize(length, 0);
+                row
+            };
+            texts.iter().flat_map(padded).collect()
+        };
+        let all: [fn(&u32) -> i64; 3] = [|i| i64::from(*i), |_| 1, |_| 0];
+        all.into_iter().take(kind_of(self.kind).inputs.len()).map(fill).collect()
+    }
+
+    /// Makes vectors of what the model returned.
+    fn vectors(&self, texts: &[&[u32]], shape: &[usize], values: &[f32]) -> Result<Vec<Vec<f32>>> {
+        let rows = texts.len();
+        ensure!(
+            shape.first() == Some(&rows) && shape.iter().product::<usize>() == values.len(),
+            "the model returned an unexpected shape {shape:?}"
+        );
+        let mut out = Vec::with_capacity(rows);
+        for (text, values) in texts.iter().zip(values.chunks_exact(values.len() / rows)) {
+            let vector = if self.kind == EmbedderKind::Gemma {
+                ensure!(values.len() >= GEMMA_DIMENSION, "the model returned too few numbers");
+                values[..GEMMA_DIMENSION].to_vec()
+            } else {
+                // The average of the token vectors.
+                ensure!(shape.len() == 3, "the model returned an unexpected shape {shape:?}");
+                let mut sum = vec![0f32; shape[2]];
+                for token in values.chunks_exact(shape[2]).take(text.len()) {
+                    sum.iter_mut().zip(token).for_each(|(s, v)| *s += v);
+                }
+                sum
+            };
+            ensure!(vector.iter().all(|x| x.is_finite()), "the model returned invalid numbers");
+            out.push(normalize(vector));
+        }
+        Ok(out)
+    }
+
+    /// Does what is in the queue until it is closed.
+    fn work(&self) {
+        // The CPU does texts one by one, because padding costs more than a batch saves.
+        let (most, tokens) = if self.on_gpu() { (128, GPU_TOKENS) } else { (1, usize::MAX) };
+        loop {
+            let mut taken: Vec<Job> = {
+                let mut queue = self.queue.lock().unwrap();
+                while queue.jobs.is_empty() && !queue.closed {
+                    queue = self.more.wait(queue).unwrap();
+                }
+                if queue.jobs.is_empty() {
+                    return;
+                }
+                let n = queue.jobs.len().min(most);
+                queue.jobs.drain(..n).collect()
+            };
+            // Nobody waits for these any more.
+            taken.retain(|job| !job.reply.is_closed());
+            // Texts of similar length need little padding.
+            taken.sort_by_key(|job| job.tokens.len());
+            while !taken.is_empty() {
+                let mut n = 0;
+                while n < taken.len() && (n == 0 || (n + 1) * taken[n].tokens.len() <= tokens) {
+                    n += 1;
+                }
+                let batch: Vec<Job> = taken.drain(..n).collect();
+                let texts: Vec<&[u32]> = batch.iter().map(|job| job.tokens.as_slice()).collect();
+                let run = std::panic::AssertUnwindSafe(|| self.run(&texts));
+                let done = std::panic::catch_unwind(run)
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("the model stopped working")));
+                match done {
+                    Ok(vectors) => {
+                        for (job, vector) in batch.into_iter().zip(vectors) {
+                            let _ = job.reply.send(Ok(vector));
+                        }
+                    }
+                    Err(e) => {
+                        let why = format!("{e:#}");
+                        for job in batch {
+                            let _ = job.reply.send(Err(anyhow::anyhow!("{why}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Tokens in one batch on a GPU, with padding.
+const GPU_TOKENS: usize = 16_384;
+
+/// A loaded model and its threads, which stop when this is dropped.
+pub struct Running(Arc<Local>);
+
+impl Running {
+    fn start(local: Arc<Local>) -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        for _ in 0..if local.on_gpu() { 1 } else { cores } {
+            let local = local.clone();
+            std::thread::spawn(move || local.work());
+        }
+        Self(local)
+    }
+
+    async fn embed(&self, texts: Vec<String>, first: bool) -> Result<Vec<Vec<f32>>> {
+        let local = self.0.clone();
+        let cut = move || texts.iter().map(|t| local.tokens(t)).collect::<Result<Vec<_>>>();
+        let texts = tokio::task::spawn_blocking(cut).await??;
+        let mut replies = Vec::with_capacity(texts.len());
+        {
+            let mut queue = self.0.queue.lock().unwrap();
+            for tokens in texts {
+                let (reply, receiver) = oneshot::channel();
+                replies.push(receiver);
+                let job = Job { tokens, reply };
+                if first {
+                    queue.jobs.push_front(job);
+                } else {
+                    queue.jobs.push_back(job);
+                }
+            }
+        }
+        self.0.more.notify_all();
+        let mut out = Vec::with_capacity(replies.len());
+        for reply in replies {
+            out.push(reply.await.context("the embedding model stopped")??);
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.queue.lock().unwrap().closed = true;
+        self.0.more.notify_all();
+    }
+}
+
+pub enum Embedder {
+    Local(Running),
+    Http { client: reqwest::Client, url: String, model: String, key: Option<String> },
+    Hash,
 }
 
 fn normalize(mut v: Vec<f32>) -> Vec<f32> {
@@ -239,20 +525,109 @@ fn hashed(text: &str) -> Vec<f32> {
     normalize(v)
 }
 
+/// The folder with a local model's files, which are downloaded if they are missing.
+async fn files(s: &Settings, kind: EmbedderKind) -> Result<PathBuf> {
+    let dir = s.model_dir(kind);
+    match kind {
+        EmbedderKind::Gemma => fetch_gemma(&dir).await,
+        _ => fetch_minilm(&dir).await,
+    }
+    .with_context(|| format!("cannot get the embedding model for {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Runs a local model on the CPU, and on the GPU if there is one, and reports how fast each is and
+/// whether both make the vectors they should. Needs no palace.
+pub async fn check(s: &Settings) -> Result<Value> {
+    let kind = s.embedder.unwrap_or(EmbedderKind::Gemma);
+    ensure!(
+        matches!(kind, EmbedderKind::Gemma | EmbedderKind::Minilm),
+        "only gemma and minilm run in this program"
+    );
+    let dir = files(s, kind).await?;
+    let library = engine::find(s)?;
+    let pieces = project::chunk(include_str!("../README.md"), 800, 100, 50);
+    let texts: Vec<String> = pieces.into_iter().take(40).map(|p| p.text).collect();
+    let mut out = json!({
+        "model": Settings { embedder: Some(kind), ..s.clone() }.embedder_name(),
+        "library": library.as_ref().map(|l| l.path.display().to_string()),
+    });
+    let mut success = true;
+    let mut on_cpu: Vec<Vec<f32>> = Vec::new();
+    for device in [Device::Cpu, Device::Cuda] {
+        if device == Device::Cuda && !library.as_ref().is_some_and(|l| l.cuda) {
+            out["gpu"] = "not tried. Run: rustypalace engine install cuda".into();
+            success &= s.device != Device::Cuda;
+            continue;
+        }
+        let (dir, library) = (dir.clone(), library.clone());
+        let started = Instant::now();
+        let load = move || Local::load(kind, &dir, library.as_ref(), device);
+        let local = match tokio::task::spawn_blocking(load).await? {
+            Ok(local) => local,
+            Err(e) => {
+                out["gpu"] = json!({"works": false, "problem": format!("{e:#}")});
+                success = false;
+                continue;
+            }
+        };
+        let loaded = started.elapsed().as_secs_f64();
+        let embedder = Embedder::Local(Running::start(local));
+        let same = similarity(&embedder.embed_first(REFERENCE.into()).await?, &reference(kind));
+        // The first run on a GPU also prepares it, so it does not count.
+        embedder.embed(texts.clone()).await?;
+        let rounds = if device == Device::Cuda { 10 } else { 1 };
+        let many = std::iter::repeat_n(&texts, rounds).flatten().cloned().collect::<Vec<_>>();
+        let (count, started) = (many.len(), Instant::now());
+        let vectors = embedder.embed(many).await?;
+        let took = started.elapsed().as_secs_f64();
+        let started = Instant::now();
+        embedder.embed_first("What did we decide about the login page?".into()).await?;
+        let query = started.elapsed().as_secs_f64();
+        let mut report = json!({
+            "engine": embedder.engine(), "works": same > 0.999,
+            "similarity_to_reference": round(f64::from(same), 5),
+            "seconds_to_load": round(loaded, 1),
+            "drawers_a_second": round(count as f64 / took, 1),
+            "milliseconds_for_a_query": round(query * 1000.0, 1),
+        });
+        if device == Device::Cpu {
+            on_cpu = vectors;
+        } else {
+            let pairs = vectors.iter().zip(on_cpu.iter().cycle());
+            let worst = pairs.map(|(a, b)| similarity(a, b)).fold(1.0, f32::min);
+            report["lowest_similarity_to_cpu"] = round(f64::from(worst), 5).into();
+            report["works"] = (same > 0.999 && worst > 0.999).into();
+        }
+        success &= report["works"] == true;
+        out[if device == Device::Cpu { "cpu" } else { "gpu" }] = report;
+    }
+    out["success"] = success.into();
+    Ok(out)
+}
+
+fn round(n: f64, places: i32) -> f64 {
+    let by = 10f64.powi(places);
+    (n * by).round() / by
+}
+
 impl Embedder {
     pub async fn load(s: &Settings) -> Result<Self> {
         let kind = s.embedder.unwrap_or(EmbedderKind::Minilm);
         Ok(match kind {
             EmbedderKind::Hash => Self::Hash,
             EmbedderKind::Minilm | EmbedderKind::Gemma => {
-                let dir = s.model_dir(kind);
-                match kind {
-                    EmbedderKind::Gemma => fetch_gemma(&dir).await,
-                    _ => fetch_minilm(&dir).await,
+                let dir = files(s, kind).await?;
+                let (library, device) = (engine::find(s)?, s.device);
+                ensure!(
+                    device != Device::Cuda || library.as_ref().is_some_and(|l| l.cuda),
+                    "there is no ONNX Runtime for GPUs here. Run: rustypalace engine install cuda"
+                );
+                if library.is_none() && kind == EmbedderKind::Gemma {
+                    tracing::info!("`rustypalace engine install` makes EmbeddingGemma faster");
                 }
-                .with_context(|| format!("cannot get the embedding model for {}", dir.display()))?;
-                let load = tokio::task::spawn_blocking(move || Local::load(kind, &dir));
-                Self::Local(Box::new(load.await??))
+                let load = move || Local::load(kind, &dir, library.as_ref(), device);
+                Self::Local(Running::start(tokio::task::spawn_blocking(load).await??))
             }
             EmbedderKind::Http => {
                 let url = s.embed_url.as_deref().context("the http embedder needs --embed-url")?;
@@ -271,36 +646,40 @@ impl Embedder {
     /// Name recorded with the palace, so two models never mix in one table.
     pub fn name(&self) -> &str {
         match self {
-            Self::Local(local) if local.kind == EmbedderKind::Gemma => GEMMA_NAME,
+            Self::Local(running) if running.0.kind == EmbedderKind::Gemma => GEMMA_NAME,
             Self::Local(_) => MINILM_NAME,
             Self::Http { model, .. } => model,
             Self::Hash => HASH_NAME,
         }
     }
 
-    pub async fn embed(self: &Arc<Self>, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-        match &**self {
+    /// What runs a local model, in words.
+    pub fn engine(&self) -> &'static str {
+        match self {
+            Self::Local(running) => match &running.0.engine {
+                Engine::BuiltIn(_) => "the built-in engine on the CPU",
+                Engine::Onnx { gpu: false, .. } => "ONNX Runtime on the CPU",
+                Engine::Onnx { gpu: true, .. } => "ONNX Runtime on the GPU, with CUDA",
+            },
+            Self::Http { .. } => "a server",
+            Self::Hash => "none",
+        }
+    }
+
+    pub async fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+        self.embed_in_turn(texts, false).await
+    }
+
+    /// Embeds what somebody waits for ahead of what is being mined.
+    pub async fn embed_first(&self, text: String) -> Result<Vec<f32>> {
+        let vector = self.embed_in_turn(vec![text], true).await?.pop();
+        vector.context("the embedder returned nothing")
+    }
+
+    async fn embed_in_turn(&self, texts: Vec<String>, first: bool) -> Result<Vec<Vec<f32>>> {
+        match self {
             Self::Hash => Ok(texts.iter().map(|t| hashed(t)).collect()),
-            Self::Local(_) => {
-                let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-                let size = texts.len().div_ceil(workers).max(1);
-                let jobs: Vec<_> = texts
-                    .chunks(size)
-                    .map(|part| {
-                        let (this, part) = (Arc::clone(self), part.to_vec());
-                        tokio::task::spawn_blocking(move || {
-                            let Self::Local(local) = &*this else { unreachable!() };
-                            part.iter().map(|t| local.embed(t)).collect::<Result<_>>()
-                        })
-                    })
-                    .collect();
-                let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
-                for job in jobs {
-                    let part: Vec<Vec<f32>> = job.await??;
-                    out.extend(part);
-                }
-                Ok(out)
-            }
+            Self::Local(running) => running.embed(texts, first).await,
             Self::Http { model, .. } => {
                 let mut out = Vec::with_capacity(texts.len());
                 for batch in texts.chunks(64) {
@@ -362,10 +741,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reference_vectors_are_whole() {
+        for kind in [EmbedderKind::Minilm, EmbedderKind::Gemma] {
+            let vector = reference(kind);
+            assert_eq!(vector.len(), 384);
+            assert!((similarity(&vector, &vector) - 1.0).abs() < 1e-5);
+        }
+        assert!(
+            similarity(&reference(EmbedderKind::Minilm), &reference(EmbedderKind::Gemma)) < 0.5
+        );
+    }
+
+    #[test]
     fn responses_are_put_back_in_order() {
         let body = json!({"data": [
             {"index": 1, "embedding": [2.0]}, {"index": 0, "embedding": [1.0]}]});
         assert_eq!(parse_response(&body, 2).unwrap(), [[1.0], [2.0]]);
         assert!(parse_response(&body, 3).is_err());
+    }
+
+    /// Needs the MiniLM model and ONNX Runtime, which `rustypalace engine install` and
+    /// `rustypalace --embedder minilm engine check` download.
+    #[tokio::test]
+    #[ignore = "needs a model and ONNX Runtime"]
+    async fn batches_and_fallbacks_make_the_same_vectors() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            settings: Settings,
+        }
+        let settings = <Cli as clap::Parser>::parse_from(["test"]).settings;
+        let kind = EmbedderKind::Minilm;
+        let dir = settings.model_dir(kind);
+        let library = engine::find(&settings).unwrap().unwrap();
+        let mut local = Local::load(kind, &dir, Some(&library), Device::Cpu).unwrap();
+        let texts = ["One.", REFERENCE, "A longer text that says something else entirely, twice."];
+        let tokens: Vec<_> = texts.iter().map(|t| local.tokens(t).unwrap()).collect();
+        let tokens: Vec<&[u32]> = tokens.iter().map(Vec::as_slice).collect();
+        let alone: Vec<_> = tokens.iter().map(|t| local.run(&[t]).unwrap().remove(0)).collect();
+        let same = |vectors: Vec<Vec<f32>>| {
+            assert_eq!(vectors.len(), alone.len());
+            assert!(vectors.iter().zip(&alone).all(|(a, b)| similarity(a, b) > 0.99999));
+        };
+        same(local.run(&tokens).unwrap());
+        assert!(similarity(&alone[1], &reference(kind)) > 0.99999);
+
+        // Stands in for a GPU that runs out of memory: every run fails.
+        let graph = Graph::File(dir.join("model.onnx"));
+        let broken = engine::Model::load(&library, &graph, &["input_ids"], "none", false).unwrap();
+        let spare = Spare { dir, library, model: OnceLock::new() };
+        Arc::get_mut(&mut local).unwrap().engine =
+            Engine::Onnx { model: broken.into(), gpu: true, spare: Some(spare) };
+        same(local.run(&tokens).unwrap());
+
+        // The same through the queue, in the order that was asked for.
+        let embedder = Embedder::Local(Running::start(local));
+        same(embedder.embed(texts.map(str::to_owned).to_vec()).await.unwrap());
     }
 }

@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 
 use crate::graph;
@@ -337,6 +338,17 @@ impl Shared {
     }
 }
 
+/// How many files are read, embedded and stored side by side.
+const FILES_AT_ONCE: usize = 8;
+
+/// What became of one file.
+enum Outcome {
+    Unchanged,
+    Skipped(String),
+    Failed(String),
+    Filed { wing: String, count: usize, rooms: Vec<(String, usize)> },
+}
+
 /// Mines a folder, or one transcript. Files that did not change are left alone.
 pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
     if o.mode == Mode::Media {
@@ -420,13 +432,17 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
     };
     let mined = Mined::read(store, &sources, owner, extract).await?;
     let sticky = o.keep_wing || o.wing.as_deref().is_none_or(|w| w.trim().is_empty());
-    for (path, name) in files.iter().zip(&sources) {
-        if o.limit > 0 && report.files >= o.limit {
-            break;
-        }
+    // Files are read and filed side by side, so that the model gets text of several at once. With
+    // a limit they go one by one, because only filed ones count.
+    let connections = settings.pool_max.saturating_sub(1).max(1);
+    let width = if o.limit > 0 { 1 } else { FILES_AT_ONCE.min(connections) };
+    let (default_wing, o, mined, shared) = (&wing, &o, &mined, &shared);
+    let (files, sources) = (&files, &sources);
+    let done = (0..files.len()).map(|i| async move {
+        let (path, name) = (&files[i], &sources[i]);
         // A transcript that is already filed, or was moved, stays in its wing.
         let filed = mined.wing(name).filter(|_| sticky && mode == Mode::Convos);
-        let wing = filed.unwrap_or(&wing).to_owned();
+        let wing = filed.unwrap_or(default_wing).to_owned();
         let same = match std::fs::metadata(path) {
             Ok(m) if mode == Mode::Convos => {
                 mined.has_fingerprint(name, &wing, &source::fingerprint(&m))
@@ -435,8 +451,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
             Err(_) => false,
         };
         if same {
-            report.unchanged += 1;
-            continue;
+            return Ok(Outcome::Unchanged);
         }
         let task = (shared.clone(), path.clone(), name.clone(), wing.clone());
         let ready = tokio::task::spawn_blocking(move || {
@@ -449,43 +464,51 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
         .await?;
         let ready = match ready {
             Ok(ready) => ready,
-            Err(e) => {
-                report.skipped.push(format!("{name}: {e:#}"));
-                continue;
-            }
+            Err(e) => return Ok(Outcome::Skipped(format!("{name}: {e:#}"))),
         };
         if ready.rows.is_empty() && ready.completion.is_none() {
-            report.skipped.push(format!("{name}: holds no text"));
-            continue;
+            return Ok(Outcome::Skipped(format!("{name}: holds no text")));
         }
         let count = ready.rows.len();
         let problem = ready.problem.as_ref().map(|e| format!("{e:#}"));
         let rooms = project::tally(ready.rows.iter().filter_map(|r| r.metadata["room"].as_str()));
         let rooms: Vec<_> = rooms.into_iter().map(|(r, n)| (r.to_owned(), n)).collect();
         if !o.dry_run
-            && let Err(e) = store_file(palace, &shared, name, &wing, owner, extract, ready).await
+            && let Err(e) = store_file(palace, shared, name, &wing, owner, extract, ready).await
         {
             // A broken file must not stop the others, but a broken database should.
             store
                 .count(&Query::default())
                 .await
                 .with_context(|| format!("filing {name}: {e:#}"))?;
-            report.failed += 1;
-            report.skipped.push(format!("{name}: {e:#}"));
-            continue;
+            return Ok(Outcome::Failed(format!("{name}: {e:#}")));
         }
         if count == 0 {
             let empty =
                 if mode == Mode::Convos { "no conversation found" } else { "holds no text" };
             let why = problem.unwrap_or_else(|| empty.into());
-            report.skipped.push(format!("{name}: {why}"));
-            continue;
+            return Ok(Outcome::Skipped(format!("{name}: {why}")));
         }
-        report.files += 1;
-        report.drawers += count;
-        *report.wings.entry(wing).or_default() += count;
-        for (room, n) in rooms {
-            *report.rooms.entry(room).or_default() += n;
+        anyhow::Ok(Outcome::Filed { wing, count, rooms })
+    });
+    let mut done = std::pin::pin!(futures_util::stream::iter(done).buffered(width));
+    while o.limit == 0 || report.files < o.limit {
+        let Some(outcome) = done.next().await else { break };
+        match outcome? {
+            Outcome::Unchanged => report.unchanged += 1,
+            Outcome::Skipped(why) => report.skipped.push(why),
+            Outcome::Failed(why) => {
+                report.failed += 1;
+                report.skipped.push(why);
+            }
+            Outcome::Filed { wing, count, rooms } => {
+                report.files += 1;
+                report.drawers += count;
+                *report.wings.entry(wing).or_default() += count;
+                for (room, n) in rooms {
+                    *report.rooms.entry(room).or_default() += n;
+                }
+            }
         }
     }
 

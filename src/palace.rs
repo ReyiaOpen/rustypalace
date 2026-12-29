@@ -232,8 +232,7 @@ impl Palace {
 
     pub(crate) async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
         let embedder = self.embedder().await?;
-        let vector = embedder.embed(vec![text.to_owned()]).await?.pop();
-        let vector = vector.context("the embedder returned nothing")?;
+        let vector = embedder.embed_first(text.to_owned()).await?;
         self.store.check_model(embedder.name(), vector.len(), false).await?;
         Ok(vector)
     }

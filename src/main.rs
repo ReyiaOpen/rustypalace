@@ -8,6 +8,8 @@ use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
 use rustypalace::config::{EmbedderKind, IndexKind, Precision, Settings};
 use rustypalace::create::Creation;
+use rustypalace::embed;
+use rustypalace::engine::{self, Build};
 use rustypalace::graph;
 use rustypalace::hooks;
 use rustypalace::http::{self, HttpOptions};
@@ -279,9 +281,24 @@ enum Command {
     /// Save conversations automatically from AI clients.
     #[command(subcommand)]
     Hook(HookCommand),
+    /// Install and test ONNX Runtime, which runs the local models faster, also on a GPU.
+    #[command(subcommand)]
+    Engine(EngineCommand),
     /// Inspect PostgreSQL and manage indexes.
     #[command(subcommand)]
     Pg(PgCommand),
+}
+
+#[derive(Subcommand)]
+enum EngineCommand {
+    /// Download ONNX Runtime, and for a GPU also NVIDIA's libraries. They are used from then on.
+    Install {
+        #[arg(value_enum, default_value = "cpu")]
+        build: Build,
+    },
+    /// Run a local model on the CPU, and on the GPU if there is one, and compare speed and
+    /// vectors. Tests EmbeddingGemma unless --embedder minilm is given. Needs no database.
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -492,13 +509,29 @@ async fn start() -> Result<()> {
     let cli = Cli::parse();
     // Standard output carries MCP messages, so logs go to standard error.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "warn,rustypalace=info,tract_onnx=error".into());
+        .unwrap_or_else(|_| "warn,rustypalace=info,tract_onnx=error,ort=error".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 
     // Splitting only touches files, so it works without a database.
     if let Command::Split { source, output, min_sessions, dry_run } = cli.command {
         let options = split::Options { source, output, min_sessions, dry_run };
         show(&split::split(&options, &cli.settings.state_dir())?);
+        return Ok(());
+    }
+
+    if let Command::Engine(command) = &cli.command {
+        match command {
+            EngineCommand::Install { build } => {
+                println!("Installed in {}", engine::install(*build).await?.display());
+            }
+            EngineCommand::Check => {
+                let done = embed::check(&cli.settings).await?;
+                show(&done);
+                if done["success"] != true {
+                    bail!("the model does not work everywhere it should");
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -623,7 +656,7 @@ async fn start() -> Result<()> {
                 bail!("some closets were not rewritten");
             }
         }
-        Command::Split { .. } | Command::Hook(_) => {
+        Command::Split { .. } | Command::Hook(_) | Command::Engine(_) => {
             unreachable!("handled before the palace is opened")
         }
         Command::WakeUp { wing } => println!("{}", palace.wake_up(wing.as_deref()).await?),

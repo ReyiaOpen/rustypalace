@@ -3,6 +3,7 @@
 pub mod config;
 pub mod create;
 pub mod embed;
+pub mod engine;
 pub mod filter;
 pub mod graph;
 pub mod hooks;

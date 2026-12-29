@@ -24,3 +24,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # Runs a real model in ONNX Runtime. The machines have no GPU.
+      - run: cargo run --locked -- engine install
+      - run: cargo run --locked -- --embedder minilm engine check
+      - run: cargo test --locked --lib embed::tests -- --ignored

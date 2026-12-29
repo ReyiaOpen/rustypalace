@@ -9,7 +9,7 @@ Search combines vector similarity with word matching. It is one program, with no
 
 ## Quick start
 
-You need PostgreSQL with [pgvector](https://github.com/pgvector/pgvector), and Rust 1.91 or later.
+You need PostgreSQL with [pgvector](https://github.com/pgvector/pgvector), and Rust 1.92 or later.
 
 ```sh
 docker compose up -d                  # or use your own server
@@ -40,12 +40,51 @@ rustypalace init --palace ~/.mempalace/notes --embedder gemma
 | `--embedder` | Model |
 | --- | --- |
 | `minilm` | all-MiniLM-L6-v2, run locally. Small (80 MB), fast, and trained on English. The default, as in Python MemPalace. |
-| `gemma` | EmbeddingGemma 300M, run locally on the CPU. Knows more than 100 languages (330 MB). Much slower: 172 drawers took 84 seconds on 4 cores. Use of the model falls under the [Gemma terms](https://ai.google.dev/gemma/terms). |
+| `gemma` | EmbeddingGemma 300M, run locally. Knows more than 100 languages (330 MB). About eight times slower than MiniLM on a CPU, so see the next section. Use of the model falls under the [Gemma terms](https://ai.google.dev/gemma/terms). |
 | `http` | Any OpenAI-compatible endpoint, such as Ollama, named by `--embed-url` and `--embed-model`. The key (`RUSTYPALACE_EMBED_KEY`) is not saved. |
 | `hash` | No model. Finds shared words, not shared meaning. |
 
 Vectors of two models cannot be compared, so a palace refuses any other model once it holds
 something. To change the model, create another palace and mine again.
+
+## Make the local models faster
+
+MiniLM and EmbeddingGemma run without anything else, but they run two to three times as fast in ONNX
+Runtime. This downloads Microsoft's build (28 MB), and every command uses it from then on:
+
+```sh
+rustypalace engine install
+```
+
+| 4 CPU cores | Built-in engine | ONNX Runtime |
+| --- | --- | --- |
+| MiniLM | 33 drawers a second | 82 |
+| EmbeddingGemma | 5 drawers a second | 10 |
+
+Both engines make the same vectors, so you can switch at any time and still share a palace with
+Python MemPalace.
+
+**On an NVIDIA GPU** (Linux, or WSL 2 on Windows):
+
+```sh
+nvidia-smi                          # shows the driver version
+rustypalace engine install cuda     # driver 580 or later, and a GTX 16, RTX 20 or later GPU
+rustypalace engine install cuda12   # or this: driver 525 or later, and a GTX 10 or later GPU
+rustypalace engine check            # runs EmbeddingGemma on the CPU and the GPU, and compares them
+```
+
+You need the driver but not the CUDA toolkit: NVIDIA's libraries are part of the download, 1.3 GB for
+`cuda` and 2 GB for `cuda12`, which is only there for x86-64. `engine check` needs no database. It
+prints the speed of each, how similar their vectors are, and what is wrong if the GPU cannot be used.
+
+- Without `--device`, the GPU is used if it works, and the CPU otherwise, with a warning.
+  `--device cuda` fails instead, and `--device cpu` leaves the GPU alone.
+- Before a GPU is used it has to turn a known text into the right vector. Text it has no memory for is
+  done in smaller parts, and at last on the CPU.
+- The packages come from PyPI, where Microsoft and NVIDIA publish them, and each is checked against a
+  hash in this program. `--onnxruntime PATH` uses a library of your own.
+- The CUDA builds have not run on a real GPU yet. They were tested up to the point where they ask the
+  driver for one.
 
 ## What it reads
 

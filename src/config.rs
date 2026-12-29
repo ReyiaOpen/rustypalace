@@ -66,6 +66,16 @@ pub enum EmbedderKind {
     Hash,
 }
 
+/// What runs a local model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Device {
+    /// An NVIDIA GPU if ONNX Runtime can use one, and the CPU otherwise.
+    Auto,
+    Cpu,
+    /// Fail if the GPU cannot be used.
+    Cuda,
+}
+
 #[derive(Clone, Debug, Args)]
 pub struct Settings {
     /// PostgreSQL connection string.
@@ -145,6 +155,12 @@ pub struct Settings {
     /// Directory that holds the local model files.
     #[arg(long, global = true, env = "RUSTYPALACE_MODEL_DIR")]
     pub model_dir: Option<PathBuf>,
+    /// What runs the local models. A GPU needs `rustypalace engine install cuda`.
+    #[arg(long, global = true, env = "RUSTYPALACE_DEVICE", value_enum, default_value = "auto")]
+    pub device: Device,
+    /// Your own ONNX Runtime library, or the folder it is in.
+    #[arg(long, global = true, env = "RUSTYPALACE_ONNXRUNTIME")]
+    pub onnxruntime: Option<PathBuf>,
     /// File with the key of an encrypted palace. RUSTYPALACE_PALACE_KEY can hold the key itself.
     #[arg(long, global = true, env = "RUSTYPALACE_PALACE_KEY_FILE")]
     pub palace_key_file: Option<PathBuf>,
