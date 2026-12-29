@@ -124,19 +124,19 @@ fn metadata(value: &Map<String, Value>) -> Result<Value> {
     Ok(value)
 }
 
-fn event(row: &Row) -> Value {
+fn event(store: &Store, row: &Row) -> Result<Value> {
     let text = |name: &str| row.get::<_, Option<String>>(name);
-    json!({
+    Ok(json!({
         "seq": row.get::<_, i64>("seq"), "id": text("id"), "type": text("type"),
         "stream": text("stream"), "room": text("room"), "topic": text("topic"),
         "from_agent": text("from_agent"), "to_agent": text("to_agent"),
         "correlation_id": text("correlation_id"), "branch": text("branch"),
-        "base_commit": text("base_commit"), "status": text("status"), "body": text("body"),
-        "created_at": text("created_at"), "metadata": row.get::<_, Value>("metadata"),
+        "base_commit": text("base_commit"), "status": text("status"), "body": store.reveal(row.get("body"))?,
+        "created_at": text("created_at"), "metadata": store.reveal_value(row.get("metadata"))?,
         "artifact_ids": row.get::<_, Vec<String>>("artifact_ids"),
         "origin_replica": text("origin_replica"), "origin_seq": row.get::<_, Option<i64>>("origin_seq"),
         "hlc": text("hlc"),
-    })
+    }))
 }
 
 pub struct Logstream<'a> {
@@ -153,7 +153,8 @@ impl<'a> Logstream<'a> {
         let kind = event_type(&e.kind)?;
         let status = status(&e.status)?;
         payload(&e.body, MAX_BODY, "body")?;
-        let meta = metadata(&e.metadata)?;
+        let meta = self.store.hide_value(&metadata(&e.metadata)?)?;
+        let hidden = self.store.hide(&e.body)?;
         let mut artifacts: Vec<String> = Vec::new();
         for id in &e.artifact_ids {
             if !artifacts.contains(id) {
@@ -195,7 +196,7 @@ impl<'a> Logstream<'a> {
                     &optional(&e.branch, "branch")?,
                     &optional(&e.base_commit, "base_commit")?,
                     &status,
-                    &e.body,
+                    &hidden,
                     &meta,
                     &artifacts,
                     &now_z(),
@@ -207,7 +208,7 @@ impl<'a> Logstream<'a> {
         // PostgreSQL delivers this when the transaction commits.
         tx.execute("SELECT pg_notify($1, '')", &[&CHANNEL]).await?;
         tx.commit().await?;
-        Ok(event(&row))
+        event(self.store, &row)
     }
 
     pub async fn list(&self, f: &EventFilter) -> Result<Vec<Value>> {
@@ -245,7 +246,7 @@ impl<'a> Logstream<'a> {
         }
         let order = if f.newest_first { "DESC" } else { "ASC" };
         sql += &format!(" ORDER BY seq {order} LIMIT {}", p.push(f.limit.clamp(1, 500)));
-        Ok(conn.query(&sql, &p.refs()).await?.iter().map(event).collect())
+        conn.query(&sql, &p.refs()).await?.iter().map(|r| event(self.store, r)).collect()
     }
 
     /// Waits for a matching event. Wakes on PostgreSQL notifications, and also checks every two
@@ -325,12 +326,12 @@ impl<'a> Logstream<'a> {
                     &self.store.palace_key,
                     &id,
                     &kind,
-                    &digest,
+                    &self.store.hide(&digest)?,
                     &size,
-                    &content,
+                    &self.store.hide(content)?,
                     &by,
                     &at,
-                    &metadata(meta)?,
+                    &self.store.hide_value(&metadata(meta)?)?,
                     &replica,
                 ],
             )
@@ -355,18 +356,19 @@ impl<'a> Logstream<'a> {
     pub async fn get_artifact(&self, id: &str) -> Result<Option<Value>> {
         let sql = "SELECT * FROM rustypalace.artifacts WHERE palace = $1 AND id = $2";
         let row = self.store.conn().await?.query_opt(sql, &[&self.store.palace_key, &id]).await?;
-        Ok(row.map(|r| {
-            json!({
+        row.map(|r| {
+            Ok(json!({
                 "id": id, "kind": r.get::<_, String>("kind"),
-                "sha256": r.get::<_, String>("sha256"),
+                "sha256": self.store.reveal(r.get("sha256"))?,
                 "size_bytes": r.get::<_, i64>("size_bytes"),
-                "content": r.get::<_, String>("content"),
+                "content": self.store.reveal(r.get("content"))?,
                 "created_by": r.get::<_, String>("created_by"),
                 "created_at": r.get::<_, String>("created_at"),
-                "metadata": r.get::<_, Value>("metadata"),
+                "metadata": self.store.reveal_value(r.get("metadata"))?,
                 "origin_replica": r.get::<_, Option<String>>("origin_replica"),
-            })
-        }))
+            }))
+        })
+        .transpose()
     }
 
     // ------------------------------------------------------------ several machines
@@ -443,7 +445,7 @@ impl<'a> Logstream<'a> {
         let (origin, limit) = (routing(origin, "origin")?, limit.min(500));
         let conn = self.store.conn().await?;
         let rows = conn.query(sql, &[&self.store.palace_key, &origin, &after, &limit]).await?;
-        Ok(rows.iter().map(event).collect())
+        rows.iter().map(|r| event(self.store, r)).collect()
     }
 
     pub async fn has_artifact(&self, id: &str) -> Result<bool> {
@@ -516,8 +518,8 @@ impl<'a> Logstream<'a> {
                     &maybe("branch")?,
                     &maybe("base_commit")?,
                     &status,
-                    &body,
-                    &metadata(&meta)?,
+                    &self.store.hide(&body)?,
+                    &self.store.hide_value(&metadata(&meta)?)?,
                     &artifacts,
                     &needed("created_at")?,
                     &origin,
@@ -555,12 +557,12 @@ impl<'a> Logstream<'a> {
                     &self.store.palace_key,
                     &id,
                     &kind,
-                    &digest,
+                    &self.store.hide(&digest)?,
                     &(content.len() as i64),
-                    &content,
+                    &self.store.hide(content)?,
                     &routing(text("created_by"), "created_by")?,
                     &routing(text("created_at"), "created_at")?,
-                    &metadata(&meta)?,
+                    &self.store.hide_value(&metadata(&meta)?)?,
                     &optional(&origin, "origin_replica")?,
                 ],
             )

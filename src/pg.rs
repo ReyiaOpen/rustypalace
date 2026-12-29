@@ -96,6 +96,18 @@ pub fn pool(settings: &Settings, palace_key: &str) -> Result<Pool> {
         .build()?)
 }
 
+/// Opens one connection to a database that may not be the palace's own.
+pub async fn connect(dsn: &str, settings: &Settings) -> Result<tokio_postgres::Client> {
+    let connected = parse_dsn(dsn)?.connect(tls(settings)?).await;
+    let (client, connection) = connected.context("cannot connect to the database to read")?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::debug!(%error, "the connection to the database that is read ended");
+        }
+    });
+    Ok(client)
+}
+
 /// Wakes `notify` whenever any client appends an event. Reconnects until `notify` is dropped.
 pub fn listen(settings: Settings, notify: Arc<Notify>) {
     let weak = Arc::downgrade(&notify);

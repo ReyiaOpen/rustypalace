@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
+use serde::{Deserialize, Serialize};
 
 /// How palaces map to PostgreSQL tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -50,10 +51,15 @@ pub enum Fusion {
     Rrf,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EmbedderKind {
     /// all-MiniLM-L6-v2 run locally, the model Python MemPalace uses by default.
     Minilm,
+    /// EmbeddingGemma 300M run locally. Knows more than 100 languages, and is about ten times
+    /// slower than MiniLM on a CPU.
+    #[value(alias = "embeddinggemma")]
+    Gemma,
     /// Any OpenAI-compatible `/embeddings` endpoint, such as Ollama.
     Http,
     /// Hashed bag of words. Needs no model, and finds shared words, not shared meaning.
@@ -125,8 +131,10 @@ pub struct Settings {
     )]
     pub fusion: Fusion,
 
-    #[arg(long, global = true, env = "RUSTYPALACE_EMBEDDER", value_enum, default_value = "minilm")]
-    pub embedder: EmbedderKind,
+    /// The model that turns text into vectors. `init` records it with a new palace, and later
+    /// commands use the recorded one. A palace without a record uses minilm.
+    #[arg(long, global = true, env = "RUSTYPALACE_EMBEDDER", value_enum)]
+    pub embedder: Option<EmbedderKind>,
     /// Base URL for the `http` embedder, such as http://localhost:11434/v1.
     #[arg(long, global = true, env = "RUSTYPALACE_EMBED_URL")]
     pub embed_url: Option<String>,
@@ -137,6 +145,9 @@ pub struct Settings {
     /// Directory that holds the local model files.
     #[arg(long, global = true, env = "RUSTYPALACE_MODEL_DIR")]
     pub model_dir: Option<PathBuf>,
+    /// File with the key of an encrypted palace. RUSTYPALACE_PALACE_KEY can hold the key itself.
+    #[arg(long, global = true, env = "RUSTYPALACE_PALACE_KEY_FILE")]
+    pub palace_key_file: Option<PathBuf>,
 
     /// Drawer size in characters.
     #[arg(long, global = true, env = "MEMPALACE_CHUNK_SIZE", default_value_t = 800,
@@ -214,9 +225,10 @@ impl Settings {
 
     /// The model that makes the vectors, in the words of the settings.
     pub fn embedder_name(&self) -> String {
-        match self.embedder {
+        match self.embedder.unwrap_or(EmbedderKind::Minilm) {
             EmbedderKind::Http => self.embed_model.clone().unwrap_or_else(|| "http".into()),
             EmbedderKind::Minilm => "minilm".into(),
+            EmbedderKind::Gemma => "embeddinggemma".into(),
             EmbedderKind::Hash => "hash".into(),
         }
     }
@@ -226,9 +238,13 @@ impl Settings {
         self.state_dir.clone().unwrap_or_else(home)
     }
 
-    pub fn model_dir(&self) -> PathBuf {
-        self.model_dir.clone().unwrap_or_else(|| {
-            dirs::cache_dir().unwrap_or_default().join("rustypalace").join("all-MiniLM-L6-v2")
-        })
+    pub fn model_dir(&self, kind: EmbedderKind) -> PathBuf {
+        let name = match kind {
+            EmbedderKind::Gemma => "embeddinggemma-300m",
+            _ => "all-MiniLM-L6-v2",
+        };
+        self.model_dir
+            .clone()
+            .unwrap_or_else(|| dirs::cache_dir().unwrap_or_default().join("rustypalace").join(name))
     }
 }

@@ -408,11 +408,11 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         spec(
             "mempalace_mine",
             Write,
-            "File a folder of code and notes, chat transcripts, or office documents. Unchanged files are skipped.",
+            "File a folder of code and notes, chat transcripts, office documents, or the rows of a saved database query. What did not change is skipped.",
             &["source"],
             json!({
-                "source": text("Folder to read, or one transcript in convos mode"),
-                "mode": choice("projects for code and notes (default), convos for chat transcripts, extract for PDF, Word, PowerPoint, Excel, RTF and EPUB files, media for images, audio and video", &["projects", "convos", "extract", "media"]),
+                "source": text("Folder to read, one transcript in convos mode, or the name of a query that the user saved in query mode"),
+                "mode": choice("projects for code and notes (default), convos for chat transcripts, extract for PDF, Word, PowerPoint, Excel, RTF and EPUB files, media for images, audio and video, query for a saved database query", &["projects", "convos", "extract", "media", "query"]),
                 "extract": choice("In convos mode: one drawer per exchange (default), or general for decisions, preferences, milestones, problems and emotions", &["exchange", "general"]),
                 "wing": text("Wing to file in (default: the folder's name)"),
                 "agent": text("Name recorded on each drawer"),

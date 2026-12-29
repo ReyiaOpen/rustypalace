@@ -1,7 +1,7 @@
 //! Drawer storage on PostgreSQL and pgvector.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -13,7 +13,9 @@ use tokio_postgres::Row;
 
 use crate::config::{IndexKind, Layout, Lexical, Precision, Settings};
 use crate::filter::{Params, to_sql};
+use crate::memory::{self, Entry, Memory};
 use crate::pg::{self, quote_ident, quote_literal};
+use crate::seal::Seal;
 use crate::text::{self, sha256_hex};
 
 /// The advisory-lock class Python MemPalace uses for index builds ("MEMP").
@@ -136,6 +138,10 @@ pub struct Store {
     pub settings: Settings,
     /// Identifies the palace in the `rustypalace` side tables.
     pub palace_key: String,
+    /// Encrypts what is stored, when the palace was created that way.
+    pub seal: Option<Arc<Seal>>,
+    /// The drawers of an encrypted collection, decrypted for search.
+    memory: tokio::sync::RwLock<Memory>,
     /// Quoted table name, with its schema where the layout has one.
     table: String,
     schema: Option<String>,
@@ -148,6 +154,17 @@ pub struct Store {
     dimension: Mutex<Option<usize>>,
     indexes: Mutex<Option<Cached<Vec<VectorIndex>>>>,
     version: Mutex<Option<(u32, u32)>>,
+}
+
+type Opened = Result<Result<Vec<(String, Entry)>>, tokio::task::JoinError>;
+
+/// Decrypts what search needs of one row.
+fn open_entry(seal: &Seal, row: &Row) -> Result<(String, Entry)> {
+    let metadata: Value = row.get(3);
+    let memory = metadata["ingest_mode"] != "registry" && metadata["is_sentinel"] != true;
+    let (document, _) = text::decode_record(seal.reveal(row.get(2))?, metadata);
+    let vector = row.get::<_, Option<&[u8]>>(4).map(|v| seal.reveal_vector(v)).transpose()?;
+    Ok((row.get(0), Entry::new(row.get(1), vector, &document, memory)))
 }
 
 // ---------------------------------------------------------------- names
@@ -231,6 +248,7 @@ const SIDE_TABLES: &[&str] = &[
     "embedders",
     "revisions",
     "settings",
+    "versions",
     "entities",
     "triples",
     "tunnels",
@@ -251,6 +269,10 @@ CREATE TABLE IF NOT EXISTS rustypalace.revisions (
 CREATE INDEX IF NOT EXISTS revisions_drawer ON rustypalace.revisions (palace, collection, drawer_id);
 CREATE TABLE IF NOT EXISTS rustypalace.settings (
     palace text NOT NULL, key text NOT NULL, value jsonb NOT NULL, PRIMARY KEY (palace, key));
+-- Counts the writes to an encrypted collection, so that programs that hold it in memory notice.
+CREATE TABLE IF NOT EXISTS rustypalace.versions (
+    palace text NOT NULL, collection text NOT NULL, version bigint NOT NULL,
+    PRIMARY KEY (palace, collection));
 CREATE TABLE IF NOT EXISTS rustypalace.entities (
     palace text NOT NULL, id text NOT NULL, name text NOT NULL, type text NOT NULL DEFAULT 'unknown',
     properties jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now(),
@@ -312,6 +334,7 @@ CREATE TABLE IF NOT EXISTS rustypalace.records (
     palace text NOT NULL, collection text NOT NULL, id text NOT NULL,
     document text NOT NULL DEFAULT '', metadata jsonb NOT NULL DEFAULT '{}',
     embedding vector, updated_at timestamptz, PRIMARY KEY (palace, collection, id));
+ALTER TABLE rustypalace.records ADD COLUMN IF NOT EXISTS sealed_embedding bytea;
 CREATE INDEX IF NOT EXISTS records_metadata ON rustypalace.records USING gin (metadata jsonb_path_ops);
 "#;
 
@@ -352,6 +375,8 @@ impl Store {
             pool,
             settings,
             palace_key: key,
+            seal: None,
+            memory: Default::default(),
             table,
             schema,
             holds_drawers: true,
@@ -367,7 +392,7 @@ impl Store {
     pub fn sibling(&self, collection: &str) -> Self {
         let settings = Settings { collection: collection.to_owned(), ..self.settings.clone() };
         let store = Self::with_pool(settings, self.palace_key.clone(), self.pool.clone());
-        Self { holds_drawers: false, ..store }
+        Self { holds_drawers: false, seal: self.seal.clone(), ..store }
     }
 
     pub async fn conn(&self) -> Result<Object> {
@@ -471,7 +496,13 @@ impl Store {
             return Ok(None);
         }
         let conn = self.conn().await?;
-        let found: Option<i32> = if self.settings.layout == Layout::Shared {
+        let found: Option<i32> = if self.settings.layout == Layout::Shared && self.seal.is_some() {
+            // The vectors are encrypted, but the first one's size was written down.
+            let sql = "SELECT dimension FROM rustypalace.embedders
+                       WHERE palace = $1 AND collection = $2";
+            let row = conn.query_opt(sql, &[&self.palace_key, &self.settings.collection]).await?;
+            row.map(|r| r.get(0))
+        } else if self.settings.layout == Layout::Shared {
             let sql = format!(
                 "SELECT vector_dims(embedding) FROM {} WHERE {} AND embedding IS NOT NULL LIMIT 1",
                 self.table, self.scope
@@ -538,9 +569,10 @@ impl Store {
         tx.batch_execute(&format!(
             "CREATE TABLE IF NOT EXISTS {table} (id text PRIMARY KEY,
                  document text NOT NULL DEFAULT '', metadata jsonb NOT NULL DEFAULT '{{}}',
-                 embedding vector({dimension}), updated_at timestamptz);
+                 embedding vector({dimension}), updated_at timestamptz{sealed});
              CREATE INDEX IF NOT EXISTS {index} ON {table} USING gin (metadata jsonb_path_ops);",
-            table = self.table
+            table = self.table,
+            sealed = if self.seal.is_some() { ", sealed_embedding bytea" } else { "" },
         ))
         .await?;
         tx.commit().await?;
@@ -577,16 +609,20 @@ impl Store {
             }
             last.insert(&row.id, i);
         }
-        let (mut ids, mut docs, mut metas, mut vecs) = (vec![], vec![], vec![], vec![]);
+        let (mut ids, mut docs, mut metas) = (vec![], vec![], vec![]);
+        let (mut vecs, mut sealed): (Vec<Vector>, Vec<Vec<u8>>) = (vec![], vec![]);
         for (i, (row, vector)) in rows.iter().zip(vectors).enumerate() {
             if last[row.id.as_str()] != i {
                 continue;
             }
-            let (doc, meta) = text::encode_record(&row.document, &row.metadata)?;
+            let (doc, meta) = self.encode(&row.document, &row.metadata)?;
             ids.push(row.id.clone());
             docs.push(doc);
             metas.push(meta);
-            vecs.push(Vector::from(vector));
+            match &self.seal {
+                Some(seal) => sealed.push(seal.close_vector(&vector)?),
+                None => vecs.push(Vector::from(vector)),
+            }
         }
         let mut conn = self.conn().await?;
         let tx = conn.transaction().await?;
@@ -602,7 +638,7 @@ impl Store {
             let (mut ids, mut metas) = (vec![], vec![]);
             for (id, meta) in &change.restamp {
                 ids.push(id);
-                metas.push(text::encode_record("", meta)?.1);
+                metas.push(self.encode("", meta)?.1);
             }
             // The mark for escaped text belongs to the stored text, which does not change.
             let sql = format!(
@@ -625,18 +661,25 @@ impl Store {
             ),
             _ => ("", String::new(), "id"),
         };
+        let (column, kind) = match self.seal {
+            Some(_) => ("sealed_embedding", "bytea"),
+            None => ("embedding", "vector"),
+        };
         let sql = format!(
-            "INSERT INTO {} ({columns}id, document, metadata, embedding, updated_at)
+            "INSERT INTO {} ({columns}id, document, metadata, {column}, updated_at)
              SELECT {values}i, d, m, e, now()
-             FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::vector[]) AS r(i, d, m, e)
+             FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::{kind}[]) AS r(i, d, m, e)
              ON CONFLICT ({conflict}) DO UPDATE SET document = EXCLUDED.document,
-                 metadata = EXCLUDED.metadata, embedding = EXCLUDED.embedding,
+                 metadata = EXCLUDED.metadata, {column} = EXCLUDED.{column},
                  updated_at = EXCLUDED.updated_at",
             self.table
         );
-        if !ids.is_empty() {
+        if !ids.is_empty() && self.seal.is_some() {
+            tx.execute(&sql, &[&ids, &docs, &metas, &sealed]).await?;
+        } else if !ids.is_empty() {
             tx.execute(&sql, &[&ids, &docs, &metas, &vecs]).await?;
         }
+        self.count_write(&tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -652,7 +695,7 @@ impl Store {
         let ids: Vec<String> = drawers.iter().map(|d| d.id.clone()).collect();
         self.drop_summaries(&tx, &ids).await?;
         for d in drawers {
-            let (_, meta) = text::encode_record(&d.document, &d.metadata)?;
+            let (_, meta) = self.encode(&d.document, &d.metadata)?;
             tx.execute(&sql, &[&d.id, &meta]).await?;
         }
         tx.commit().await?;
@@ -668,8 +711,95 @@ impl Store {
         let tx = conn.transaction().await?;
         self.drop_summaries(&tx, ids).await?;
         let deleted = tx.execute(&sql, &[&ids]).await?;
+        self.count_write(&tx).await?;
         tx.commit().await?;
         Ok(deleted)
+    }
+
+    /// Tells programs that hold this encrypted collection in memory to look for changes.
+    async fn count_write(&self, tx: &impl GenericClient) -> Result<()> {
+        if self.seal.is_some() {
+            let sql = "INSERT INTO rustypalace.versions AS v VALUES ($1, $2, 1)
+                       ON CONFLICT (palace, collection) DO UPDATE SET version = v.version + 1";
+            tx.execute(sql, &[&self.palace_key, &self.settings.collection]).await?;
+        }
+        Ok(())
+    }
+
+    /// Brings the drawers of an encrypted collection into memory, or only what changed since.
+    async fn remember(&self, seal: &Arc<Seal>) -> Result<tokio::sync::RwLockReadGuard<'_, Memory>> {
+        const PART: usize = 2_000;
+        let sql = "SELECT version FROM rustypalace.versions WHERE palace = $1 AND collection = $2";
+        let conn = self.conn().await?;
+        let row = conn.query_opt(sql, &[&self.palace_key, &self.settings.collection]).await?;
+        let version: i64 = row.map_or(0, |r| r.get(0));
+        let current = self.memory.read().await;
+        if current.seen.is_some_and(|seen| seen >= version) {
+            return Ok(current);
+        }
+        drop(current);
+        let mut memory = self.memory.write().await;
+        if memory.seen.is_none_or(|seen| seen < version) {
+            // Counted before the rows are read, so a write in between is looked for again.
+            let sql =
+                format!("SELECT id, xmin::text::bigint FROM {} WHERE {}", self.table, self.scope);
+            let rows = conn.query(&sql, &[]).await?;
+            let now: HashMap<String, i64> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+            memory.rows.retain(|id, _| now.contains_key(id));
+            let known = |id: &String, v: i64| memory.rows.get(id).is_some_and(|e| e.version == v);
+            let changed: Vec<String> =
+                now.into_iter().filter(|(id, v)| !known(id, *v)).map(|(id, _)| id).collect();
+            let sql = format!(
+                "SELECT id, xmin::text::bigint, document, metadata, sealed_embedding
+                 FROM {} WHERE {} AND id = ANY($1)",
+                self.table, self.scope
+            );
+            let mut jobs = tokio::task::JoinSet::new();
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+            for part in changed.chunks(PART) {
+                if jobs.len() >= workers {
+                    self.keep(&mut memory, jobs.join_next().await)?;
+                }
+                let rows = conn.query(&sql, &[&part]).await?;
+                let seal = seal.clone();
+                jobs.spawn_blocking(move || {
+                    rows.iter().map(|row| open_entry(&seal, row)).collect::<Result<Vec<_>>>()
+                });
+            }
+            while let Some(done) = jobs.join_next().await {
+                self.keep(&mut memory, Some(done))?;
+            }
+            memory.seen = Some(version);
+        }
+        Ok(memory.downgrade())
+    }
+
+    fn keep(&self, memory: &mut Memory, done: Option<Opened>) -> Result<()> {
+        if let Some(done) = done {
+            memory.rows.extend(done??);
+        }
+        Ok(())
+    }
+
+    /// The ids that a query covers, or `None` when it covers every memory.
+    async fn covered(&self, query: &Query) -> Result<Option<HashSet<String>>> {
+        if query.filter.is_none() && query.since.is_none() && query.before.is_none() {
+            return Ok(None);
+        }
+        let mut p = Params::default();
+        let filter = self.where_sql(query, &mut p)?;
+        let sql = format!("SELECT id FROM {} WHERE {filter}", self.table);
+        let rows = self.conn().await?.query(&sql, &p.refs()).await?;
+        Ok(Some(rows.iter().map(|r| r.get(0)).collect()))
+    }
+
+    /// Reads the drawers that a search in memory found, in its order.
+    async fn fetch(&self, found: Vec<(String, Option<f64>)>) -> Result<Vec<Drawer>> {
+        let ids: Vec<String> = found.iter().map(|(id, _)| id.clone()).collect();
+        let rows = self.get(&ids).await?.into_iter();
+        let mut rows: HashMap<String, Drawer> = rows.map(|d| (d.id.clone(), d)).collect();
+        let place = |(id, distance)| Some(Drawer { distance, ..rows.remove::<String>(&id)? });
+        Ok(found.into_iter().filter_map(place).collect())
     }
 
     /// Deletes the summaries of drawers that change, because they tell the old text and place.
@@ -724,6 +854,40 @@ impl Store {
         Ok(changed.iter().filter(|r| r.get(1)).count() as u64)
     }
 
+    /// A drawer's text and metadata as they are stored.
+    fn encode(&self, document: &str, meta: &Map<String, Value>) -> Result<(String, Value)> {
+        let (document, meta) = text::encode_record(document, meta)?;
+        match &self.seal {
+            Some(seal) => Ok((seal.close(&document)?, seal.close_metadata(meta)?)),
+            None => Ok((document, meta)),
+        }
+    }
+
+    /// Text that is stored outside drawers. An encrypted palace encrypts it.
+    pub fn hide(&self, text: &str) -> Result<String> {
+        self.seal.as_ref().map_or_else(|| Ok(text.to_owned()), |s| s.close(text))
+    }
+
+    pub fn reveal(&self, text: String) -> Result<String> {
+        self.seal.as_ref().map_or(Ok(text.clone()), |s| s.reveal(&text))
+    }
+
+    pub fn hide_value(&self, value: &Value) -> Result<Value> {
+        self.seal.as_ref().map_or_else(|| Ok(value.clone()), |s| s.close_value(value))
+    }
+
+    pub fn reveal_value(&self, value: Value) -> Result<Value> {
+        match &self.seal {
+            Some(seal) => seal.reveal_value(value),
+            None => Ok(value),
+        }
+    }
+
+    /// Text to make an id from. The id of an encrypted text must not let anyone check a guess.
+    pub fn private(&self, text: &str) -> String {
+        self.seal.as_ref().map_or_else(|| text.to_owned(), |s| s.digest(text))
+    }
+
     async fn write_revision(
         &self,
         conn: &impl GenericClient,
@@ -736,7 +900,11 @@ impl Store {
             "INSERT INTO rustypalace.revisions (palace, collection, drawer_id, document, metadata)
                    VALUES ($1, $2, $3, $4, $5)";
         let c = &self.settings.collection;
-        conn.execute(sql, &[&self.palace_key, c, &id, &document, meta]).await?;
+        let (document, meta) = match &self.seal {
+            Some(seal) => (seal.close(&document)?, seal.close_metadata(meta.clone())?),
+            None => (document, meta.clone()),
+        };
+        conn.execute(sql, &[&self.palace_key, c, &id, &document, &meta]).await?;
         Ok(())
     }
 
@@ -753,9 +921,13 @@ impl Store {
 
     // ------------------------------------------------------------ reads
 
-    fn row(row: &Row) -> Drawer {
-        let (document, metadata) = text::decode_record(row.get(1), row.get(2));
-        Drawer { id: row.get(0), document, metadata, distance: row.get(3) }
+    fn row(&self, row: &Row) -> Result<Drawer> {
+        let (mut document, mut metadata): (String, Value) = (row.get(1), row.get(2));
+        if let Some(seal) = &self.seal {
+            (document, metadata) = (seal.reveal(&document)?, seal.reveal_metadata(metadata)?);
+        }
+        let (document, metadata) = text::decode_record(document, metadata);
+        Ok(Drawer { id: row.get(0), document, metadata, distance: row.get(3) })
     }
 
     fn where_sql(&self, query: &Query, params: &mut Params) -> Result<String> {
@@ -781,7 +953,7 @@ impl Store {
             self.table, self.scope
         );
         let rows = self.conn().await?.query(&sql, &[&ids]).await?;
-        Ok(rows.iter().map(Self::row).collect())
+        rows.iter().map(|r| self.row(r)).collect()
     }
 
     /// Every row filed for a source, with the bookkeeping rows other reads leave out.
@@ -796,7 +968,7 @@ impl Store {
             self.table, self.scope
         );
         let rows = self.conn().await?.query(&sql, &p.refs()).await?;
-        Ok(rows.iter().map(Self::row).collect())
+        rows.iter().map(|r| self.row(r)).collect()
     }
 
     /// Counts all rows of `sources` for each combination of `fields`, bookkeeping included.
@@ -861,7 +1033,7 @@ impl Store {
         }
         sql += &format!(" OFFSET {}", p.push(offset));
         let rows = self.conn().await?.query(&sql, &p.refs()).await?;
-        Ok(rows.iter().map(Self::row).collect())
+        rows.iter().map(|r| self.row(r)).collect()
     }
 
     /// Some drawers picked by chance. The same seed picks the same ones.
@@ -878,11 +1050,19 @@ impl Store {
             self.table
         );
         let rows = self.conn().await?.query(&sql, &p.refs()).await?;
-        Ok(rows.iter().map(Self::row).collect())
+        rows.iter().map(|r| self.row(r)).collect()
     }
 
     /// The average vector of the drawers in `ids` that still exist.
     pub async fn average(&self, ids: &[String]) -> Result<Option<Vec<f32>>> {
+        if let Some(seal) = &self.seal {
+            let memory = self.remember(seal).await?;
+            let vectors: Vec<&[f32]> =
+                ids.iter().filter_map(|id| memory.rows.get(id)?.vector()).collect();
+            let Some(first) = vectors.first() else { return Ok(None) };
+            let mean = |i: usize| vectors.iter().map(|v| v[i]).sum::<f32>() / vectors.len() as f32;
+            return Ok(Some((0..first.len()).map(mean).collect()));
+        }
         let sql = format!(
             "SELECT avg(embedding) FROM {} WHERE {} AND id = ANY($1)",
             self.table, self.scope
@@ -896,6 +1076,23 @@ impl Store {
         let Some(dim) = self.dimension().await? else {
             return Ok(vec![]);
         };
+        if let Some(seal) = &self.seal {
+            let targets: Vec<_> = vectors.iter().map(|v| memory::unit(v)).collect();
+            let mut drawers = self.list(query, None, 0, false).await?;
+            drawers.sort_by(|a, b| a.id.cmp(&b.id));
+            let memory = self.remember(seal).await?;
+            let closest = |d: Drawer| {
+                let entry = memory.rows.get(&d.id);
+                let scores = targets.iter().enumerate().filter_map(|(i, target)| {
+                    let (own, target) = (entry?.vector()?, target.as_ref()?);
+                    Some((i, f64::from(memory::dot(own, target))))
+                });
+                let best = scores.reduce(|a, b| if b.1 > a.1 { b } else { a });
+                let (room, source) = (d.meta("room").into(), d.meta("source_file").into());
+                Closest { room, source, best, id: d.id }
+            };
+            return Ok(drawers.into_iter().map(closest).collect());
+        }
         let mut p = Params::default();
         let vectors = p.push(vectors.into_iter().map(Vector::from).collect::<Vec<_>>());
         let filter = self.where_sql(query, &mut p)?;
@@ -949,6 +1146,15 @@ impl Store {
         if !self.exists().await? {
             return Ok(vec![]);
         }
+        if self.seal.is_some() && !fields.iter().all(|f| Seal::is_readable(f)) {
+            // The server cannot count by what it cannot read.
+            let mut counts: BTreeMap<Vec<String>, i64> = BTreeMap::new();
+            let known = |v: &str| if v.is_empty() { "unknown" } else { v }.to_owned();
+            for d in self.list(&Query { filter, ..Query::default() }, None, 0, false).await? {
+                *counts.entry(fields.iter().map(|f| known(d.meta(f))).collect()).or_default() += 1;
+            }
+            return Ok(counts.into_iter().collect());
+        }
         let mut p = Params::default();
         let filter = self.where_sql(&Query { filter, ..Query::default() }, &mut p)?;
         let columns: Vec<String> = fields
@@ -994,6 +1200,13 @@ impl Store {
         };
         if dim != vector.len() {
             bail!("this palace holds {dim}-dimension vectors, but the query has {}", vector.len());
+        }
+        if let Some(seal) = &self.seal {
+            let only = self.covered(query).await?;
+            let memory = self.remember(seal).await?;
+            let found = memory.nearest(vector, only.as_ref(), limit.max(0) as usize);
+            drop(memory);
+            return self.fetch(found.into_iter().map(|(id, d)| (id, Some(d))).collect()).await;
         }
         if !self.settings.exact {
             let index = self.vector_indexes().await?.into_iter().find(|i| i.valid);
@@ -1068,7 +1281,7 @@ impl Store {
         let rows = tx.query(&sql, &p.refs()).await?;
         tx.commit().await?;
         // A zero vector has no direction, so its distance is NaN. Treat it as unrelated.
-        let mut found: Vec<Drawer> = rows.iter().map(Self::row).collect();
+        let mut found: Vec<Drawer> = rows.iter().map(|r| self.row(r)).collect::<Result<_>>()?;
         for d in &mut found {
             d.distance = d.distance.map(|v| if v.is_nan() { 1.0 } else { v });
         }
@@ -1099,6 +1312,15 @@ impl Store {
             Some(v) => self.dimension().await?.filter(|d| *d == v.len()),
             None => None,
         };
+        if let Some(seal) = &self.seal {
+            let only = self.covered(query).await?;
+            let words = memory::hashes(tokens);
+            let memory = self.remember(seal).await?;
+            let vector = vector.filter(|_| dim.is_some());
+            let found = memory.sharing(&words, vector, only.as_ref(), limit.max(0) as usize);
+            drop(memory);
+            return self.fetch(found).await;
+        }
         let mut p = Params::default();
         let distance = match (vector, dim) {
             (Some(v), Some(dim)) => {
@@ -1138,7 +1360,7 @@ impl Store {
             self.table
         );
         let rows = self.conn().await?.query(&sql, &p.refs()).await?;
-        let mut found: Vec<Drawer> = rows.iter().map(Self::row).collect();
+        let mut found: Vec<Drawer> = rows.iter().map(|r| self.row(r)).collect::<Result<_>>()?;
         for d in &mut found {
             d.distance = d.distance.filter(|v| !v.is_nan());
         }
@@ -1205,8 +1427,14 @@ impl Store {
         let conn = Object::take(self.conn().await?);
         let lock = lock_id(&format!("mine:{}", self.palace_key));
         let sql = "SELECT pg_try_advisory_lock($1, $2)";
-        let locked: bool = conn.query_one(sql, &[&LOCK_CLASS, &lock]).await?.get(0);
-        Ok(locked.then_some(conn))
+        // A mine that just ended frees the lock when the server notices that its connection closed.
+        for _ in 0..10 {
+            if conn.query_one(sql, &[&LOCK_CLASS, &lock]).await?.get(0) {
+                return Ok(Some(conn));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(None)
     }
 
     fn index_name(&self, suffix: &str) -> String {
@@ -1257,6 +1485,9 @@ impl Store {
 
     /// Builds a vector index without blocking writes. Returns its name.
     pub async fn create_vector_index(&self, o: &IndexOptions) -> Result<String> {
+        if self.seal.is_some() {
+            bail!("an encrypted palace is searched in memory, so it has no vector index");
+        }
         let Some(dim) = self.dimension().await? else {
             bail!("this palace is empty; file or mine something before building an index");
         };
@@ -1309,6 +1540,9 @@ impl Store {
     pub async fn create_lexical_index(&self, trigram: bool) -> Result<String> {
         if !self.exists().await? {
             bail!("this palace is empty; file or mine something before building an index");
+        }
+        if self.seal.is_some() {
+            bail!("PostgreSQL cannot index the words of an encrypted palace");
         }
         let (suffix, expr) = if trigram {
             let sql = "CREATE EXTENSION IF NOT EXISTS pg_trgm";
@@ -1387,6 +1621,8 @@ impl Store {
             "table_bytes": size,
             "indexes": indexes,
             "row_level_security": self.settings.rls,
+            "embedder": self.settings.embedder_name(),
+            "encrypted": self.seal.is_some(),
         }))
     }
 }

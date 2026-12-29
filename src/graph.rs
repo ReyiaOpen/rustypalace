@@ -315,12 +315,16 @@ pub async fn link_topics(
 /// entity found in many wings is vocabulary, and links nothing.
 pub async fn shared_entities(store: &Store) -> Result<BTreeMap<String, BTreeMap<String, i64>>> {
     const MIN: i64 = 3;
-    let sql = "SELECT e, wing, max(count) FROM rustypalace.hallways,
-                   LATERAL (VALUES (entity_a), (entity_b)) AS ends(e)
-               WHERE palace = $1 GROUP BY e, wing";
-    let rows = store.conn().await?.query(sql, &[&store.palace_key]).await?;
+    let sql = "SELECT entity_a, entity_b, wing, count FROM rustypalace.hallways WHERE palace = $1";
+    let mut strongest: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for row in store.conn().await?.query(sql, &[&store.palace_key]).await? {
+        for name in [row.get(0), row.get(1)] {
+            let slot = strongest.entry((store.reveal(name)?, row.get(2))).or_default();
+            *slot = (*slot).max(row.get(3));
+        }
+    }
     let rows: Vec<(String, String, i64)> =
-        rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+        strongest.into_iter().map(|((entity, wing), n)| (entity, wing, n)).collect();
     let wings: BTreeSet<&String> = rows.iter().map(|(_, w, _)| w).collect();
     let most = (wings.len() / 4).max(3);
     let useful = || rows.iter().filter(|(e, ..)| !is_generic(e));
@@ -459,8 +463,10 @@ pub async fn rebuild_hallways(store: &Store, wing: &str) -> Result<usize> {
                VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (palace, id) DO NOTHING";
     let statement = tx.prepare(sql).await?;
     for ((a, b), (count, rooms)) in &found {
-        let id = sha256_hex(format!("{wing}\0{a}\0{b}").as_bytes())[..16].to_owned();
-        tx.execute(&statement, &[&store.palace_key, &id, &wing, a, b, count, &json!(rooms)])
+        let id = store.private(&format!("{wing}\0{a}\0{b}"));
+        let id = sha256_hex(id.as_bytes())[..16].to_owned();
+        let (a, b) = (store.hide(a)?, store.hide(b)?);
+        tx.execute(&statement, &[&store.palace_key, &id, &wing, &a, &b, count, &json!(rooms)])
             .await?;
     }
     tx.commit().await?;
@@ -486,13 +492,13 @@ pub async fn list_hallways(
     let list: Vec<Value> = rows
         .iter()
         .map(|r| {
-            json!({
+            Ok(json!({
                 "id": r.get::<_, String>(0), "wing": r.get::<_, String>(1),
-                "entity_a": r.get::<_, String>(2), "entity_b": r.get::<_, String>(3),
+                "entity_a": store.reveal(r.get(2))?, "entity_b": store.reveal(r.get(3))?,
                 "co_occurrence_count": r.get::<_, i64>(4), "rooms": r.get::<_, Value>(5),
-            })
+            }))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     Ok(json!({
         "count": list.len(), "hallways": list, "total": total, "offset": offset, "limit": limit,
     }))

@@ -4,6 +4,7 @@ pub mod closets;
 pub mod code;
 pub mod convo;
 pub mod dates;
+pub mod decrypt;
 pub mod diary;
 pub mod entities;
 pub mod filing;
@@ -12,6 +13,7 @@ pub mod general;
 pub mod lang;
 pub mod media;
 pub mod project;
+pub mod query;
 pub mod registry;
 pub mod source;
 pub mod spell;
@@ -631,7 +633,7 @@ impl Palace {
         let (wing, room) =
             (or(e.wing, "wing", "wing_general"), or(e.room, "room", "conversations"));
         let filed = now_iso();
-        let id = exchange_id(&wing, &room, e.source, &filed, text);
+        let id = exchange_id(&wing, &room, e.source, &filed, &self.store.private(text));
         let (mark, version) = chunker_mark("exchange");
         let mut meta = map(json!({
             "wing": wing, "room": room, "hall": project::hall(text), "source_file": e.source,

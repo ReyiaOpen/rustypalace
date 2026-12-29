@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,14 +6,15 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
-use rustypalace::config::{IndexKind, Precision, Settings};
+use rustypalace::config::{EmbedderKind, IndexKind, Precision, Settings};
+use rustypalace::create::Creation;
 use rustypalace::graph;
 use rustypalace::hooks;
 use rustypalace::http::{self, HttpOptions};
 use rustypalace::llm::{self, Llm};
 use rustypalace::mcp::{self, Server};
 use rustypalace::mesh;
-use rustypalace::mine::{closets, project, split};
+use rustypalace::mine::{closets, project, query, split};
 use rustypalace::palace::{Access, Palace};
 use rustypalace::setup;
 use rustypalace::store::IndexOptions;
@@ -33,6 +34,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Create the database objects, and set a project up for mining if a folder is given.
+    ///
+    /// A new palace can choose its model with --embedder: `minilm`, which is small and fast, or
+    /// `gemma`, which knows many languages. The palace remembers it, so no later command has to
+    /// name it.
     Init {
         /// The project. Its people, projects and rooms are detected and saved in it.
         folder: Option<String>,
@@ -42,6 +47,9 @@ enum Command {
         /// Mine the project afterwards without asking.
         #[arg(long)]
         auto_mine: bool,
+        /// Encrypt what this new palace stores. Makes a key if there is none.
+        #[arg(long)]
+        encrypt: bool,
         #[command(flatten)]
         llm: llm::Options,
     },
@@ -112,6 +120,30 @@ enum Command {
         /// For media: the drawer that the files belong to.
         #[arg(long)]
         related_drawer_id: Option<String>,
+    },
+    /// File the rows of a database query, one or more drawers each.
+    ///
+    /// The query is saved under its name, so later runs only need the name. They file new and
+    /// changed rows and skip the others.
+    MineQuery {
+        /// Name for the query, which becomes part of the source of its drawers.
+        name: String,
+        #[command(flatten)]
+        definition: query::Definition,
+        /// Name recorded on each drawer.
+        #[arg(long, default_value = "mempalace")]
+        agent: String,
+        /// Most new or changed rows to file. 0 means all.
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Delete the drawers of rows that the query no longer returns.
+        #[arg(long)]
+        prune: bool,
+        #[arg(long, conflicts_with = "every")]
+        dry_run: bool,
+        /// Keep running, and look for changes again after this many seconds.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        every: Option<u64>,
     },
     /// File every message of Claude Code transcripts that mining missed, one drawer each.
     Sweep { source: String },
@@ -403,6 +435,33 @@ fn show(value: &Value) {
     println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
 }
 
+/// Lets the user pick the model of a new palace, when there is somebody to ask.
+fn ask_model() -> Result<Option<EmbedderKind>> {
+    let input = std::io::stdin();
+    if !input.is_terminal() || !std::io::stderr().is_terminal() {
+        return Ok(None);
+    }
+    eprintln!(
+        "This is a new palace. Which model should turn its text into vectors?\n\
+         1. MiniLM: small and fast, for English (80 MB)\n\
+         2. EmbeddingGemma: more than 100 languages, about ten times slower on a CPU (330 MB)\n\
+         For a model on a server, stop here and use --embedder http.\n\
+         Every memory in a palace uses the same model, so this cannot be changed later."
+    );
+    loop {
+        eprint!("Model [1]: ");
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            bail!("no model was picked");
+        }
+        match line.trim().to_lowercase().as_str() {
+            "" | "1" | "minilm" => return Ok(Some(EmbedderKind::Minilm)),
+            "2" | "gemma" | "embeddinggemma" => return Ok(Some(EmbedderKind::Gemma)),
+            _ => eprintln!("Type 1 or 2."),
+        }
+    }
+}
+
 async fn model(options: &llm::Options) -> Result<Llm> {
     let model = Llm::connect(options).await?;
     model.context("name a model with --llm-model, and see --help for how to reach it")
@@ -433,7 +492,7 @@ async fn start() -> Result<()> {
     let cli = Cli::parse();
     // Standard output carries MCP messages, so logs go to standard error.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "warn,rustypalace=info".into());
+        .unwrap_or_else(|_| "warn,rustypalace=info,tract_onnx=error".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 
     // Splitting only touches files, so it works without a database.
@@ -449,7 +508,17 @@ async fn start() -> Result<()> {
         other => other,
     };
 
-    let palace = Arc::new(Palace::open(&cli.settings).await?);
+    let palace = match &command {
+        Command::Init { yes, encrypt, .. } => {
+            let creation =
+                Creation { encrypt: *encrypt, ask: if *yes { || Ok(None) } else { ask_model } };
+            let (palace, say) = Palace::create(&cli.settings, creation).await?;
+            say.iter().for_each(|line| eprintln!("{line}"));
+            palace
+        }
+        _ => Palace::open(&cli.settings).await?,
+    };
+    let palace = Arc::new(palace);
     let access = Access { write: true, files: true };
     let call = |tool: &'static str, mut args: Value| {
         // Options that were not given are left out.
@@ -463,7 +532,10 @@ async fn start() -> Result<()> {
     };
     match command {
         Command::Init { folder: None, .. } => show(&palace.store.describe().await?),
-        Command::Init { folder: Some(folder), yes, auto_mine, llm } => {
+        Command::Init { folder: Some(folder), yes, auto_mine, llm, .. } => {
+            let settings = &palace.store.settings;
+            let encrypted = if palace.store.seal.is_some() { ", and is encrypted" } else { "" };
+            println!("This palace uses the model {}{encrypted}.", settings.embedder_name());
             // Setup works without a model, so one that cannot be reached does not stop it.
             let model = Llm::connect(&llm).await.unwrap_or_else(|e| {
                 eprintln!("No model is used: {e:#}");
@@ -516,6 +588,27 @@ async fn start() -> Result<()> {
                 "related_drawer_id": related_drawer_id,
             });
             show(&call("mempalace_mine", args).await?);
+        }
+        Command::MineQuery { name, definition, agent, limit, prune, dry_run, every } => {
+            let options = query::Options { agent, limit, dry_run, prune };
+            let first = query::mine(&palace, &name, definition, options.clone()).await?;
+            show(&first);
+            let Some(every) = every else {
+                if first["success"] != true {
+                    bail!("some rows could not be filed");
+                }
+                return Ok(());
+            };
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+                // The database may only be away for a while.
+                let again = query::Definition::default();
+                match query::mine(&palace, &name, again, options.clone()).await {
+                    Ok(done) if done["rows_filed"] != 0 || done["success"] != true => show(&done),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("{e:#}"),
+                }
+            }
         }
         Command::Sweep { source } => show(&palace.sweep(&source).await?),
         Command::Diary { folder, wing, force } => {

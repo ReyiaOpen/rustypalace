@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, OnceCell};
 
 use crate::config::{Fusion, Settings};
+use crate::create::{self, Creation};
 use crate::embed::Embedder;
 use crate::graph::{self, End};
 use crate::kg::{Graph, Provenance};
@@ -193,9 +194,22 @@ fn rank(
 
 impl Palace {
     pub async fn open(settings: &Settings) -> Result<Self> {
-        let store = Store::new(settings)?;
+        Ok(Self::start(settings, None).await?.0)
+    }
+
+    /// Opens a palace and records its model and encryption if it is new. Also returns lines to
+    /// tell the user.
+    pub async fn create(settings: &Settings, creation: Creation) -> Result<(Self, Vec<String>)> {
+        Self::start(settings, Some(creation)).await
+    }
+
+    async fn start(settings: &Settings, creation: Option<Creation>) -> Result<(Self, Vec<String>)> {
+        let mut store = Store::new(settings)?;
         store.init().await?;
-        Ok(Self {
+        let mut settings = settings.clone();
+        let (seal, say) = create::settle(&store, &mut settings, creation).await?;
+        (store.settings, store.seal) = (settings, seal);
+        let palace = Self {
             closets: store.sibling("mempalace_closets"),
             assets: store.sibling("mempalace_assets"),
             summaries: store.sibling(SUMMARIES),
@@ -203,7 +217,8 @@ impl Palace {
             embedder: OnceCell::new(),
             notify: Arc::new(Notify::new()),
             listening: OnceLock::new(),
-        })
+        };
+        Ok((palace, say))
     }
 
     pub fn chunk_size(&self) -> usize {
@@ -420,7 +435,7 @@ impl Palace {
     ) -> Result<Value> {
         let (wing, room) = (canonical_wing(wing)?, sanitize_name(room, "room")?);
         sanitize_content(content)?;
-        let id = drawer_id(&wing, &room, content);
+        let id = drawer_id(&wing, &room, &self.store.private(content));
         let now = now_iso();
         let meta = object(json!({
             "wing": wing, "room": room, "source_file": source.unwrap_or(""), "added_by": by,
@@ -792,7 +807,7 @@ impl Palace {
         let topic = sanitize_name(a.opt("topic").unwrap_or("general"), "topic")?;
         let wing = a.wing()?.unwrap_or_else(|| format!("wing_{}", wing_slug(&agent)));
         let (now, filed) = (Local::now(), now_iso());
-        let digest = &sha256_hex(entry.as_bytes())[..12];
+        let digest = &sha256_hex(self.store.private(entry).as_bytes())[..12];
         let id = format!("diary_{wing}_{}_{digest}", now.format("%Y%m%d_%H%M%S%6f"));
         let meta = object(json!({
             "wing": wing, "room": "diary", "hall": "hall_diary", "topic": topic,
@@ -840,12 +855,14 @@ impl Palace {
     pub(crate) async fn setting(&self, key: &str) -> Result<Option<Value>> {
         let sql = "SELECT value FROM rustypalace.settings WHERE palace = $1 AND key = $2";
         let conn = self.store.conn().await?;
-        Ok(conn.query_opt(sql, &[&self.store.palace_key, &key]).await?.map(|r| r.get(0)))
+        let found = conn.query_opt(sql, &[&self.store.palace_key, &key]).await?;
+        found.map(|r| self.store.reveal_value(r.get(0))).transpose()
     }
 
     pub(crate) async fn set_setting(&self, key: &str, value: Value) -> Result<()> {
         let sql = "INSERT INTO rustypalace.settings VALUES ($1, $2, $3)
                    ON CONFLICT (palace, key) DO UPDATE SET value = EXCLUDED.value";
+        let value = self.store.hide_value(&value)?;
         let conn = self.store.conn().await?;
         conn.execute(sql, &[&self.store.palace_key, &key, &value]).await?;
         Ok(())
@@ -1089,6 +1106,17 @@ impl Palace {
             "mempalace_delete_by_source" => self.delete_by_source(&a).await?,
             "mempalace_mine" | "mempalace_sync" if !access.files => {
                 bail!("this server does not let HTTP callers read its files; see --allow-files")
+            }
+            "mempalace_mine" if a.opt("mode") == Some("query") => {
+                // Only a query that the user saved, so that a client cannot read other tables.
+                let options = mine::query::Options {
+                    agent: a.opt("agent").unwrap_or("mempalace").into(),
+                    limit: a.int("limit", 0, 0, i64::MAX) as usize,
+                    dry_run: a.flag("dry_run", false),
+                    prune: false,
+                };
+                let saved = mine::query::Definition::default();
+                mine::query::mine(self, a.str("source")?, saved, options).await?
             }
             "mempalace_mine" => {
                 let options = Options {

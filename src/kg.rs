@@ -53,6 +53,11 @@ impl<'a> Graph<'a> {
         &self.store.palace_key
     }
 
+    /// The id of a name. In an encrypted palace it does not tell the name.
+    fn id(&self, name: &str) -> String {
+        self.store.private(&entity_id(name))
+    }
+
     /// Graph writes for one palace run one at a time, so check-then-write steps cannot race.
     async fn lock(&self, tx: &Transaction<'_>) -> Result<()> {
         let sql =
@@ -62,7 +67,7 @@ impl<'a> Graph<'a> {
     }
 
     async fn entity(&self, tx: &Transaction<'_>, name: &str) -> Result<String> {
-        let id = entity_id(name);
+        let (id, name) = (self.id(name), self.store.hide(name)?);
         let sql = "INSERT INTO rustypalace.entities (palace, id, name) VALUES ($1, $2, $3)
                    ON CONFLICT DO NOTHING";
         tx.execute(sql, &[&self.palace(), &id, &name]).await?;
@@ -195,7 +200,7 @@ impl<'a> Graph<'a> {
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
         self.lock(&tx).await?;
-        let n = self.close(&tx, &entity_id(s), &predicate_key(p), &entity_id(o), ended).await?;
+        let n = self.close(&tx, &self.id(s), &predicate_key(p), &self.id(o), ended).await?;
         tx.commit().await?;
         Ok(n)
     }
@@ -218,7 +223,7 @@ impl<'a> Graph<'a> {
         let tx = conn.transaction().await?;
         self.lock(&tx).await?;
         let (sub, new) = (self.entity(&tx, subject).await?, self.entity(&tx, new).await?);
-        self.close(&tx, &sub, &predicate, &entity_id(old), &at).await?;
+        self.close(&tx, &sub, &predicate, &self.id(old), &at).await?;
         let open = tx
             .query_opt(
                 "SELECT id FROM rustypalace.triples WHERE palace = $1 AND subject = $2
@@ -237,19 +242,19 @@ impl<'a> Graph<'a> {
         Ok(id)
     }
 
-    fn fact(row: &Row) -> Value {
+    fn fact(&self, row: &Row) -> Result<Value> {
         let to: Option<String> = row.get("valid_to");
-        json!({
-            "subject": row.get::<_, String>("subject_name"),
+        Ok(json!({
+            "subject": self.store.reveal(row.get("subject_name"))?,
             "predicate": row.get::<_, String>("predicate"),
-            "object": row.get::<_, String>("object_name"),
+            "object": self.store.reveal(row.get("object_name"))?,
             "valid_from": row.get::<_, Option<String>>("valid_from"),
             "current": to.is_none(),
             "valid_to": to,
             "confidence": row.get::<_, f64>("confidence"),
             "source_closet": row.get::<_, Option<String>>("source_closet"),
             "source_file": row.get::<_, Option<String>>("source_file"),
-        })
+        }))
     }
 
     const FACTS: &'static str = "SELECT t.*, s.name AS subject_name, o.name AS object_name
@@ -273,7 +278,7 @@ impl<'a> Graph<'a> {
                 Self::FACTS
             );
             for row in conn.query(&sql, &[&self.palace(), &id, &as_of]).await? {
-                let mut fact = Self::fact(&row);
+                let mut fact = self.fact(&row)?;
                 fact["direction"] = name.into();
                 out.push(fact);
             }
@@ -287,6 +292,20 @@ impl<'a> Graph<'a> {
         if id.chars().count() < 3 {
             return Ok(vec![]);
         }
+        if self.store.seal.is_some() {
+            // Only this program can read the names.
+            let sql = "SELECT id, name FROM rustypalace.entities WHERE palace = $1";
+            let mut found = Vec::new();
+            for row in self.store.conn().await?.query(sql, &[&self.palace()]).await? {
+                let name = self.store.reveal(row.get(1))?;
+                let words = entity_id(&name);
+                if words != id && format!("_{words}_").contains(&format!("_{id}_")) {
+                    found.push((words.chars().count(), row.get(0), name));
+                }
+            }
+            found.sort();
+            return Ok(found.into_iter().take(5).map(|(_, id, name)| (id, name)).collect());
+        }
         let sql = "SELECT id, name FROM rustypalace.entities WHERE palace = $1 AND id <> $2
                    AND strpos('_' || id || '_', '_' || $2 || '_') > 0 ORDER BY length(id), id LIMIT 5";
         let rows = self.store.conn().await?.query(sql, &[&self.palace(), &id]).await?;
@@ -294,7 +313,7 @@ impl<'a> Graph<'a> {
     }
 
     pub async fn query(&self, name: &str, as_of: Option<&str>, direction: &str) -> Result<Value> {
-        let id = entity_id(name);
+        let id = self.id(name);
         let mut facts = self.facts_of(&id, as_of, direction).await?;
         let mut out = json!({"entity": name, "as_of": as_of});
         if facts.is_empty() {
@@ -334,7 +353,7 @@ impl<'a> Graph<'a> {
     }
 
     pub async fn timeline(&self, name: Option<&str>, limit: i64, offset: i64) -> Result<Value> {
-        let id = name.map(entity_id);
+        let id = name.map(|n| self.id(n));
         let filter = "($2::text IS NULL OR t.subject = $2 OR t.object = $2)";
         let conn = self.store.conn().await?;
         let sql = format!(
@@ -345,7 +364,7 @@ impl<'a> Graph<'a> {
         let sql =
             format!("SELECT count(*) FROM rustypalace.triples t WHERE t.palace = $1 AND {filter}");
         let total: i64 = conn.query_one(&sql, &[&self.palace(), &id]).await?.get(0);
-        let facts: Vec<Value> = rows.iter().map(Self::fact).collect();
+        let facts: Vec<Value> = rows.iter().map(|r| self.fact(r)).collect::<Result<_>>()?;
         Ok(json!({
             "entity": name.unwrap_or("all"), "count": facts.len(), "timeline": facts,
             "total": total, "offset": offset, "limit": limit,
@@ -360,13 +379,15 @@ impl<'a> Graph<'a> {
             Self::FACTS
         );
         let rows = self.store.conn().await?.query(&sql, &[&self.palace(), &vocabulary]).await?;
-        let fact = |r: &Row| Fact {
-            id: r.get("id"),
-            subject: r.get("subject_name"),
-            predicate: r.get("predicate"),
-            object: r.get("object_name"),
+        let fact = |r: &Row| {
+            Ok(Fact {
+                id: r.get("id"),
+                subject: self.store.reveal(r.get("subject_name"))?,
+                predicate: r.get("predicate"),
+                object: self.store.reveal(r.get("object_name"))?,
+            })
         };
-        Ok(rows.iter().map(fact).collect())
+        rows.iter().map(fact).collect()
     }
 
     /// Ends the current fact `id` at the instant `at`, and starts the same fact in other words.

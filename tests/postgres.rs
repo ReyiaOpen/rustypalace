@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use clap::Parser;
 use rand::{Rng, SeedableRng};
-use rustypalace::config::{IndexKind, Layout, Precision, Settings};
+use rustypalace::config::{EmbedderKind, IndexKind, Layout, Precision, Settings};
+use rustypalace::create::Creation;
 use rustypalace::mcp;
+use rustypalace::mine::query;
 use rustypalace::palace::{Access, Palace};
 use rustypalace::store::{Change, IndexOptions, NewDrawer, Query};
 use rustypalace::tidy::summaries::Codes;
@@ -860,5 +862,382 @@ async fn summaries_go_when_their_drawer_changes() {
         assert_eq!(ids().await, all[2..]);
         call(&p, "mempalace_update_drawer", json!({"drawer_id": all[2], "room": "db"})).await;
         assert!(ids().await.is_empty());
+    }
+}
+
+/// A key file that no other test uses.
+fn key_file() -> (tempfile::TempDir, String) {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("palace.key").to_string_lossy().into_owned();
+    (folder, path)
+}
+
+fn new_palace(encrypt: bool) -> Creation {
+    Creation { encrypt, ask: || Ok(None) }
+}
+
+/// Everything the database holds for this palace, as one text.
+async fn dump(p: &Palace) -> String {
+    let conn = p.store.conn().await.unwrap();
+    let mut all = String::new();
+    let tables = "SELECT quote_ident(schemaname) || '.' || quote_ident(tablename) FROM pg_tables
+                  WHERE schemaname IN ('public', 'rustypalace') OR schemaname LIKE $1 || '%'";
+    for table in conn.query(tables, &[&p.store.palace_key]).await.unwrap() {
+        let table: String = table.get(0);
+        let own = table.contains(&p.store.palace_key);
+        let filter = if own { "TRUE" } else { "to_jsonb(t)->>'palace' = $1" };
+        if !own && !table.starts_with("rustypalace.") {
+            continue;
+        }
+        let sql = format!("SELECT to_jsonb(t)::text FROM {table} t WHERE {filter} AND $1 <> ''");
+        for row in conn.query(&sql, &[&p.store.palace_key]).await.unwrap() {
+            all += row.get(0);
+            all.push('\n');
+        }
+    }
+    all
+}
+
+#[tokio::test]
+async fn a_palace_remembers_its_model() {
+    let Some(mut s) = settings("model", &[]) else { return };
+    let (made, _) = Palace::create(&s, new_palace(false)).await.unwrap();
+    s.embedder = None;
+    // A later command does not name the model, and gets the right one before anything is filed.
+    let p = Palace::open(&s).await.unwrap();
+    assert_eq!(p.store.settings.embedder, Some(EmbedderKind::Hash));
+    call(&p, "mempalace_add_drawer", json!({"wing": "w", "room": "r", "content": "a plan"})).await;
+    let hits = call(&p, "mempalace_search", json!({"query": "plan"})).await;
+    assert_eq!(hits["results"].as_array().unwrap().len(), 1);
+    drop(made);
+    s.embedder = Some(EmbedderKind::Gemma);
+    for error in [
+        Palace::open(&s).await.err().unwrap(),
+        Palace::create(&s, new_palace(false)).await.err().unwrap(),
+    ] {
+        let error = format!("{error:#}");
+        assert!(error.contains("uses the embedding model hash, not gemma"), "{error}");
+    }
+    // Encryption cannot start halfway.
+    s.embedder = None;
+    assert!(Palace::create(&s, new_palace(true)).await.is_err());
+
+    // While a palace is empty, the choice can still be changed.
+    let Some(mut s) = settings("model", &[]) else { return };
+    Palace::create(&s, new_palace(false)).await.unwrap();
+    s.embedder = Some(EmbedderKind::Http);
+    s.embed_model = Some("some-model".into());
+    s.embed_url = Some("http://user:secret@localhost:1/v1".into());
+    assert!(Palace::create(&s, new_palace(false)).await.is_err());
+    s.embed_url = Some("http://localhost:1/v1".into());
+    Palace::create(&s, new_palace(false)).await.unwrap();
+    (s.embedder, s.embed_model, s.embed_url) = (None, None, None);
+    let p = Palace::open(&s).await.unwrap();
+    assert_eq!(p.store.settings.embed_url.as_deref(), Some("http://localhost:1/v1"));
+    assert_eq!(p.store.settings.embedder_name(), "some-model");
+}
+
+#[tokio::test]
+async fn an_encrypted_palace_shows_the_database_nothing() {
+    for layout in ["per-palace", "shared", "schema"] {
+        let (_folder, key) = key_file();
+        let extra = ["--layout", layout, "--palace-key-file", &key];
+        let Some(s) = settings("sealed", &extra) else { return };
+        let (p, say) = Palace::create(&s, new_palace(true)).await.unwrap();
+        assert!(say[0].contains(&key), "{say:?}");
+        assert!(p.store.seal.is_some());
+        let p = Arc::new(Palace::open(&s).await.unwrap());
+
+        let add = json!({"wing": "w", "room": "r", "content": "the zanzibar plan starts in May"});
+        let id = call(&p, "mempalace_add_drawer", add.clone()).await["drawer_id"].clone();
+        assert_eq!(call(&p, "mempalace_add_drawer", add).await["reason"], "already_exists");
+        let other = json!({"wing": "w", "room": "r", "content": "something about pears"});
+        call(&p, "mempalace_add_drawer", other).await;
+        let change = json!({"drawer_id": id, "content": "the zanzibar plan starts in June"});
+        call(&p, "mempalace_update_drawer", change).await;
+        for strategy in ["vector", "union", "lexical"] {
+            let ask = json!({"query": "zanzibar plan", "candidate_strategy": strategy});
+            let hits = call(&p, "mempalace_search", ask).await;
+            assert_eq!(
+                hits["results"][0]["text"], "the zanzibar plan starts in June",
+                "{strategy}"
+            );
+        }
+
+        let fact = json!({"subject": "Zanzibar Fleet", "predicate": "led_by", "object": "Zuleika"});
+        call(&p, "mempalace_kg_add", fact.clone()).await;
+        call(&p, "mempalace_kg_add", fact).await;
+        assert_eq!(call(&p, "mempalace_kg_stats", json!({})).await["triples"], 1);
+        // By its full name, and by a part of it.
+        for name in ["zanzibar fleet", "fleet"] {
+            let known = call(&p, "mempalace_kg_query", json!({"entity": name})).await;
+            assert_eq!(known["facts"][0]["object"], "Zuleika", "{name}: {known}");
+            assert_eq!(known["facts"][0]["subject"], "Zanzibar Fleet");
+        }
+
+        let diary =
+            json!({"agent_name": "bot", "entry": "zanzibar went well", "topic": "zanzibar"});
+        call(&p, "mempalace_diary_write", diary).await;
+        let read = call(&p, "mempalace_diary_read", json!({"agent_name": "bot"})).await;
+        assert_eq!(read["entries"][0]["topic"], "zanzibar");
+
+        let mut rows = Vec::new();
+        for i in 0..3 {
+            let meta = json!({"wing": "w", "room": "r", "entities": "Zuleika;Zebulon"});
+            rows.push(drawer(&format!("e{i}"), "both were there", meta));
+        }
+        p.file(rows, Change::default()).await.unwrap();
+        rustypalace::graph::rebuild_hallways(&p.store, "w").await.unwrap();
+        let halls = rustypalace::graph::list_hallways(&p.store, None, 9, 0).await.unwrap();
+        assert_eq!(halls["hallways"][0]["co_occurrence_count"], 3);
+        assert_eq!(halls["hallways"][0]["entity_a"], "Zebulon");
+
+        let log = p.log();
+        let patch = log.put_artifact("note", "zanzibar notes", "bot", &Map::new()).await.unwrap();
+        let mut event = rustypalace::logstream::NewEvent {
+            kind: "task".into(),
+            stream: "s".into(),
+            room: "r".into(),
+            from_agent: "bot".into(),
+            body: "zanzibar is next".into(),
+            artifact_ids: vec![patch["id"].as_str().unwrap().into()],
+            ..Default::default()
+        };
+        event.metadata.insert("who".into(), "Zuleika".into());
+        let sent = log.append(event).await.unwrap();
+        assert_eq!(
+            (&sent["body"], &sent["metadata"]["who"]),
+            (&json!("zanzibar is next"), &json!("Zuleika"),)
+        );
+        let got = log.get_artifact(patch["id"].as_str().unwrap()).await.unwrap().unwrap();
+        assert_eq!((&got["content"], &got["sha256"]), (&json!("zanzibar notes"), &patch["sha256"]));
+
+        let stored = dump(&p).await;
+        assert!(stored.contains("rpenc1:") && stored.contains("led_by"));
+        for word in ["zanzibar", "zuleika", "zebulon", "pears", "starts in"] {
+            assert!(!stored.to_lowercase().contains(word), "{layout}: {word} is readable");
+        }
+        // Vectors tell a lot about the text that they were made from.
+        assert!(stored.contains(r#""embedding": null"#), "{layout}");
+        assert!(!stored.contains(r#""embedding": "["#), "{layout}");
+        // The hash of the text would let anyone check a guess.
+        let plain = rustypalace::text::drawer_id("w", "r", "something about pears");
+        assert!(!stored.contains(&plain));
+        assert!(!stored.contains(patch["sha256"].as_str().unwrap()));
+
+        let (_other, wrong) = key_file();
+        let mut without = s.clone();
+        without.palace_key_file = Some(wrong.clone().into());
+        let error = format!("{:#}", Palace::open(&without).await.err().unwrap());
+        assert!(error.contains("this palace is encrypted"), "{error}");
+        std::fs::write(&wrong, "00".repeat(32)).unwrap();
+        let error = format!("{:#}", Palace::open(&without).await.err().unwrap());
+        assert!(error.contains("does not belong"), "{error}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_query_is_mined_and_kept_up_to_date() {
+    let p = palace!("query");
+    let conn = p.store.conn().await.unwrap();
+    let t = format!("notes_{}", hex::encode(rand::random::<[u8; 6]>()));
+    conn.batch_execute(&format!(
+        "CREATE EXTENSION IF NOT EXISTS pgcrypto;
+         CREATE TABLE {t} (id bigint, title text, body text, secret bytea, team text, at timestamptz);
+         INSERT INTO {t} SELECT 9007199254740993 + i, 'note ' || i, 'about topic ' || i,
+             pgp_sym_encrypt('hidden word' || i, 'open sesame'), 'team ' || i % 2, now()
+         FROM generate_series(1, 150) i;"
+    ))
+    .await
+    .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let key = folder.path().join("field.key");
+    std::fs::write(&key, "open sesame\n").unwrap();
+    let definition = query::Definition {
+        query: Some(format!("SELECT * FROM {t} ORDER BY id -- all of them")),
+        meta: vec!["at".into()],
+        decrypt: vec![format!("secret=pgp:file:{}", key.display())],
+        room_column: Some("team".into()),
+        ..Default::default()
+    };
+    let options = query::Options { agent: "test".into(), ..Default::default() };
+    let run = |d: query::Definition, o: query::Options| {
+        let p = p.clone();
+        async move { query::mine(&p, "notes", d, o).await }
+    };
+    let look = query::Options { dry_run: true, ..options.clone() };
+    assert_eq!(run(definition.clone(), look).await.unwrap()["rows_filed"], 150);
+    assert_eq!(p.store.count(&Query::default()).await.unwrap(), 0);
+    let first = run(definition.clone(), options.clone()).await.unwrap();
+    assert_eq!((&first["rows_filed"], &first["success"]), (&json!(150), &json!(true)), "{first}");
+    assert!(first["note"].as_str().unwrap().contains("not encrypted"));
+
+    let source = "query:notes/9007199254741000";
+    let rows = p.store.source_rows(source).await.unwrap();
+    assert_eq!(rows[0].document, "title: note 7\nbody: about topic 7\nsecret: hidden word7");
+    assert_eq!((rows[0].meta("wing"), rows[0].meta("room")), ("notes", "team 1"));
+    assert!(rows[0].metadata["fields"]["at"].is_string());
+
+    // From now on the name is enough, also for an MCP client.
+    let args = json!({"source": "notes", "mode": "query"});
+    let again = call(&p, "mempalace_mine", args.clone()).await;
+    assert_eq!((&again["rows_filed"], &again["rows_unchanged"]), (&json!(0), &json!(150)));
+    assert!(
+        fails(&p, "mempalace_mine", json!({"source": "x", "mode": "query"}))
+            .await
+            .contains("no query")
+    );
+
+    // A moved drawer stays where it was put when its row changes.
+    let id = rows[0].id.clone();
+    let moved = json!({"drawer_id": id, "room": "chosen"});
+    call(&p, "mempalace_update_drawer", moved).await;
+    conn.batch_execute(&format!(
+        "UPDATE {t} SET body = repeat('longer text ', 200) WHERE title = 'note 7';
+         DELETE FROM {t} WHERE title = 'note 8';
+         INSERT INTO {t} VALUES (1, 'new', 'fresh', NULL, 'team 0', now());
+         UPDATE {t} SET secret = '\\xdead' WHERE title = 'note 9';"
+    ))
+    .await
+    .unwrap();
+    let prune = query::Options { prune: true, ..options.clone() };
+    let next = run(Default::default(), prune.clone()).await.unwrap();
+    assert_eq!((&next["rows_filed"], &next["rows_failed"]), (&json!(2), &json!(1)), "{next}");
+    // A row that cannot be read is not a row that is gone.
+    assert!(next["prune_skipped"].is_string());
+    let problem = next["problems"][0].as_str().unwrap();
+    assert!(problem.contains("9007199254741002") && problem.contains("secret"), "{problem}");
+    let rows = p.store.source_rows(source).await.unwrap();
+    assert!(rows.len() > 2);
+    let kept = rows.iter().find(|d| d.id == id).unwrap();
+    assert_eq!(kept.meta("room"), "chosen");
+
+    conn.batch_execute(&format!("UPDATE {t} SET secret = NULL WHERE title = 'note 9'"))
+        .await
+        .unwrap();
+    let next = run(Default::default(), prune.clone()).await.unwrap();
+    assert_eq!((&next["rows_gone"], &next["drawers_deleted"]), (&json!(1), &json!(1)), "{next}");
+
+    let empty = query::Definition {
+        query: Some(format!("SELECT * FROM {t} WHERE false")),
+        ..Default::default()
+    };
+    assert!(run(empty, prune).await.unwrap_err().to_string().contains("no rows"));
+    let writing = query::Definition {
+        query: Some("SELECT nextval('rustypalace.events_seq_seq') AS id, 'x' AS t".into()),
+        decrypt: vec![],
+        ..Default::default()
+    };
+    let error = query::mine(&p, "writes", writing, options.clone()).await.unwrap_err();
+    assert!(format!("{error:?}").contains("read-only"), "{error:?}");
+    let misspelt = query::Definition {
+        query: Some(format!("SELECT id, title FROM {t}")),
+        text: vec!["titel".into()],
+        ..Default::default()
+    };
+    let error = query::mine(&p, "other", misspelt, options).await.unwrap_err();
+    assert!(error.to_string().contains("no column titel"), "{error}");
+}
+
+#[tokio::test]
+async fn decrypted_rows_stay_secret_in_an_encrypted_palace() {
+    let (folder, key) = key_file();
+    let Some(s) = settings("query-sealed", &["--palace-key-file", &key]) else { return };
+    let (p, _) = Palace::create(&s, new_palace(true)).await.unwrap();
+    let field = folder.path().join("field.key");
+    std::fs::write(&field, "open sesame").unwrap();
+    let sql = "SELECT 1 AS id, pgp_sym_encrypt('zanzibar', 'open sesame') AS secret,
+                   'mombasa' AS place";
+    p.store
+        .conn()
+        .await
+        .unwrap()
+        .batch_execute("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+        .await
+        .unwrap();
+    let definition = query::Definition {
+        query: Some(sql.into()),
+        text: vec!["secret".into()],
+        meta: vec!["place".into()],
+        decrypt: vec![format!("secret=pgp:file:{}", field.display())],
+        ..Default::default()
+    };
+    let done = query::mine(&p, "q", definition, query::Options::default()).await.unwrap();
+    assert!(done["note"].is_null() && done["rows_filed"] == 1, "{done}");
+    let again = call(&p, "mempalace_mine", json!({"source": "q", "mode": "query"})).await;
+    assert_eq!(again["rows_unchanged"], 1);
+    let hits = call(&p, "mempalace_search", json!({"query": "zanzibar"})).await;
+    assert_eq!(hits["results"][0]["text"], "zanzibar");
+    let stored = dump(&p).await;
+    // Neither the text, nor other columns, nor the saved query can be read.
+    assert!(
+        !stored.contains("zanzibar") && !stored.contains("mombasa") && !stored.contains("sesame")
+    );
+}
+
+#[tokio::test]
+async fn an_encrypted_palace_finds_what_a_plain_one_finds() {
+    let (_folder, key) = key_file();
+    let Some(s) = settings("sealed-search", &["--palace-key-file", &key]) else { return };
+    let (sealed, _) = Palace::create(&s, new_palace(true)).await.unwrap();
+    // A second program with the same palace.
+    let other = Palace::open(&s).await.unwrap();
+    let plain = palace!("plain-search");
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    let words = ["red", "green", "blue", "apple", "pear", "plum", "sky", "sea", "sand", "stone"];
+    let mut rows = |from: usize, to: usize| -> Vec<(String, String, Value)> {
+        let mut text = || (0..6).map(|_| words[rng.random_range(0..10)]).collect::<Vec<_>>();
+        let row = |i: usize| {
+            let meta = json!({"wing": format!("w{}", i % 3), "room": "r", "source_file": "f"});
+            (format!("d{i:04}"), text().join(" "), meta)
+        };
+        (from..to).map(row).collect()
+    };
+    let batches = [rows(0, 300), rows(200, 400)];
+    for (round, batch) in batches.iter().enumerate() {
+        let new = || batch.iter().map(|(id, text, meta)| drawer(id, text, meta.clone())).collect();
+        let gone: Vec<String> = (0..round * 50).map(|i| format!("d{i:04}")).collect();
+        for p in [&sealed, &*plain] {
+            p.file(new(), Change { delete: gone.clone(), ..Change::default() }).await.unwrap();
+        }
+        for p in [&sealed, &other] {
+            for (ask, wing) in [("red apple", None), ("sea of sand", Some("w1")), ("plum", None)] {
+                let query = Query { filter: wing.map(|w| json!({"wing": w})), ..Query::default() };
+                let vector = p.embedder().await.unwrap().embed(vec![ask.into()]).await.unwrap();
+                let look = |s: Vec<rustypalace::store::Drawer>| -> Vec<(String, i64)> {
+                    let round = |d: f64| (d * 1e4).round() as i64;
+                    s.into_iter().map(|d| (d.id, round(d.distance.unwrap()))).collect()
+                };
+                let [a, b] = [
+                    look(p.store.nearest(&vector[0], 1000, &query).await.unwrap()),
+                    look(plain.store.nearest(&vector[0], 1000, &query).await.unwrap()),
+                ];
+                assert!(a.len() > 80);
+                // Rounding may swap neighbours, so compare them as sets.
+                let set = |v: Vec<_>| v.into_iter().collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(set(a), set(b), "{ask}");
+                let [a, b] = [&p.store, &plain.store].map(|s| s.lexical(ask, None, 1000, &query));
+                let ids = |s: Vec<rustypalace::store::Drawer>| {
+                    set(s.into_iter().map(|d| (d.id, 0)).collect())
+                };
+                assert_eq!(ids(a.await.unwrap()), ids(b.await.unwrap()), "{ask}");
+            }
+            let ids = ["d0210".to_owned(), "d0220".into()];
+            let [a, b] = [&p.store, &plain.store].map(|s| s.average(&ids));
+            let (a, b) = (a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
+            assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-5));
+            let targets = vec![a, vec![0.5; 384]];
+            let all = Query::default();
+            let [x, y] = [&p.store, &plain.store].map(|s| s.closest(&all, targets.clone()));
+            let look = |c: Vec<rustypalace::store::Closest>| -> Vec<(String, usize)> {
+                c.into_iter().map(|c| (c.id, c.best.unwrap().0)).collect()
+            };
+            assert_eq!(look(x.await.unwrap()), look(y.await.unwrap()));
+        }
     }
 }

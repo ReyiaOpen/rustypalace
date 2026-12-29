@@ -23,9 +23,29 @@ rustypalace mine ~/.claude/projects --convos --wing chats
 rustypalace search "why did we choose this database"
 ```
 
-The first search or mine downloads the all-MiniLM-L6-v2 model (about 80 MB) and checks its hash.
+In a terminal, `init` asks which embedding model a new palace should use. The first search or mine
+downloads that model and checks its hash.
 After that, no text leaves your machine unless you name a language model or embedding server on
 another one.
+
+## Pick a model for each palace
+
+The embedding model turns text into the vectors that search compares. Pick it when you create a
+palace, and later commands, hooks and MCP servers use it without being told:
+
+```sh
+rustypalace init --palace ~/.mempalace/notes --embedder gemma
+```
+
+| `--embedder` | Model |
+| --- | --- |
+| `minilm` | all-MiniLM-L6-v2, run locally. Small (80 MB), fast, and trained on English. The default, as in Python MemPalace. |
+| `gemma` | EmbeddingGemma 300M, run locally on the CPU. Knows more than 100 languages (330 MB). Much slower: 172 drawers took 84 seconds on 4 cores. Use of the model falls under the [Gemma terms](https://ai.google.dev/gemma/terms). |
+| `http` | Any OpenAI-compatible endpoint, such as Ollama, named by `--embed-url` and `--embed-model`. The key (`RUSTYPALACE_EMBED_KEY`) is not saved. |
+| `hash` | No model. Finds shared words, not shared meaning. |
+
+Vectors of two models cannot be compared, so a palace refuses any other model once it holds
+something. To change the model, create another palace and mine again.
 
 ## What it reads
 
@@ -35,11 +55,87 @@ another one.
 | `mine FOLDER --mode convos` | Chats from Claude Code, Claude.ai, ChatGPT, Codex, Gemini, Slack and others. `--extract general` files decisions, preferences, milestones, problems and emotions in place of whole exchanges. |
 | `mine FOLDER --mode extract` | PDF, Word, PowerPoint, Excel, RTF and EPUB files. |
 | `mine FOLDER --mode media` | Images, audio and video. Needs a model that embeds them; see below. |
+| `mine-query NAME --query SQL` | The rows of a PostgreSQL query; see below. |
 | `sweep FOLDER` | Every message of Claude Code sessions, one drawer each, as a safety net beside mining. |
 | `diary FOLDER` | Daily notes named by date, such as `2026-05-01.md`, one drawer or more for each `## ` entry. |
 | `split FOLDER` | Cuts transcript files that hold several sessions into one file each. |
 
 Files that did not change are skipped. When a chat changes, its earlier text is kept as a revision.
+
+## Mine a database
+
+`mine-query` puts a palace on top of data in PostgreSQL. You choose the query, and each row it returns
+becomes a drawer, or more if it is long:
+
+```sh
+export RUSTYPALACE_SOURCE_DSN=postgresql://reader@db.example/shop?sslmode=require
+rustypalace mine-query tickets --query "SELECT id, subject, body, team, notes FROM tickets" \
+    --room-column team --decrypt notes=pgp:env:NOTES_KEY
+rustypalace mine-query tickets                 # later: only new and changed rows
+rustypalace mine-query tickets --every 300     # keep looking every five minutes
+```
+
+The query is saved in the palace under its name, without passwords or keys. MCP clients can run a saved
+query again (`mempalace_mine` with `mode: query`), but cannot bring their own. Without
+`RUSTYPALACE_SOURCE_DSN` or `--dsn-env`, the palace's own database is read.
+
+- The query runs in a read-only transaction. Use a role that can only read what you want mined.
+- `--id` names the columns that identify a row (default: `id`). They become part of the drawer's source.
+- `--text` picks the columns to remember (default: all others), and `--meta` keeps columns beside them.
+- `--prune` deletes the drawers of rows that the query no longer returns. It does nothing if the query
+  returns no rows or some rows could not be read.
+
+**Encrypted columns.** `--decrypt COLUMN=METHOD` decrypts a column before it is filed. The key comes from
+`RUSTYPALACE_FIELD_KEY`, or from another variable or a file (`COLUMN=METHOD:env:NAME`,
+`COLUMN=METHOD:file:PATH`), never from the command line. Values may be `bytea`, hexadecimal or base64.
+
+| Method | Reads |
+| --- | --- |
+| `pgp` | What pgcrypto's `pgp_sym_encrypt` and `pgp_pub_encrypt` make. The key is the password, or a private key without a password. |
+| `fernet` | Tokens of Python's `cryptography` package. |
+| `aes-gcm` | AES-GCM with a 12-byte nonce in front, and the tag before or after the text. Also `nonce:tag:text`, as many Node.js programs write it. |
+| `aes-cbc` | AES-CBC with PKCS#7 padding and the 16-byte IV in front, or `iv:text`. |
+
+AES keys are 16, 24 or 32 bytes in hexadecimal or base64. The decryption happens in RustyPalace, so the
+source database never sees the key. A row that cannot be decrypted is reported and skipped. **The palace
+then holds the decrypted text**, so encrypt the palace too, or protect it like the source.
+
+## Encrypt a palace
+
+```sh
+rustypalace init --encrypt
+```
+
+An encrypted palace keeps ciphertext in PostgreSQL (AES-256-GCM), and RustyPalace decrypts it on your
+machine. `init` writes a new key to `~/.mempalace/keys`, unless `--palace-key-file` or
+`RUSTYPALACE_PALACE_KEY` names one. **Without the key the palace is lost, so keep a copy.** Other machines
+need the same key. Only a new palace can be encrypted, and servers that already had it open must be
+restarted.
+
+| Encrypted | Still readable in the database |
+| --- | --- |
+| The text of drawers, closets, summaries and earlier versions | Names of wings, rooms and halls, and the tunnels between them, which can name a person or topic |
+| Vectors | Paths and names of source files, and the ids of mined rows |
+| Names of people and things in drawers, facts and hallways | The verbs of facts, their dates, and which facts share a name |
+| Bodies of messages and artifacts, and saved queries | Who sent messages to whom, their topics, all times and sizes |
+
+It protects against someone who can read the database, its backups or its disk. It does not protect
+against someone on your machine, or an MCP client with a key to your server. Plans that the reorganising
+commands write to `~/.mempalace/plans` are not encrypted. Someone who can write to the database could
+still delete, swap or restore old rows unnoticed.
+
+PostgreSQL cannot search what it cannot read, so the first search loads the vectors and hashes of the
+words into memory, and later ones only load what changed. On 4 cores, with MiniLM-sized vectors:
+
+| Drawers | Loading | Memory | Search |
+| --- | --- | --- | --- |
+| 10,000 | 0.2 s | 40 MB | 6 ms |
+| 100,000 | 2.3 s | 250 MB | 50 ms |
+
+Every command that searches loads the palace again, so use `mcp` or `serve` for a large one. Vector and
+word indexes do not apply, and Python MemPalace cannot read an encrypted palace.
+
+## Setup, source code and media
 
 **Setup.** `init FOLDER` finds projects by their manifests and git history, people by their commits
 and by how the text speaks of them, and rooms by folder names. It asks you to confirm (`--yes`
@@ -154,7 +250,6 @@ does it once.
 | `pg index --precision` | `full`, `half` (16-bit floats) or `binary` (one bit per dimension, re-ranked with the full vectors). |
 | `--lexical` | `fts` (full text), `trgm` (substrings), or `auto`, which picks trigrams for Chinese and Japanese. |
 | `--fusion` | `weighted` or `rrf` (reciprocal rank fusion). |
-| `--embedder` | `minilm` (local), `http` (any OpenAI-compatible endpoint, such as Ollama) or `hash` (no model). |
 
 Filters always run inside PostgreSQL. When an index returns too few rows, the search is repeated
 without it, so a narrow filter does not lose results. `rustypalace --help` lists every setting.
@@ -176,6 +271,9 @@ text, and each skips what the other has filed. MemPalace 3.12.1 cuts chats a lit
   search it. A file stays as it is until it changes, and then the program that mines it next decides
   how it is cut. Python skips some files that RustyPalace reads, such as Dockerfiles and notebooks.
 - Text from office documents differs in details such as empty table cells.
+- Both can use one palace with EmbeddingGemma: they take the same model file and make the same vectors.
+  Python has to be told with `MEMPALACE_EMBEDDING_MODEL=embeddinggemma`. RustyPalace leaves a note in the
+  palace folder by which Python refuses another model.
 - The knowledge graph, tunnels, hallways and logstream are separate. Python keeps them in local
   files; RustyPalace keeps them in the `rustypalace` schema.
 
