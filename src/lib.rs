@@ -8,6 +8,7 @@ pub mod filter;
 pub mod graph;
 pub mod hooks;
 pub mod http;
+pub mod import;
 pub mod kg;
 pub mod llm;
 pub mod logstream;

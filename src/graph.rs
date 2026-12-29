@@ -9,7 +9,7 @@ use tokio_postgres::Row;
 
 use crate::mine::spelling::{canonical, is_generic};
 use crate::store::{Query, Store};
-use crate::text::{preview, sha256_hex, tunnel_id, wing_slug};
+use crate::text::{parse_instant, preview, sha256_hex, tunnel_id, wing_slug};
 
 #[derive(Default)]
 struct Room {
@@ -199,6 +199,47 @@ pub async fn create_tunnel(store: &Store, a: End<'_>, b: End<'_>, label: &str) -
         )
         .await?;
     Ok(tunnel(&row))
+}
+
+/// Adds the tunnels of another palace whose wings are both here. Returns how many were new, and
+/// how many lead to other wings.
+pub async fn restore_tunnels(
+    store: &Store,
+    tunnels: &[Value],
+    wings: &BTreeSet<String>,
+) -> Result<(u64, usize)> {
+    let sql = "INSERT INTO rustypalace.tunnels (palace, id, source_wing, source_room, target_wing,
+                   target_room, label, source_drawer_id, target_drawer_id, kind, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, now()))
+               ON CONFLICT DO NOTHING";
+    let conn = store.conn().await?;
+    let (mut added, mut other) = (0, 0);
+    for tunnel in tunnels {
+        let text = |v: &Value| v.as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+        let end = |side: &str| Some((text(&tunnel[side]["wing"])?, text(&tunnel[side]["room"])?));
+        let (Some(a), Some(b)) = (end("source"), end("target")) else { continue };
+        if !wings.contains(&a.0) || !wings.contains(&b.0) {
+            other += 1;
+            continue;
+        }
+        let id = text(&tunnel["id"]).unwrap_or_else(|| tunnel_id((&a.0, &a.1), (&b.0, &b.1)));
+        let at = text(&tunnel["created_at"]).and_then(|t| parse_instant(&t, "created_at").ok());
+        let args: [&(dyn tokio_postgres::types::ToSql + Sync); 11] = [
+            &store.palace_key,
+            &id,
+            &a.0,
+            &a.1,
+            &b.0,
+            &b.1,
+            &tunnel["label"].as_str().unwrap_or_default(),
+            &text(&tunnel["source"]["drawer_id"]),
+            &text(&tunnel["target"]["drawer_id"]),
+            &tunnel["kind"].as_str().unwrap_or("explicit"),
+            &at,
+        ];
+        added += conn.execute(sql, &args).await?;
+    }
+    Ok((added, other))
 }
 
 pub async fn list_tunnels(store: &Store, wing: Option<&str>) -> Result<Vec<Value>> {

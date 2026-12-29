@@ -912,6 +912,30 @@ impl Store {
         self.write_revision(&self.conn().await?, drawer_id, document, meta).await
     }
 
+    /// Adds an earlier text from another palace, unless it is here already.
+    pub async fn restore_revision(
+        &self,
+        id: &str,
+        document: &str,
+        meta: &Value,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut conn = self.conn().await?;
+        let c = &self.settings.collection;
+        let sql = "SELECT 1 FROM rustypalace.revisions
+                   WHERE palace = $1 AND collection = $2 AND drawer_id = $3 AND replaced_at = $4";
+        if conn.query_opt(sql, &[&self.palace_key, c, &id, &at]).await?.is_some() {
+            return Ok(false);
+        }
+        let tx = conn.transaction().await?;
+        self.write_revision(&tx, id, document, meta).await?;
+        let sql = "UPDATE rustypalace.revisions SET replaced_at = $4
+                   WHERE palace = $1 AND collection = $2 AND drawer_id = $3 AND replaced_at = now()";
+        tx.execute(sql, &[&self.palace_key, c, &id, &at]).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub async fn drop_revisions(&self, ids: &[String]) -> Result<u64> {
         let sql = "DELETE FROM rustypalace.revisions
                    WHERE palace = $1 AND collection = $2 AND drawer_id = ANY($3)";
@@ -942,6 +966,16 @@ impl Store {
             }
         }
         Ok(sql)
+    }
+
+    /// Which of these drawers are stored.
+    pub async fn known(&self, ids: &[String]) -> Result<HashSet<String>> {
+        if ids.is_empty() || !self.exists().await? {
+            return Ok(HashSet::new());
+        }
+        let sql = format!("SELECT id FROM {} WHERE {} AND id = ANY($1)", self.table, self.scope);
+        let rows = self.conn().await?.query(&sql, &[&ids]).await?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
     }
 
     pub async fn get(&self, ids: &[String]) -> Result<Vec<Drawer>> {

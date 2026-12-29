@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::config::{EmbedderKind, Settings};
 use crate::embed::{GEMMA_NAME, HASH_NAME, MINILM_NAME};
+use crate::import;
 use crate::seal::Seal;
 use crate::store::Store;
 
@@ -110,10 +111,11 @@ async fn found(store: &Store) -> Result<Option<Model>> {
     Ok(note[&store.settings.collection]["model_name"].as_str().map(Model::named))
 }
 
-const PYTHON_NOTE: &str = "mempalace_embedder.json";
+pub const PYTHON_NOTE: &str = "mempalace_embedder.json";
 
 /// Leaves the note by which Python MemPalace knows the model of a palace, so that it refuses to
-/// mix vectors too. It only matters on machines where both programs run.
+/// mix vectors too. It only matters on machines where both programs run. The note of a palace that
+/// MemPalace stores in another place is about those vectors, and stays as it is.
 fn note_for_python(settings: &Settings, model: &Model) -> Result<()> {
     let (name, dimension) = match model.kind {
         EmbedderKind::Minilm => ("minilm", 384),
@@ -121,6 +123,9 @@ fn note_for_python(settings: &Settings, model: &Model) -> Result<()> {
         _ => return Ok(()),
     };
     let folder = settings.palace_path();
+    if import::holds_python_palace(Path::new(&folder)) {
+        return Ok(());
+    }
     let path = Path::new(&folder).join(PYTHON_NOTE);
     let mut note = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?,
@@ -150,8 +155,8 @@ async fn is_empty(store: &Store) -> Result<bool> {
 /// What to do about a palace that is being created.
 pub struct Creation {
     pub encrypt: bool,
-    /// Asks for a model when none was named. Called only for a palace that is new.
-    pub ask: fn() -> Result<Option<EmbedderKind>>,
+    /// Picks a model when none was named. Called only for a palace that is new.
+    pub ask: Box<dyn Fn() -> Result<Option<EmbedderKind>> + Send + Sync>,
 }
 
 /// Completes `settings` with what is recorded about the palace, and checks that the two agree.

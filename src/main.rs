@@ -13,6 +13,7 @@ use rustypalace::engine::{self, Build};
 use rustypalace::graph;
 use rustypalace::hooks;
 use rustypalace::http::{self, HttpOptions};
+use rustypalace::import;
 use rustypalace::llm::{self, Llm};
 use rustypalace::mcp::{self, Server};
 use rustypalace::mesh;
@@ -54,6 +55,18 @@ enum Command {
         encrypt: bool,
         #[command(flatten)]
         llm: llm::Options,
+    },
+    /// Move a palace of Python MemPalace into PostgreSQL, without mining anything again.
+    ///
+    /// Reads palaces in Chroma, SQLite, Qdrant and Milvus, and leaves them as they are. Facts,
+    /// tunnels, messages and earlier texts come along. Stop MemPalace first. Run it again to
+    /// finish an import that was stopped.
+    Import {
+        #[command(flatten)]
+        options: import::Options,
+        /// Encrypt the new palace. Makes a key if there is none.
+        #[arg(long)]
+        encrypt: bool,
     },
     /// Run the MCP server on standard input and output.
     Mcp {
@@ -541,13 +554,20 @@ async fn start() -> Result<()> {
         other => other,
     };
 
+    let create = async |encrypt: bool, ask: Box<dyn Fn() -> _ + Send + Sync>| {
+        let (palace, say) = Palace::create(&cli.settings, Creation { encrypt, ask }).await?;
+        say.iter().for_each(|line| eprintln!("{line}"));
+        anyhow::Ok(palace)
+    };
     let palace = match &command {
-        Command::Init { yes, encrypt, .. } => {
-            let creation =
-                Creation { encrypt: *encrypt, ask: if *yes { || Ok(None) } else { ask_model } };
-            let (palace, say) = Palace::create(&cli.settings, creation).await?;
-            say.iter().for_each(|line| eprintln!("{line}"));
-            palace
+        Command::Init { yes: true, encrypt, .. } => create(*encrypt, Box::new(|| Ok(None))).await?,
+        Command::Init { encrypt, .. } => create(*encrypt, Box::new(ask_model)).await?,
+        Command::Import { options, encrypt } if !options.dry_run => {
+            // Found first, so that a wrong folder does not make a palace.
+            let source = import::Source::find(&cli.settings, options)?;
+            let collection = cli.settings.collection.clone();
+            let ask = move || source.pick_model(&collection).map(Some);
+            create(*encrypt, Box::new(ask)).await?
         }
         _ => Palace::open(&cli.settings).await?,
     };
@@ -578,6 +598,10 @@ async fn start() -> Result<()> {
             if setup::run(&palace.store.settings, &folder, model.as_ref(), options).await? {
                 show(&call("mempalace_mine", json!({"source": folder})).await?);
             }
+        }
+        Command::Import { options, .. } => {
+            let source = import::Source::find(&palace.store.settings, &options)?;
+            show(&palace.import(source).await?);
         }
         Command::Mcp { read_only } => {
             let access = Access { write: !read_only, files: !read_only };

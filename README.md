@@ -28,6 +28,20 @@ downloads that model and checks its hash.
 After that, no text leaves your machine unless you name a language model or embedding server on
 another one.
 
+## Switch from MemPalace
+
+```sh
+rustypalace import ~/.mempalace/palace
+```
+
+This moves a palace that Python MemPalace made into PostgreSQL, with its facts, tunnels and messages. It
+reads all of MemPalace's storage formats: Chroma, SQLite, Qdrant and Milvus. Nothing is mined again, and
+the old palace stays as it is. [How to switch](docs/switching.md) has the steps.
+
+Mining with MiniLM is about four times as fast as in MemPalace, and about 2.5 times as fast when
+MemPalace is told to use all cores (its default is half). [The comparison](docs/speed.md) has the figures, and how to
+repeat them.
+
 ## Pick a model for each palace
 
 The embedding model turns text into the vectors that search compares. Pick it when you create a
@@ -45,7 +59,8 @@ rustypalace init --palace ~/.mempalace/notes --embedder gemma
 | `hash` | No model. Finds shared words, not shared meaning. |
 
 Vectors of two models cannot be compared, so a palace refuses any other model once it holds
-something. To change the model, create another palace and mine again.
+something. To change the model, create another palace and mine again. `import` can do this for a palace
+of Python MemPalace.
 
 ## Make the local models faster
 
@@ -314,7 +329,8 @@ text, and each skips what the other has filed. MemPalace 3.12.1 cuts chats a lit
   Python has to be told with `MEMPALACE_EMBEDDING_MODEL=embeddinggemma`. RustyPalace leaves a note in the
   palace folder by which Python refuses another model.
 - The knowledge graph, tunnels, hallways and logstream are separate. Python keeps them in local
-  files; RustyPalace keeps them in the `rustypalace` schema.
+  files; RustyPalace keeps them in the `rustypalace` schema. `rustypalace import` copies what is in the
+  files.
 
 ## Why not pg_sorted_heap or Apache AGE
 
@@ -335,7 +351,8 @@ Some forks use these PostgreSQL extensions. RustyPalace uses neither for now.
 
 ## Not ported
 
-- Storage other than PostgreSQL (ChromaDB, SQLite, Qdrant, Milvus)
+- Storage other than PostgreSQL. Palaces in Chroma, SQLite, Qdrant and Milvus can be
+  [imported](docs/switching.md), but not used in place
 - `hallways --prune-spellings`, because two spellings of one name are never stored here, and
   `kg import-legacy`, which copies facts between SQLite files
 - The background daemon, backups, and repair of damaged local databases

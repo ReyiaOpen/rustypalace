@@ -873,7 +873,7 @@ fn key_file() -> (tempfile::TempDir, String) {
 }
 
 fn new_palace(encrypt: bool) -> Creation {
-    Creation { encrypt, ask: || Ok(None) }
+    Creation { encrypt, ask: Box::new(|| Ok(None)) }
 }
 
 /// Everything the database holds for this palace, as one text.

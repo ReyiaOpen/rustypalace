@@ -1,13 +1,18 @@
 //! Temporal knowledge graph: facts with a start and an end.
 
+use std::collections::HashMap;
+
 use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
 use deadpool_postgres::Transaction;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
+use tokio_postgres::types::ToSql;
 
 use crate::store::Store;
 use crate::text::{
-    entity_id, now_iso, now_z, predicate_key, temporal_end, temporal_start, triple_id,
+    entity_id, now_iso, now_z, predicate_key, sanitize_temporal, temporal_end, temporal_start,
+    triple_id,
 };
 
 /// SQL that turns date-only values into the instant they start or end at.
@@ -29,6 +34,28 @@ pub struct Fact {
     pub subject: String,
     pub predicate: String,
     pub object: String,
+}
+
+/// A name in the graph of another palace.
+pub struct Entity {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub properties: Value,
+    pub created: Option<DateTime<Utc>>,
+}
+
+/// A fact in the graph of another palace. Its ends are ids there.
+pub struct Triple {
+    pub id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub confidence: f64,
+    pub source: Provenance,
+    pub recorded: Option<DateTime<Utc>>,
 }
 
 pub struct Graph<'a> {
@@ -193,6 +220,74 @@ impl<'a> Graph<'a> {
             check_order(row.get(0), Some(ended))?; // An error rolls the update back.
         }
         Ok(rows.len() as u64)
+    }
+
+    /// Adds the facts of another palace, with their ids and times. Those that are here already
+    /// stay as they are. Returns how many were new.
+    pub async fn restore(&self, entities: &[Entity], triples: &[Triple]) -> Result<u64> {
+        let mut conn = self.store.conn().await?;
+        let tx = conn.transaction().await?;
+        self.lock(&tx).await?;
+        let named = tx
+            .prepare(
+                "INSERT INTO rustypalace.entities AS e (palace, id, name, type, properties, created_at)
+                 VALUES ($1, $2, $3, $4, $5, COALESCE($6, now()))
+                 ON CONFLICT (palace, id) DO UPDATE SET type = EXCLUDED.type
+                     WHERE e.type = 'unknown' AND EXCLUDED.type <> 'unknown'",
+            )
+            .await?;
+        // Older versions of MemPalace made ids in another way, so each one is looked up.
+        let mut ids: HashMap<&str, String> = HashMap::new();
+        for e in entities {
+            let (id, name) = (self.id(&e.name), self.store.hide(&e.name)?);
+            let properties = self.store.hide_value(&e.properties)?;
+            let args: [&(dyn ToSql + Sync); 6] =
+                [&self.palace(), &id, &name, &e.kind, &properties, &e.created];
+            tx.execute(&named, &args).await?;
+            ids.insert(&e.id, id);
+        }
+        let fact = tx
+            .prepare(
+                "INSERT INTO rustypalace.triples (palace, id, subject, predicate, object, valid_from,
+                     valid_to, confidence, source_closet, source_file, source_drawer_id, extracted_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12, now()))
+                 ON CONFLICT DO NOTHING",
+            )
+            .await?;
+        let mut added = 0;
+        for t in triples {
+            for end in [&t.subject, &t.object] {
+                if !ids.contains_key(end.as_str()) {
+                    let id = self.entity(&tx, &end.replace('_', " ")).await?;
+                    ids.insert(end, id);
+                }
+            }
+            // Old versions took any text as a time. One that cannot be read is kept as it is.
+            let time = |t: &Option<String>| {
+                sanitize_temporal(t.as_deref(), "time").unwrap_or_else(|_| t.clone())
+            };
+            added += tx
+                .execute(
+                    &fact,
+                    &[
+                        &self.palace(),
+                        &self.store.private(&t.id),
+                        &ids[t.subject.as_str()],
+                        &predicate_key(&t.predicate),
+                        &ids[t.object.as_str()],
+                        &time(&t.from),
+                        &time(&t.to),
+                        &t.confidence,
+                        &t.source.closet,
+                        &t.source.file,
+                        &t.source.drawer,
+                        &t.recorded,
+                    ],
+                )
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(added)
     }
 
     /// Ends an open fact. Returns how many facts matched.

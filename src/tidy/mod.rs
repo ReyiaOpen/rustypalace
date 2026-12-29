@@ -57,7 +57,10 @@ impl Palace {
 
     /// Rebuilds hallways after drawers changed wing or room, except for wings that are too large
     /// to do that without being asked.
-    async fn refresh_hallways(&self, wings: impl IntoIterator<Item = &str>) -> Result<Value> {
+    pub(crate) async fn refresh_hallways(
+        &self,
+        wings: impl IntoIterator<Item = &str>,
+    ) -> Result<Value> {
         let most = self.store.settings.hallway_max_drawers;
         let (mut built, mut skipped) = (Map::new(), Vec::new());
         for wing in wings {
