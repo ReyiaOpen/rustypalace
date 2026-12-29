@@ -202,6 +202,9 @@ pub struct Settings {
     /// Correct typing mistakes in what the user wrote when mining chats.
     #[arg(long, global = true, env = "MEMPALACE_CONVO_SPELLCHECK")]
     pub spellcheck: bool,
+    /// Leave out the scanned pages of PDFs, instead of reading them with text recognition.
+    #[arg(long, global = true, env = "RUSTYPALACE_NO_OCR")]
+    pub no_ocr: bool,
     /// Folder with the files of confirmed names, shared with Python MemPalace.
     #[arg(long, global = true, env = "RUSTYPALACE_STATE_DIR")]
     pub state_dir: Option<PathBuf>,

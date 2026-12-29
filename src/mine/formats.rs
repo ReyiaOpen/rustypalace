@@ -4,14 +4,16 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use anyhow::{Context, Result, bail, ensure};
-use calamine::{Data, Reader};
+use anyhow::{Context, Error, Result, bail, ensure};
+use calamine::{Data, Reader as _};
+use rayon::prelude::*;
 use regex::Regex;
 use roxmltree::{Document, Node};
 
 use super::source;
+use crate::ocr::{Pages, Reader};
 
 const EXTENSIONS: &[&str] = &["pdf", "docx", "pptx", "xlsx", "rtf", "epub"];
 /// The most text to unpack from one part of a file. Small archives can unpack to anything.
@@ -38,17 +40,25 @@ fn is_offloaded(_: &Path) -> bool {
 pub struct Extracted {
     pub text: String,
     pub mtime: f64,
+    /// How many pages were read as pictures.
+    pub scanned: usize,
+    /// Why some pages were left out, when that may be different the next time.
+    pub unread: Option<Error>,
 }
 
-pub fn extract(path: &Path) -> Result<Extracted> {
+pub fn extract(path: &Path, reader: GetReader) -> Result<Extracted> {
     ensure!(!is_offloaded(path), "is stored in iCloud only; download it first");
     let (raw, meta) = source::read_bytes(path, source::MAX_FILE)?;
     let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    let (mut scanned, mut unread) = (0, None);
     let text = if raw.is_empty() {
         String::new()
     } else {
         match extension.as_str() {
-            "pdf" => pdf(&raw),
+            "pdf" => pdf(&raw, reader).map(|found| {
+                (scanned, unread) = (found.scanned, found.unread);
+                found.text
+            }),
             "docx" => docx(&raw),
             "pptx" => pptx(&raw),
             "xlsx" => xlsx(&raw),
@@ -58,50 +68,109 @@ pub fn extract(path: &Path) -> Result<Extracted> {
         }
         .with_context(|| format!("cannot read the {extension} file"))?
     };
-    Ok(Extracted { text, mtime: source::mtime(&meta) })
+    Ok(Extracted { text, mtime: source::mtime(&meta), scanned, unread })
 }
 
 // ---------------------------------------------------------------- PDF
 
-fn pdf(raw: &[u8]) -> Result<String> {
-    // The library stops with a panic on some files that break the PDF rules.
-    let guard = |work: &mut dyn FnMut() -> Result<String>| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-            .unwrap_or_else(|_| bail!("the PDF breaks the format's rules"))
-    };
-    let mut doc = None;
-    guard(&mut || {
+/// Gets the models that read scanned pages, or `None` if that is turned off. It is only called when
+/// there is such a page, because the models may have to be downloaded.
+pub type GetReader<'a> = &'a dyn Fn() -> Result<Option<Arc<Reader>>>;
+
+/// A page with fewer letters is read as a picture too, if it has pictures. Scanners and offices
+/// add a line such as a page number or a stamp to the pictures.
+const FEW: usize = 50;
+
+fn letters(text: &str) -> usize {
+    text.chars().filter(|c| c.is_alphanumeric()).count()
+}
+
+/// Whether most of the text is nonsense, because the PDF does not say which letters it shows.
+fn garbled(text: &str) -> bool {
+    let odd = |c: &char| matches!(c, '\u{fffd}' | '\u{e000}'..='\u{f8ff}') || c.is_control();
+    let shown = text.chars().filter(|c| !c.is_whitespace());
+    shown.clone().filter(odd).count() * 3 > shown.count()
+}
+
+struct Pdf {
+    text: String,
+    scanned: usize,
+    unread: Option<Error>,
+}
+
+/// The libraries stop with a panic on some files that break the PDF rules.
+fn guard<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| bail!("the PDF breaks the format's rules"))
+}
+
+fn pdf(raw: &[u8], reader: GetReader) -> Result<Pdf> {
+    let doc = guard(|| {
         let mut read = pdf_extract::Document::load_mem(raw)?;
         if read.is_encrypted() {
             read.decrypt("").ok().context("a password is needed")?;
         }
-        doc = Some(read);
-        Ok(String::new())
+        Ok(read)
     })?;
-    let doc = doc.context("the PDF has no content")?;
-    let (mut pages, mut failed) = (Vec::new(), None);
-    for number in doc.get_pages().into_keys() {
-        let page = guard(&mut || {
+    let mut pages: Vec<Result<String>> = Vec::new();
+    let mut pictures = Vec::new();
+    for (number, id) in doc.get_pages() {
+        let page = guard(|| {
             let mut text = String::new();
             let mut output = pdf_extract::PlainTextOutput::new(&mut text);
             pdf_extract::output_doc_page(&doc, &mut output, number)?;
-            Ok(text)
+            let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+            Ok(lines.join("\n").trim().to_owned())
         });
-        match page {
-            Ok(text) => {
-                let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
-                pages.push(lines.join("\n").trim().to_owned());
+        let has_pictures = || doc.get_page_images(id).is_ok_and(|all| !all.is_empty());
+        let as_picture = page.as_deref().map_or(true, |text| {
+            text.is_empty() || garbled(text) || (letters(text) < FEW && has_pictures())
+        });
+        pictures.extend(as_picture.then_some(pages.len()));
+        pages.push(page);
+    }
+    let (mut scanned, mut unread) = (0, None);
+    let reader = if pictures.is_empty() { Ok(None) } else { reader() };
+    match reader {
+        Ok(Some(reader)) => {
+            let read = guard(|| Pages::open(raw)).map(|drawn| {
+                let read = |i: &usize| (*i, guard(|| reader.page(drawn.draw(*i)?)));
+                pictures.par_iter().map(read).collect::<Vec<_>>()
+            });
+            let read = read.unwrap_or_else(|e| {
+                tracing::warn!("the pages of a PDF cannot be drawn: {e:#}");
+                vec![]
+            });
+            for (i, text) in read {
+                let had = pages[i].as_deref().ok().filter(|t| !garbled(t)).map_or(0, letters);
+                match text {
+                    Ok(text) if letters(&text) > had => {
+                        pages[i] = Ok(text);
+                        scanned += 1;
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("page {} of a PDF cannot be read: {e:#}", i + 1),
+                }
             }
+        }
+        Ok(None) => {}
+        Err(e) => unread = Some(e.context("cannot read the scanned pages")),
+    }
+    let mut failed = None;
+    let mut texts = Vec::new();
+    for (i, page) in pages.into_iter().enumerate() {
+        match page {
+            Ok(text) => texts.push(text),
             Err(e) => {
-                tracing::warn!("page {number} of a PDF was left out: {e:#}");
+                tracing::warn!("page {} of a PDF was left out: {e:#}", i + 1);
                 failed = Some(e);
             }
         }
     }
-    pages.retain(|p| !p.is_empty());
+    texts.retain(|t| !t.is_empty());
     match failed {
-        Some(e) if pages.is_empty() => Err(e),
-        _ => Ok(pages.join("\n\n")),
+        Some(e) if texts.is_empty() && unread.is_none() => Err(e),
+        _ => Ok(Pdf { text: texts.join("\n\n"), scanned, unread }),
     }
 }
 
@@ -905,10 +974,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scans_wait_until_they_can_be_read() {
+        let scan = Path::new("tests/scans/lease.pdf");
+        let found = extract(scan, &|| bail!("no network")).unwrap();
+        assert_eq!((found.text.as_str(), found.scanned), ("", 0));
+        assert!(format!("{:#}", found.unread.unwrap()).ends_with("no network"));
+        let off = extract(scan, &|| Ok(None)).unwrap();
+        assert!(off.text.is_empty() && off.unread.is_none());
+        assert!(garbled("\u{fffd}\u{e001}a \u{fffd}\u{f8ff}") && !garbled("Søren (ø)\n2026"));
+        assert!(!garbled(""));
+    }
+
+    #[test]
     #[ignore = "prints the text of the files named in RUSTYPALACE_DOCS"]
     fn show() {
         for file in std::env::var("RUSTYPALACE_DOCS").unwrap().split_whitespace() {
-            match extract(Path::new(file)) {
+            match extract(Path::new(file), &|| Ok(None)) {
                 Ok(found) => println!("===== {file}\n{}", found.text),
                 Err(e) => println!("===== {file}\nERROR {e:#}"),
             }

@@ -546,6 +546,34 @@ async fn documents_are_mined_once() {
     assert!(list.to_string().contains("until June"), "{list}");
 }
 
+/// The scan has three languages and no text of its own.
+#[tokio::test]
+#[ignore = "downloads the models that read scans"]
+async fn scans_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy("tests/scans/lease.pdf", dir.path().join("lease.pdf")).unwrap();
+    let args = json!({"source": dir.path(), "mode": "extract"});
+    let Some(mut settings) = settings("scans", &["--no-ocr"]) else { return };
+    let without = Palace::open(&settings).await.unwrap();
+    let first = call(&without, "mempalace_mine", args.clone()).await;
+    assert!(first["skipped"].to_string().contains("holds no text"), "{first}");
+    assert_eq!(call(&without, "mempalace_mine", args.clone()).await["files_unchanged"], 1);
+
+    // It is looked at again once it can be read, and then only when it changes.
+    settings.no_ocr = false;
+    let p = Palace::open(&settings).await.unwrap();
+    assert_eq!(call(&p, "mempalace_mine", args.clone()).await["files_filed"], 1);
+    assert_eq!(call(&p, "mempalace_mine", args).await["files_unchanged"], 1);
+    let find = json!({"query": "opsigelsesvarslet", "candidate_strategy": "lexical"});
+    let found = call(&p, "mempalace_search", find).await["results"].to_string();
+    assert!(found.contains("Søren Åkjær, Østergade 14"), "{found}");
+    let drawers = p.store.list(&Query::default(), None, 0, false).await.unwrap();
+    assert!(drawers.iter().all(|d| d.metadata["scanned_pages"] == 1), "{drawers:?}");
+    for part in ["in ordnungsgemäßem Zustand", "2027 12,875 38,625"] {
+        assert!(drawers.iter().any(|d| d.document.contains(part)), "{part} in {drawers:?}");
+    }
+}
+
 #[tokio::test]
 async fn mining_follows_the_files() {
     let p = palace!("mine");

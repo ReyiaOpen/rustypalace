@@ -89,12 +89,26 @@ fn folder(build: Build) -> PathBuf {
     cache().join(name)
 }
 
+/// Tries again when a server is busy for a moment.
+async fn get(url: &str) -> Result<reqwest::Response> {
+    for seconds in [2, 8] {
+        let response = reqwest::get(url).await?;
+        let status = response.status();
+        if !status.is_server_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(response.error_for_status()?);
+        }
+        tracing::info!("{url} answered {status}; trying again in {seconds} s");
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+    }
+    Ok(reqwest::get(url).await?.error_for_status()?)
+}
+
 /// Downloads `url` to `to`, and leaves nothing there unless its hash is the expected one.
 pub async fn download(url: &str, sha256: &str, to: &Path) -> Result<()> {
     let name = url.rsplit('/').next().unwrap_or(url);
     let partial = to.with_extension(format!("{}.part", std::process::id()));
     let fetched = async {
-        let mut response = reqwest::get(url).await?.error_for_status()?;
+        let mut response = get(url).await?;
         let mut file = tokio::fs::File::create(&partial).await?;
         let mut hash = Sha256::new();
         while let Some(part) = response.chunk().await.context("the download was cut off")? {
@@ -347,11 +361,24 @@ impl Model {
         length: usize,
         inputs: Vec<Vec<i64>>,
     ) -> Result<(Vec<usize>, Vec<f32>)> {
-        ensure!(inputs.len() == self.inputs.len(), "the model takes {} inputs", self.inputs.len());
         let mut tensors = Vec::with_capacity(inputs.len());
         for input in inputs {
-            tensors.push(Tensor::from_array(([rows, length], input)).map_err(plain)?);
+            tensors.push(Tensor::from_array(([rows, length], input)).map_err(plain)?.into_dyn());
         }
+        self.call(&tensors)
+    }
+
+    /// Runs a picture: the number of pictures, colours, rows and columns, and then the numbers.
+    pub fn run_picture(
+        &self,
+        shape: [usize; 4],
+        numbers: Vec<f32>,
+    ) -> Result<(Vec<usize>, Vec<f32>)> {
+        self.call(&[Tensor::from_array((shape, numbers)).map_err(plain)?.into_dyn()])
+    }
+
+    fn call(&self, tensors: &[DynValue]) -> Result<(Vec<usize>, Vec<f32>)> {
+        ensure!(tensors.len() == self.inputs.len(), "the model takes {} inputs", self.inputs.len());
         let names: Vec<_> = self.inputs.iter().map(|n| n.as_ptr()).collect();
         let values: Vec<_> = tensors.iter().map(|t| t.ptr()).collect();
         let outputs = [self.output.as_ptr()];

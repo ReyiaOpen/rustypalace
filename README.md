@@ -118,7 +118,7 @@ prints the speed of each, how similar their vectors are, and what is wrong if th
 | --- | --- |
 | `mine FOLDER` | Code, notes and other text files. Follows `.gitignore` and `mempalace.yaml`. |
 | `mine FOLDER --mode convos` | Chats from Claude Code, Claude.ai, ChatGPT, Codex, Gemini, Slack and others. `--extract general` files decisions, preferences, milestones, problems and emotions in place of whole exchanges. |
-| `mine FOLDER --mode extract` | PDF, Word, PowerPoint, Excel, RTF and EPUB files. There is no text recognition (OCR), so scanned PDFs are skipped. |
+| `mine FOLDER --mode extract` | PDF, Word, PowerPoint, Excel, RTF and EPUB files. Scanned PDFs are read with text recognition (OCR); see below. |
 | `mine FOLDER --mode media` | Images, audio and video. Needs a model that embeds them; see below. |
 | `mine-query NAME --query SQL` | The rows of a PostgreSQL query; see below. |
 | `sweep FOLDER` | Every message of Claude Code sessions, one drawer each, as a safety net beside mining. |
@@ -214,6 +214,17 @@ The list is the number of people who pushed code in each, from the
 [GitHub Innovation Graph](https://github.com/github/innovationgraph) for the second quarter of 2026.
 Other text files are cut by length at line and paragraph breaks. `--plain-code` does that for code
 too.
+
+**Scanned PDFs** are read with text recognition, inside the program. Pages without text of their own
+are drawn and read by two small models of
+[PP-OCRv6](https://github.com/PaddlePaddle/PaddleOCR), which are downloaded once (31 MB) when the first
+such page is found. They know 50 languages: English, Chinese, Japanese, and others with Latin letters,
+such as Danish and German. Languages with Cyrillic, Greek or Arabic letters are not among them. Tilted,
+sideways and upside-down pages and pages with columns work. On 4 CPU cores, 15 pages took 11 seconds
+with ONNX Runtime (`engine install`) and 29 without. Pages that we printed and scanned by program came
+out with almost no wrong letters. In 24 real forms from the [FUNSD](https://guillaumejaume.github.io/FUNSD/)
+set, many of them old faxes and some filled in by hand, 92% of the words were found. Pictures on a page
+that has text, and photos of pages (JPG, PNG), are not read. `--no-ocr` leaves scans out.
 
 **Media** goes to the server named by `--embedder http --embed-url URL --embed-model NAME`, as the
 `messages` of a `/v1/embeddings` request, which is how vLLM takes it. The palace keeps the path and
@@ -388,6 +399,8 @@ and search methods was informed by its open pull requests and by
 [mempalace-postgres](https://github.com/malakhov-dmitrii/mempalace-postgres) and
 [mempalace-server](https://github.com/sefodo26/mempalace-server).
 Chroma's index is written with [its own library](https://github.com/chroma-core/hnswlib) (Apache 2.0).
+Scanned pages are drawn by [hayro](https://github.com/LaurenzV/hayro) and read by the models of
+[PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) (both Apache 2.0).
 Code is parsed with [Tree-sitter](https://tree-sitter.github.io) grammars. The spelling word list
 comes from [SymSpell](https://github.com/wolfgarbe/SymSpell) (MIT, Wolf Garbe).
 

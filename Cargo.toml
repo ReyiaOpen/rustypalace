@@ -86,6 +86,8 @@ serde-pickle = "1.2"
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 arrow-array = { version = "60", default-features = false }
 arrow-ipc = { version = "60", default-features = false }
+hayro = "0.10.0"
+rayon = "1.12.0"
 
 [dev-dependencies]
 rmcp = { version = "3.17", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }

@@ -38,6 +38,7 @@ const READABLE: &[&str] = &[
     "is_sentinel",
     "last_modified",
     "normalize_version",
+    "ocr_version",
     "parent_drawer_id",
     "parent_entry_id",
     "query_name",

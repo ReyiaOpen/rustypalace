@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod memory;
 pub mod mesh;
 pub mod mine;
+pub mod ocr;
 pub mod palace;
 pub mod pg;
 pub mod seal;

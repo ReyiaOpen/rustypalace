@@ -32,3 +32,9 @@ jobs:
       - run: cargo run --locked -- engine install
       - run: cargo run --locked -- --embedder minilm engine check
       - run: cargo test --locked --lib embed::tests -- --ignored
+      # Reads a scan, in ONNX Runtime and in the engine that is part of the program.
+      - run: cargo test --locked --test postgres -- --ignored
+      - run: rm -r ~/.cache/rustypalace/onnxruntime-*
+      - run: cargo test --locked --test postgres -- --ignored
+        env:
+          RUSTYPALACE_TEST_STORAGE: chroma

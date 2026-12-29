@@ -31,6 +31,7 @@ use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 
 use crate::graph;
+use crate::ocr::{self, Scans};
 use crate::palace::Palace;
 use crate::store::{Change, NewDrawer, Query};
 use crate::text::{
@@ -50,7 +51,7 @@ pub enum Mode {
     Projects,
     /// Chat transcripts.
     Convos,
-    /// PDF, Word, PowerPoint, Excel, RTF and EPUB files.
+    /// PDF, Word, PowerPoint, Excel, RTF and EPUB files. Scanned pages are read as pictures.
     Extract,
     /// Images, audio and video.
     Media,
@@ -114,6 +115,7 @@ struct Shared {
     min: Option<usize>,
     split_code: bool,
     max_chunks: usize,
+    scans: Scans,
 }
 
 /// What was read from one file.
@@ -258,8 +260,18 @@ impl Shared {
     /// A document that cannot be read, or has no text, leaves a mark, so that it is not opened
     /// again until it changes.
     fn office(&self, path: &Path, name: &str, wing: &str) -> Result<Ready> {
-        let (content, mtime, problem) = match formats::extract(path) {
-            Ok(found) => (found.text.trim().to_owned(), found.mtime, None),
+        let (mut scanned, mut unread) = (0, false);
+        let (content, mtime, problem) = match formats::extract(path, &|| self.scans.reader()) {
+            Ok(found) => {
+                if let Some(e) = found.unread {
+                    // Without a mark, the file is tried again the next time.
+                    ensure!(!found.text.trim().is_empty(), "{e:#}");
+                    tracing::warn!("{name}: {e:#}");
+                    unread = true;
+                }
+                scanned = found.scanned;
+                (found.text.trim().to_owned(), found.mtime, None)
+            }
             Err(e) => {
                 (String::new(), std::fs::metadata(path).map_or(0.0, |m| source::mtime(&m)), Some(e))
             }
@@ -269,6 +281,14 @@ impl Shared {
         } else {
             self.pieces(path, name, wing, Text { content, mtime, encoding: "utf-8", code: None })?
         };
+        for row in &mut ready.rows {
+            if scanned > 0 {
+                row.metadata.insert("scanned_pages".into(), scanned.into());
+            }
+            if unread {
+                row.metadata.remove("source_mtime");
+            }
+        }
         if ready.rows.is_empty() {
             let mut meta = map(json!({
                 "wing": wing, "room": "documents", "source_file": name, "chunk_index": -1,
@@ -276,6 +296,9 @@ impl Shared {
                 "extract_mode": "format", "normalize_version": NORMALIZE_VERSION,
                 "is_sentinel": true, "source_mtime": mtime,
             }));
+            if self.scans.on() {
+                meta.insert("ocr_version".into(), ocr::VERSION.into());
+            }
             source::stamp(&mut meta, path, "utf-8");
             ready.completion = Some(NewDrawer {
                 id: format!("sentinel_{wing}_{}", &sha256_hex(name.as_bytes())[..24]),
@@ -407,6 +430,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
         min: settings.min_chunk_size.map(|n| n as usize),
         split_code: !settings.plain_code,
         max_chunks: o.max_chunks.unwrap_or(settings.max_chunks_per_file),
+        scans: Scans::new(settings),
     });
     let (mode, subagents) = (o.mode, o.include_subagents);
     let (files, skipped) = tokio::task::spawn_blocking(move || {
@@ -430,7 +454,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
         Mode::Convos if o.general => (Producer::Convo, Some("general")),
         Mode::Convos => (Producer::Convo, Some("exchange")),
     };
-    let mined = Mined::read(store, &sources, owner, extract).await?;
+    let mined = Mined::read(store, &sources, owner, extract, !settings.no_ocr).await?;
     let sticky = o.keep_wing || o.wing.as_deref().is_none_or(|w| w.trim().is_empty());
     // Files are read and filed side by side, so that the model gets text of several at once. With
     // a limit they go one by one, because only filed ones count.
