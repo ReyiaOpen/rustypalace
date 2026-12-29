@@ -118,7 +118,7 @@ prints the speed of each, how similar their vectors are, and what is wrong if th
 | --- | --- |
 | `mine FOLDER` | Code, notes and other text files. Follows `.gitignore` and `mempalace.yaml`. |
 | `mine FOLDER --mode convos` | Chats from Claude Code, Claude.ai, ChatGPT, Codex, Gemini, Slack and others. `--extract general` files decisions, preferences, milestones, problems and emotions in place of whole exchanges. |
-| `mine FOLDER --mode extract` | PDF, Word, PowerPoint, Excel, RTF and EPUB files. |
+| `mine FOLDER --mode extract` | PDF, Word, PowerPoint, Excel, RTF and EPUB files. There is no text recognition (OCR), so scanned PDFs are skipped. |
 | `mine FOLDER --mode media` | Images, audio and video. Needs a model that embeds them; see below. |
 | `mine-query NAME --query SQL` | The rows of a PostgreSQL query; see below. |
 | `sweep FOLDER` | Every message of Claude Code sessions, one drawer each, as a safety net beside mining. |

@@ -521,6 +521,32 @@ async fn rooms_are_linked_across_wings() {
 }
 
 #[tokio::test]
+async fn documents_are_mined_once() {
+    let p = palace!("documents");
+    let dir = tempfile::tempdir().unwrap();
+    let text = "The harbour rents the copper warehouse until May, and the deposit is three months.";
+    let write = |text: &str| {
+        std::fs::write(dir.path().join("rent.rtf"), format!("{{\\rtf1 {text}}}")).unwrap()
+    };
+    write(text);
+    std::fs::write(dir.path().join("broken.pdf"), "no PDF").unwrap();
+    let mine = || call(&p, "mempalace_mine", json!({"source": dir.path(), "mode": "extract"}));
+    let first = mine().await;
+    assert_eq!((&first["files_filed"], &first["drawers_filed"]), (&json!(1), &json!(1)), "{first}");
+    assert!(first["skipped"].to_string().contains("broken.pdf"), "{first}");
+    let again = mine().await;
+    assert_eq!((&again["files_filed"], &again["files_unchanged"]), (&json!(0), &json!(2)));
+    // Files are told apart by their time, to the millisecond.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    write(&text.replace("May", "June"));
+    let changed = mine().await;
+    assert_eq!((&changed["files_filed"], &changed["files_unchanged"]), (&json!(1), &json!(1)));
+    let list = call(&p, "mempalace_list_drawers", json!({"include_content": true})).await;
+    assert_eq!(list["total"], 1, "{list}");
+    assert!(list.to_string().contains("until June"), "{list}");
+}
+
+#[tokio::test]
 async fn mining_follows_the_files() {
     let p = palace!("mine");
     let dir = tempfile::tempdir().unwrap();

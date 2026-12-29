@@ -503,7 +503,7 @@ impl Mined {
                 }
             }
             let current = |k: &str, want: i64| number(k).is_some_and(|v| v >= want as f64);
-            let chunker = mode.map(chunker_mark);
+            let chunker = mode.filter(|_| owner == Producer::Convo).map(chunker_mark);
             if !in_mode(&meta, mode)
                 || !current("normalize_version", NORMALIZE_VERSION)
                 || chunker.is_some_and(|(key, version)| !current(key, version))
