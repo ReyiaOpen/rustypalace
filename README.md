@@ -190,9 +190,26 @@ restarted.
 
 It protects against someone who can read the database, its backups or its disk. It does not protect
 against someone on your machine, or an MCP client with a key to your server. Plans that the reorganising
-commands write to `~/.mempalace/plans` are not encrypted. Someone who can write to the database cannot
-add text of their own, which RustyPalace refuses to read. They could still delete, swap or restore old
-rows, or move them to another wing or room, unnoticed.
+commands write to `~/.mempalace/plans` are not encrypted.
+
+**Changes from outside.** Someone who can write to the database has no key, so RustyPalace refuses to read
+text of theirs, a row that took the place of another, a drawer that was moved to another wing or room, and a
+fact that was changed. An encrypted tally of the drawers, facts, messages, artifacts and earlier versions
+shows when some were deleted, or replaced by older ones. Each machine also remembers the last tally that it
+saw, in `~/.mempalace/keys`, and so notices when the whole database goes back in time. You get a warning in
+the log, in the status and with search results. Servers check everything every hour, and so does
+`mempalace_status`. Other commands check the drawers when they search.
+
+```sh
+rustypalace encryption check     # name the rows that cannot be read, and what is missing
+rustypalace encryption accept    # take the palace as it is, for example after restoring a backup
+rustypalace encryption upgrade   # for encrypted palaces made before this was added
+```
+
+A warning does not bring rows back, so keep backups. A machine that never opened the palace cannot tell that
+it is shown an old copy. Tunnels and times of filing in the database's own columns are not covered, and
+somebody who controls the server itself could change a fact while it is being written. Stop all other
+programs that use the palace, and make a backup, before you upgrade it.
 
 PostgreSQL cannot search what it cannot read, so the first search loads the vectors and hashes of the
 words into memory, and later ones only load what changed. On 4 cores, with MiniLM-sized vectors:
@@ -325,8 +342,23 @@ does it once.
 List every machine that writes events on every other one, if they can reach each other. A machine that is
 listed speaks for itself: its events are taken from nobody else while it is there, and replace what
 others sent in its name. For a machine that is not listed, or is away, the word of the peers that pass its
-events on is all there is, because events are not signed. An event that cannot be read is left out and
-named in the log, and does not stop the ones after it.
+events on is all there is, unless it signs them. An event that cannot be read is left out and named in the
+log, and does not stop the ones after it.
+
+**Signed events.** Run `rustypalace sync-key` on a machine to print its public key, and add that to
+`peers.json` on the others:
+
+```json
+{"peers": [], "keys": ["rep_b899fc0b5ba08d0a98772ca2ea7cead9:P36Zxp6ZPwtHnqrK/fc8EHMfEwNAK1Yk9FKHSTvZ2vU"]}
+```
+
+From then on they take that machine's events from any peer, also through Python MemPalace, and refuse
+anything in its name that it did not sign. Compare the key over a channel you trust. Once `keys` is in use,
+events that nothing vouches for are shown with `"unverified": true`: those of machines without a key, which
+include all that run Python MemPalace, and those that arrived before the key was listed, until the machine
+itself is reached again. The private key is kept in the PostgreSQL database, because all who share it are
+one machine to the others, and beside your other keys for a palace in Chroma. So whoever can read an
+unencrypted database can sign in its name.
 
 ## Choose how PostgreSQL is used
 

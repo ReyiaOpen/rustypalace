@@ -716,12 +716,17 @@ impl Palace {
             .collect();
         let results =
             if media { self.with_media(&text, results, limit, a, &query).await? } else { results };
-        Ok(json!({
+        let mut out = json!({
             "query": text,
             "filters": {"wing": wing, "room": room, "source_file": source},
             "candidate_strategy": strategy, "candidates": total,
             "filtered_by_max_distance": total - kept, "results": results,
-        }))
+        });
+        let warnings = self.store.seal.as_ref().map(|seal| seal.alarms()).unwrap_or_default();
+        if !warnings.is_empty() {
+            out["warnings"] = json!(warnings);
+        }
+        Ok(out)
     }
 
     /// Adds media to the results. Words cannot be compared with pictures, so distance alone
@@ -861,11 +866,17 @@ impl Palace {
     // ------------------------------------------------------------ settings and events
 
     pub(crate) async fn setting(&self, key: &str) -> Result<Option<Value>> {
-        self.store.setting(key).await?.map(|value| self.store.reveal_value(value)).transpose()
+        self.store
+            .setting(key)
+            .await?
+            .map(|value| self.store.reveal_value(&format!("settings/{key}"), value))
+            .transpose()
     }
 
     pub(crate) async fn set_setting(&self, key: &str, value: Value) -> Result<()> {
-        self.store.set_setting(key, &self.store.hide_value(&value)?).await
+        self.store
+            .set_setting(key, &self.store.hide_value(&format!("settings/{key}"), &value)?)
+            .await
     }
 
     fn event_filter(a: &Args, newest_first: bool) -> EventFilter {
@@ -962,10 +973,15 @@ impl Palace {
                     .iter()
                     .map(|(w, r)| (w.clone(), r.values().sum::<i64>().into()))
                     .collect();
-                json!({
+                let mut out = json!({
                     "total_drawers": rooms.values().sum::<i64>(), "wings": wings, "rooms": rooms,
                     "protocol": PROTOCOL, "aaak_dialect": AAAK, "backend": "pgvector",
-                })
+                });
+                let warnings = store.check_tallies(None).await?;
+                if !warnings.is_empty() {
+                    out["warnings"] = json!(warnings);
+                }
+                out
             }
             "mempalace_list_wings" => {
                 let taxonomy = store.taxonomy().await?;
@@ -1178,6 +1194,7 @@ impl Palace {
                     None => a.opt("since_event_id").is_none(),
                 };
                 let mut events = self.log().list(&Self::event_filter(&a, newest)).await?;
+                crate::mesh::present(self, &mut events).await?;
                 if a.flag("preview", false) {
                     events.iter_mut().for_each(shorten);
                 }
@@ -1190,7 +1207,11 @@ impl Palace {
                     });
                 }
                 let timeout = Duration::from_millis(a.int("timeout_ms", 60_000, 0, 300_000) as u64);
-                self.log().wait(&Self::event_filter(&a, false), timeout).await?
+                let mut found = self.log().wait(&Self::event_filter(&a, false), timeout).await?;
+                if let Some(events) = found["events"].as_array_mut() {
+                    crate::mesh::present(self, events).await?;
+                }
+                found
             }
             "mempalace_event_ack" => {
                 let body = a.owned("body").unwrap_or_default();

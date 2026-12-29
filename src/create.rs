@@ -247,7 +247,15 @@ pub async fn settle(
         None => settings.embedder = Some(settings.embedder.unwrap_or(EmbedderKind::Minilm)),
     }
     if let Some(record) = encryption {
-        seal = Some(Arc::new(Seal::open(settings, &store.palace_key, &record)?));
+        let open = Seal::open(settings, &store.palace_key, &record)?;
+        if !open.is_bound() {
+            tracing::warn!(
+                "this palace uses the first form of encryption, which does not notice rows that \
+                 were swapped, deleted or restored. Stop other programs that use it, and run \
+                 `rustypalace encryption upgrade`"
+            );
+        }
+        seal = Some(Arc::new(open));
     } else if store.chroma.is_none() {
         seal::check_open(settings, &store.palace_key)?;
     }

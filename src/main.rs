@@ -20,6 +20,7 @@ use rustypalace::mesh;
 use rustypalace::mine::{closets, project, query, split};
 use rustypalace::palace::{Access, Palace};
 use rustypalace::setup;
+use rustypalace::sign::Signer;
 use rustypalace::store::IndexOptions;
 use rustypalace::tidy::{audit, facts, rooms, summaries};
 use serde_json::{Value, json};
@@ -241,6 +242,14 @@ enum Command {
         #[arg(long, env = "RUSTYPALACE_PEER_TOKEN", hide_env_values = true, default_value = "")]
         token: String,
     },
+    /// Print this palace's key for `keys` in the peers.json of other machines.
+    ///
+    /// From then on it signs its events, and machines that list the key take them from any peer,
+    /// but accept nothing in its name that is not signed.
+    SyncKey,
+    /// Check and repair an encrypted palace.
+    #[command(subcommand)]
+    Encryption(EncryptionCommand),
     /// Run any MCP tool with JSON arguments.
     Call {
         tool: String,
@@ -315,6 +324,22 @@ enum EngineCommand {
     /// Run a local model on the CPU, and on the GPU if there is one, and compare speed and
     /// vectors. Tests EmbeddingGemma unless --embedder minilm is given. Needs no database.
     Check,
+}
+
+#[derive(Subcommand)]
+enum EncryptionCommand {
+    /// Find rows that were changed, deleted or put back outside RustyPalace.
+    Check,
+    /// Take the palace as it is now to be right, after you restored a backup or lost rows.
+    Accept {
+        /// First delete the rows that cannot be read.
+        #[arg(long)]
+        delete_unreadable: bool,
+    },
+    /// Rewrite a palace that uses the first form of encryption, which does not notice such changes.
+    ///
+    /// Make a backup and stop all other programs that use the palace first.
+    Upgrade,
 }
 
 #[derive(Subcommand)]
@@ -618,6 +643,7 @@ async fn start() -> Result<()> {
         }
         Command::Mcp { read_only } => {
             let access = Access { write: !read_only, files: !read_only };
+            watch(&palace);
             let service =
                 Server::new(palace.clone(), access).serve(rmcp::transport::stdio()).await?;
             service.waiting().await?;
@@ -626,6 +652,7 @@ async fn start() -> Result<()> {
             let some = |k: Option<String>| k.filter(|k| !k.is_empty());
             let (api_key, read_key) = (some(api_key), some(read_key));
             let options = HttpOptions { bind, api_key, read_key, allowed_hosts, allow_files };
+            watch(&palace);
             http::serve(palace.clone(), options).await?;
         }
         Command::Mine {
@@ -747,6 +774,23 @@ async fn start() -> Result<()> {
                 bail!("some peers could not be reached");
             }
         }
+        Command::SyncKey => {
+            let signer = Signer::load(&palace, true).await?.context("no key was made")?;
+            println!("{}", signer.public());
+        }
+        Command::Encryption(EncryptionCommand::Check) => {
+            let found = palace.store.check_encryption().await?;
+            show(&found);
+            if found["success"] != true {
+                bail!("the palace was changed outside RustyPalace");
+            }
+        }
+        Command::Encryption(EncryptionCommand::Accept { delete_unreadable }) => {
+            show(&palace.store.accept(delete_unreadable).await?);
+        }
+        Command::Encryption(EncryptionCommand::Upgrade) => {
+            show(&palace.store.upgrade_encryption().await?);
+        }
         Command::Audit { json, fail_under } => {
             let report = palace.audit().await?;
             if json {
@@ -815,6 +859,12 @@ async fn start() -> Result<()> {
         },
     }
     Ok(())
+}
+
+/// Looks for changes to an encrypted palace while a server runs.
+fn watch(palace: &Arc<Palace>) {
+    let palace = palace.clone();
+    tokio::spawn(async move { palace.store.watch_tallies().await });
 }
 
 async fn hook(settings: &Settings, command: HookCommand) -> Result<()> {
