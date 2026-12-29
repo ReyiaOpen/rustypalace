@@ -44,7 +44,8 @@ server that has moved.
 - **Drawers** and closets keep their ids, text, metadata and times. So do pictures and sounds, and the
   summaries of `compress`.
 - **Vectors** are kept if they come from the model of the new palace. The import makes a few of them
-  again and compares, because a name alone can be wrong. Otherwise it makes new ones from the text.
+  again and compares, because a name alone can be wrong. Otherwise, or if Chroma's index files are
+  damaged, it makes new ones from the text.
 - **Facts**, with their history, come from `knowledge_graph.sqlite3`. Old versions kept that file
   beside the palace; name it with `--facts` if it is not found.
 - **Tunnels**, the messages in the logstream and the earlier texts of drawers come along too. Hallways

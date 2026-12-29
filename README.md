@@ -39,8 +39,8 @@ reads all of MemPalace's storage formats: Chroma, SQLite, Qdrant and Milvus. Not
 the old palace stays as it is. [How to switch](docs/switching.md) has the steps.
 
 Mining with MiniLM is about four times as fast as in MemPalace, and about 2.5 times as fast when
-MemPalace is told to use all cores (its default is half). [The comparison](docs/speed.md) has the figures, and how to
-repeat them.
+MemPalace is told to use all cores (its default is half). [The comparison](docs/speed.md) has the
+figures, and how to repeat them.
 
 ## Pick a model for each palace
 
