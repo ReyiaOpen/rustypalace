@@ -76,8 +76,11 @@ by their words as long as that lasts, and does not start new files over the old 
 - If you stop it halfway, run it again. It goes on with what is left.
 - Embedding is the slow part, at about the speed of mining. All else takes seconds: on 4 CPU cores, an
   index of 7,500 drawers with a damaged header was back in 3 s.
-- `--rebuild` makes the vector indexes again even when they look right.
-- `check` reads all of Chroma's database, so it takes a while on a very large palace.
+- `--rebuild` makes the vector indexes again even when they look right. Chroma keeps the vectors of
+  deleted drawers in its files and in memory. `check` says when they are many, and this removes them:
+  an index of 163,000 drawers took half a minute.
+- `check` reads all of Chroma's database, so it takes a while on a very large palace. MemPalace may write
+  meanwhile. While it writes its index, the files look damaged, so `check` waits until they are quiet.
 - MemPalace can use the palace afterwards. Close it during a repair.
 
 This was tried with a palace of 7,505 real drawers that was damaged in ten ways. After nine of the
@@ -100,7 +103,8 @@ rustypalace import ~/.mempalace/palace --storage chroma --palace ~/.mempalace/ne
 
 PostgreSQL looks after its own files, so there is less to do. `check` reports pages with wrong checksums,
 index builds that were stopped, and encrypted rows that were changed from outside. `repair --yes` builds
-those indexes again, without keeping others from the table. `check` also notes when an index would help,
+those indexes again, without keeping others from the table. An index that is still being built is no
+problem, and `repair` leaves it alone. `check` also notes when an index would help,
 or when `rustypalace pg analyze` would: it counts the rows again, so that PostgreSQL plans searches well.
 Autovacuum does this too, but later.
 

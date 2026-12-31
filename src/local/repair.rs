@@ -11,7 +11,7 @@ use super::check::{coverage, integrity, skipped};
 use super::chroma::{
     Collection, DOCUMENT, Kind, Parts, applied, catch_up, find, put_right, set_applied,
 };
-use super::index::{Index, Rest, bloat};
+use super::index::{Index, Rest, bloat, is_quiet, traces};
 use super::sync::{Options, Source, rebuild, update};
 use super::{Local, sync};
 
@@ -136,6 +136,7 @@ impl Collection {
         let (options, to) = (Options::read(&db, &parts)?, applied(&db, &parts.table)?);
         let folder = local.folder.join(&parts.vectors);
         sync::bring_back(local, &parts, &folder)?;
+        let before = traces(&folder);
         let mut slot = None;
         Index::refresh(&mut slot, &db, &parts, &local.folder)?;
         let mut state = {
@@ -151,6 +152,11 @@ impl Collection {
             }
             return Ok((wrong, vec![]));
         }
+        ensure!(
+            is_quiet(&folder, &before),
+            "another program is writing the vector index of {}. Stop it, and run this again",
+            self.name()
+        );
         let queue = queued(&db, &parts)?;
         if sound {
             // The files are right, but do not have all that they say they have.

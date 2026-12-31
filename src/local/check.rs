@@ -3,15 +3,21 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value, json};
 
 use super::chroma::{Collection, DOCUMENT, Parts, applied, check_version, find, impossible};
-use super::index::{Index, bloat};
+use super::index::{Index, bloat, is_quiet, traces};
 use super::{Local, MODELS, SETTINGS};
+
+/// How long to wait until nobody writes the files of an index any more.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Fewer vectors of deleted drawers than this are not worth a word.
+const DEAD: usize = 1_000;
 
 /// Something that is wrong with a palace.
 #[derive(Debug, PartialEq)]
@@ -265,11 +271,48 @@ impl Local {
             .collect::<rusqlite::Result<_>>()?;
         for name in names {
             let Some(parts) = find(&db, &name, lists)? else { continue };
-            if let Err(e) = self.check_collection(&db, &name, &parts, health) {
-                let what = format!("cannot be read: {e:#}");
-                health.problems.push(Problem::new(&name, what, Fix::Restore));
-            }
+            self.check_in_peace(&db, &name, &parts, health)?;
         }
+        Ok(())
+    }
+
+    /// Checks a collection, and looks again when a program wrote its index meanwhile. Without
+    /// that, a sound index would pass for a damaged one whenever MemPalace writes.
+    fn check_in_peace(
+        &self,
+        db: &Connection,
+        name: &str,
+        parts: &Parts,
+        health: &mut Health,
+    ) -> Result<()> {
+        let folder = self.folder.join(&parts.vectors);
+        let start = Instant::now();
+        let mut found = loop {
+            let before = traces(&folder);
+            let mut found = Health::default();
+            // All that is read shows the database as it is at one moment.
+            db.execute_batch("BEGIN")?;
+            if let Err(e) = self.check_collection(db, name, parts, &mut found) {
+                let what = format!("cannot be read: {e:#}");
+                found.problems.push(Problem::new(name, what, Fix::Restore));
+            }
+            db.execute_batch("COMMIT")?;
+            if found.problems.is_empty() {
+                break found;
+            }
+            if is_quiet(&folder, &before) {
+                break found;
+            }
+            if start.elapsed() > PATIENCE {
+                let what = "another program is writing the vector index all the time, so it could \
+                            not be checked. Look again when that program is done";
+                found.problems = vec![Problem::new(name, what, Fix::Told)];
+                break found;
+            }
+        };
+        health.problems.append(&mut found.problems);
+        health.notes.append(&mut found.notes);
+        health.collections.append(&mut found.collections);
         Ok(())
     }
 
@@ -330,10 +373,19 @@ impl Local {
                 bytes >> 20
             ));
         }
+        let (live, dead) = (index.saved(), index.dead());
+        if dead > DEAD && dead > live / 4 {
+            health.notes.push(format!(
+                "{dead} of the {} vectors in the index of {name} belong to drawers that were \
+                 deleted, and still take up disk and memory. `rustypalace repair --rebuild --yes` \
+                 removes them",
+                live + dead
+            ));
+        }
         health.collections.insert(
             name.to_owned(),
             json!({
-                "rows": rows, "with_vectors": rows - missing, "in_vector_index": index.saved(),
+                "rows": rows, "with_vectors": rows - missing, "in_vector_index": live, "deleted_in_index": dead,
                 "writes_waiting": waiting, "index_folder": parts.vectors,
             }),
         );
@@ -360,6 +412,7 @@ impl Local {
     pub fn index_problem(&self, name: &str) -> Result<Option<String>> {
         let Some((db, lists)) = self.chroma()? else { return Ok(None) };
         let Some(parts) = find(&db, name, lists)? else { return Ok(None) };
+        db.execute_batch("BEGIN")?;
         let mut slot = None;
         Index::refresh(&mut slot, &db, &parts, &self.folder)?;
         Ok(slot.and_then(|index| index.problem()))

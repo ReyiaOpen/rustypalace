@@ -2194,9 +2194,40 @@ impl Store {
         result
     }
 
-    /// Finishes an index whose build was stopped.
-    pub async fn build_again(&self, name: &str) -> Result<()> {
+    /// The indexes that PostgreSQL does not use because they are not finished, and whether it is
+    /// building one for this table at this moment. If so, they are no sign of a build that was
+    /// stopped: each new index looks like that until it is done.
+    pub async fn unfinished(&self) -> Result<(Vec<String>, bool)> {
+        let names = |rows: Vec<(String, String, bool)>| -> Vec<String> {
+            rows.into_iter().filter(|(_, _, valid)| !valid).map(|(name, _, _)| name).collect()
+        };
+        let mut found = names(self.index_rows().await?);
+        if found.is_empty() {
+            return Ok((found, false));
+        }
+        // Who builds an index keeps a lock on its table. Unlike the table's name in the list of
+        // builds, this can be seen for the builds of other users too.
+        let sql = "SELECT EXISTS (
+                       SELECT 1 FROM pg_stat_progress_create_index p JOIN pg_locks l USING (pid)
+                       WHERE l.locktype = 'relation' AND l.granted
+                           AND l.relation = to_regclass($1) AND l.database =
+                               (SELECT oid FROM pg_database WHERE datname = current_database()))";
+        if self.conn().await?.query_one(sql, &[&self.table]).await?.get(0) {
+            return Ok((found, true));
+        }
+        // The build may have ended after the first look.
+        let now = names(self.index_rows().await?);
+        found.retain(|name| now.contains(name));
+        Ok((found, false))
+    }
+
+    /// Finishes an index whose build was stopped. Returns whether that was still needed.
+    pub async fn build_again(&self, name: &str) -> Result<bool> {
         let (conn, _) = self.index_lock().await?;
+        let (unfinished, building) = self.unfinished().await?;
+        if building || !unfinished.iter().any(|index| index == name) {
+            return Ok(false);
+        }
         let index = match &self.schema {
             Some(s) => format!("{}.{}", quote_ident(s), quote_ident(name)),
             None => quote_ident(name),
@@ -2209,7 +2240,7 @@ impl Store {
         };
         conn.batch_execute(&sql).await?;
         *self.indexes.lock().unwrap() = None;
-        Ok(())
+        Ok(true)
     }
 
     /// What is wrong with the vector index of a palace in Chroma, if search misses drawers.

@@ -59,7 +59,15 @@ impl Store {
                 continue;
             }
             let indexes = store.index_rows().await?;
-            for (index, _, _) in indexes.iter().filter(|(_, _, valid)| !valid) {
+            let (unfinished, building) = store.unfinished().await?;
+            for index in unfinished {
+                if building {
+                    health.notes.push(format!(
+                        "PostgreSQL is building an index for {name} at this moment, so {index} is \
+                         not in use yet"
+                    ));
+                    continue;
+                }
                 let what = format!("the index {index} was not finished, so it is not used");
                 health.problems.push(Problem::new(name, what, Fix::Repair));
             }
@@ -80,7 +88,7 @@ impl Store {
             }
             if name == self.settings.collection && rows > LARGE && self.seal.is_none() {
                 let vectors = store.vector_indexes().await?;
-                if vectors.iter().all(|i| !i.valid) {
+                if !building && vectors.iter().all(|i| !i.valid) {
                     health.notes.push(format!(
                         "a search by meaning compares all {rows} drawers. Build an index with \
                          `rustypalace pg index`"
@@ -139,9 +147,10 @@ impl Store {
             if !store.exists().await? {
                 continue;
             }
-            for (index, _, _) in store.index_rows().await?.into_iter().filter(|(_, _, v)| !v) {
-                store.build_again(&index).await?;
-                done.push(index);
+            for index in store.unfinished().await?.0 {
+                if store.build_again(&index).await? {
+                    done.push(index);
+                }
             }
         }
         Ok(done)

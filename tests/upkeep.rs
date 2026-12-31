@@ -94,6 +94,16 @@ fn overwrite(path: &Path, at: u64, bytes: &[u8]) {
     file.write_all(bytes).unwrap();
 }
 
+/// Makes the files of the index look as if they were written a while ago, so that nothing waits for
+/// a program that may still be writing them.
+fn age(palace: &Path) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for file in std::fs::read_dir(index(palace)).into_iter().flatten().flatten() {
+        let file = std::fs::File::options().write(true).open(file.path()).unwrap();
+        file.set_modified(then).unwrap();
+    }
+}
+
 fn cut(path: &Path, parts: u64) {
     let file = std::fs::File::options().write(true).open(path).unwrap();
     file.set_len(file.metadata().unwrap().len() / parts).unwrap();
@@ -180,6 +190,7 @@ async fn a_damaged_vector_index_is_noticed_and_repaired() {
         let mut have = ids(&s).await;
         let (_other, folder, s) = unpack();
         damage(&folder);
+        age(&folder);
         if name == "deleted rows" {
             have = ids(&s).await;
             assert_eq!(have.len(), 39);
@@ -194,6 +205,30 @@ async fn a_damaged_vector_index_is_noticed_and_repaired() {
         assert_eq!(found(&s, &have).await, have.len(), "{name}: {done}");
         assert_eq!(ids(&s).await, have, "{name}: a repair changed the drawers");
     }
+}
+
+#[tokio::test]
+async fn an_index_that_is_being_written_is_not_damaged() {
+    let (_old, folder, s) = unpack();
+    let p = Palace::open(&s).await.unwrap();
+    let list = index(&folder).join("index_metadata.pickle");
+    let whole = std::fs::read(&list).unwrap();
+    let part = whole.len() / 4;
+    // Chroma writes the file in place, and a large one takes a while.
+    std::fs::write(&list, &whole[..part]).unwrap();
+    let writer = std::thread::spawn(move || {
+        for parts in 2..=4 {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let end = if parts == 4 { whole.len() } else { part * parts };
+            std::fs::write(&list, &whole[..end]).unwrap();
+        }
+    });
+    let problem = p.store.index_problem().unwrap().unwrap();
+    assert!(problem.contains("at this moment") && !problem.contains("repair"), "{problem}");
+    let report = upkeep::check(&s).await.unwrap();
+    assert_eq!(report["success"], true, "{report}");
+    writer.join().unwrap();
+    assert_eq!(p.store.index_problem().unwrap(), None);
 }
 
 #[tokio::test]
@@ -599,6 +634,42 @@ async fn an_index_that_was_not_finished_is_built_again() {
     );
     let counted = upkeep::analyze(&p.store).await.unwrap();
     assert!(counted["analyzed"].to_string().contains("drawers"), "{counted}");
+}
+
+#[tokio::test]
+async fn an_index_that_is_being_built_is_left_alone() {
+    if common::on_chroma() {
+        return;
+    }
+    let Some(s) = settings("building", &[]) else { return };
+    let p = Palace::open(&s).await.unwrap();
+    fill(&p).await;
+    let table = p.store.describe().await.unwrap()["table"].as_str().unwrap().to_owned();
+    // The build waits for this transaction, so it goes on for as long as the test needs.
+    let conn = p.store.conn().await.unwrap();
+    conn.batch_execute(&format!("BEGIN; UPDATE {table} SET document = document")).await.unwrap();
+    let builder = p.store.conn().await.unwrap();
+    let sql = format!("CREATE INDEX CONCURRENTLY ON {table} ((metadata->>'room'))");
+    let build = tokio::spawn(async move { builder.batch_execute(&sql).await });
+    let mut report = Value::Null;
+    for _ in 0..100 {
+        report = upkeep::check(&s).await.unwrap();
+        assert_eq!(report["success"], true, "{report}");
+        if report["notes"].to_string().contains("is building an index") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(report["notes"].to_string().contains("not in use yet"), "{report}");
+    let done = upkeep::repair(&s, &REPAIR).await.unwrap();
+    assert_eq!((&done["success"], &done["changed"]), (&json!(true), &json!(false)), "{done}");
+    let (unfinished, building) = p.store.unfinished().await.unwrap();
+    assert!(building);
+    assert!(!p.store.build_again(&unfinished[0]).await.unwrap());
+    conn.batch_execute("COMMIT").await.unwrap();
+    build.await.unwrap().unwrap();
+    let report = upkeep::check(&s).await.unwrap();
+    assert!(!report["notes"].to_string().contains("is building an index"), "{report}");
 }
 
 #[tokio::test]

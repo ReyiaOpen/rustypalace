@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
@@ -39,6 +39,14 @@ const LENGTHS: &str = "length.bin";
 /// let it grow until the disk was full.
 const BLOATED: u64 = 10;
 const BLOATED_FROM: u64 = 64 << 20;
+/// A write is still going on when the last one was less than this ago.
+const MOMENT: Duration = Duration::from_secs(2);
+/// Files that were written this lately have to stay the same for a while to count as quiet.
+const LATELY: Duration = Duration::from_secs(30);
+const QUIET: Duration = Duration::from_millis(500);
+/// How often, and after how many milliseconds, files that are being written are opened again.
+const TRIES: usize = 5;
+const PAUSE: u64 = 100;
 
 impl Notes {
     pub fn read(folder: &Path) -> Result<Self> {
@@ -61,6 +69,31 @@ pub type Stamp = Option<(SystemTime, u64)>;
 pub fn stamp(folder: &Path) -> Stamp {
     let about = folder.join(NOTES).metadata().ok()?;
     Some((about.modified().ok()?, about.len()))
+}
+
+/// Changes with each write to the files of an index. Chroma writes them in place, one after the
+/// other, and until it is done they look damaged.
+pub fn traces(folder: &Path) -> Vec<Option<(SystemTime, u64)>> {
+    let trace = |name: &&str| {
+        let about = folder.join(name).metadata().ok()?;
+        Some((about.modified().ok()?, about.len()))
+    };
+    [HEADER, DATA, LENGTHS, LINKS, NOTES].iter().map(trace).collect()
+}
+
+/// Whether a program wrote to the files less than `ago` before now.
+fn written_since(folder: &Path, ago: Duration) -> bool {
+    let last = traces(folder).into_iter().flatten().map(|(at, _)| at).max();
+    // A time in the future comes from a clock that was set back, and tells nothing.
+    last.is_some_and(|at| at.elapsed().map_or(true, |passed| passed < ago))
+}
+
+/// Whether the files are still as they were at `before`, and nobody is about to change them.
+pub fn is_quiet(folder: &Path, before: &[Option<(SystemTime, u64)>]) -> bool {
+    if written_since(folder, LATELY) {
+        std::thread::sleep(QUIET);
+    }
+    traces(folder) == before
 }
 
 /// How large the file of links is, when that is far more than it can need.
@@ -453,8 +486,9 @@ pub struct Index {
     replaced: HashSet<u32>,
     /// Which files were opened.
     stamp: Stamp,
-    /// Why the files cannot be used.
+    /// Why the files cannot be used, and whether that is only because a program is writing them.
     broken: Option<String>,
+    writing: bool,
     /// How many drawers there are, and how many of them have no vector.
     rows: usize,
     missing: usize,
@@ -482,12 +516,23 @@ impl Index {
     ) -> Result<()> {
         let (written, last) = (applied(db, &parts.vectors)?, Self::last(db, parts)?);
         let folder = palace.join(&parts.vectors);
-        let now = stamp(&folder);
+        let mut now = stamp(&folder);
         let usable = slot.as_ref().is_some_and(|i| {
             i.segment == parts.vectors && i.written == written && i.read <= last && i.stamp == now
         });
         if !usable {
-            let (files, broken) = match open(db, parts, &folder) {
+            let mut opened = open(db, parts, &folder);
+            let mut writing = false;
+            for _ in 0..TRIES {
+                writing = opened.is_err() && written_since(&folder, MOMENT);
+                if !writing {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(PAUSE));
+                now = stamp(&folder);
+                opened = open(db, parts, &folder);
+            }
+            let (files, broken) = match opened {
                 Ok(files) => (files, None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             };
@@ -499,6 +544,7 @@ impl Index {
                 fresh: HashMap::new(),
                 replaced: HashSet::new(),
                 stamp: now,
+                writing: writing && broken.is_some(),
                 broken,
                 rows: 0,
                 missing: 0,
@@ -530,12 +576,18 @@ impl Index {
         if self.missing == 0 {
             return None;
         }
+        let (missing, rows) = (self.missing, self.rows);
+        if self.writing {
+            return Some(format!(
+                "search by meaning misses {missing} of {rows} drawers at this moment, because \
+                 another program is writing Chroma's vector index. Search again when it is done"
+            ));
+        }
         let why = match (&self.broken, &self.files) {
             (Some(why), _) => format!(", because Chroma's vector index cannot be read ({why})"),
             (None, None) if self.written > 0 => ", because Chroma's vector index is gone".into(),
             _ => String::new(),
         };
-        let (missing, rows) = (self.missing, self.rows);
         Some(format!(
             "{missing} of {rows} drawers have no vector{why}, so search by meaning misses them. \
              Run `rustypalace repair`"
@@ -619,6 +671,11 @@ impl Index {
     /// How many vectors are in Chroma's files.
     pub fn saved(&self) -> usize {
         self.files.as_ref().map_or(0, |f| f.names.len())
+    }
+
+    /// How many vectors in the files belong to drawers that are gone. Chroma only marks them.
+    pub fn dead(&self) -> usize {
+        self.files.as_ref().map_or(0, |f| f.count.saturating_sub(f.names.len()))
     }
 
     pub fn vector(&self, id: &str) -> Result<Option<Vec<f32>>> {
