@@ -1718,13 +1718,15 @@ impl Store {
         {
             return Ok(c.value.clone());
         }
-        let names = match self.counted_wings().await? {
+        let mut names = match self.counted_wings().await? {
             Some(names) => names,
             None => {
                 let wings = self.group(&["wing"], None).await?;
                 wings.into_iter().map(|(mut w, _)| w.remove(0)).collect()
             }
         };
+        // PostgreSQL's order depends on the language of the database.
+        names.sort_unstable();
         *self.wings.lock().unwrap() = Some(Cached { at: Instant::now(), value: names.clone() });
         Ok(names)
     }
