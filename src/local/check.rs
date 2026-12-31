@@ -377,8 +377,8 @@ impl Local {
         if dead > DEAD && dead > live / 4 {
             health.notes.push(format!(
                 "{dead} of the {} vectors in the index of {name} belong to drawers that were \
-                 deleted, and still take up disk and memory. `rustypalace repair --rebuild --yes` \
-                 removes them",
+                 deleted, and still take up disk and memory. New drawers take their places. \
+                 `rustypalace repair --rebuild --yes` removes them at once",
                 live + dead
             ));
         }

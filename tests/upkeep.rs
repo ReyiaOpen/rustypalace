@@ -231,6 +231,61 @@ async fn an_index_that_is_being_written_is_not_damaged() {
     assert_eq!(p.store.index_problem().unwrap(), None);
 }
 
+/// How many vectors the files of the index have, those of deleted drawers among them.
+fn entries(palace: &Path) -> u64 {
+    let header = std::fs::read(index(palace).join("header.bin")).unwrap();
+    let number = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
+    let size = index(palace).join("data_level0.bin").metadata().unwrap().len();
+    assert_eq!(size, number(20) * number(28), "there is empty room at the end");
+    number(20)
+}
+
+#[tokio::test]
+async fn new_drawers_take_the_places_of_deleted_ones() {
+    let (_old, folder, s) = unpack();
+    let p = Palace::open(&s).await.unwrap();
+    let add = async |first: usize| {
+        let rows = (first..first + 40).map(|i| {
+            let text = format!("harbour log {i}");
+            drawer(&format!("drawer_{i}"), &text, json!({"wing": "w", "room": "r"}))
+        });
+        p.file(rows.collect(), Change::default()).await.unwrap();
+    };
+    let delete = async |first: usize| {
+        let delete = (first..first + 40).map(|i| format!("drawer_{i}")).collect();
+        p.file(vec![], Change { delete, ..Change::default() }).await.unwrap();
+    };
+    add(100).await;
+    assert_eq!(entries(&folder), 89);
+    // The index is written after 20 changes, so it has them as deleted before the next ones come.
+    delete(100).await;
+    let report = upkeep::check(&s).await.unwrap();
+    let drawers = &report["collections"]["mempalace_drawers"];
+    assert_eq!(drawers["deleted_in_index"], 40, "{report}");
+    for first in [150, 100, 100] {
+        add(first).await;
+        assert_eq!(entries(&folder), 89);
+        let have = ids(&s).await;
+        assert_eq!((have.len(), found(&s, &have).await), (89, 89));
+        delete(first).await;
+    }
+    // More than there are places for.
+    add(100).await;
+    add(150).await;
+    assert_eq!(entries(&folder), 129);
+    // Deleted and written again at once, as when a changed file is mined.
+    let ids_now: Vec<String> = (100..140).map(|i| format!("drawer_{i}")).collect();
+    let rows = ids_now
+        .iter()
+        .map(|id| drawer(id, &format!("a new log for {id}"), json!({"wing": "w", "room": "r"})));
+    let change = Change { delete: ids_now.clone(), ..Change::default() };
+    p.file(rows.collect(), change).await.unwrap();
+    assert_eq!(entries(&folder), 129);
+    let have = ids(&s).await;
+    assert_eq!((have.len(), found(&s, &have).await), (129, 129));
+    assert_eq!(upkeep::check(&s).await.unwrap()["success"], true);
+}
+
 #[tokio::test]
 async fn a_wrong_number_stays_out_of_chromas_files() {
     let (_old, folder, s) = unpack();
