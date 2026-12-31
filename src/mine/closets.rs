@@ -10,7 +10,6 @@ use super::{Busy, map};
 use crate::llm::Llm;
 use crate::palace::Palace;
 use crate::store::{Drawer, Query};
-use crate::text::canonical_wing;
 
 const MAX_CONTENT: usize = 30_000;
 
@@ -57,8 +56,8 @@ impl Palace {
             true => None,
             false => Some(self.store.mining_lock().await?.ok_or(Busy)?),
         };
-        let wing = o.wing.as_deref().map(canonical_wing).transpose()?;
-        let filter = wing.map(|w| json!({"wing": w}));
+        let wing = self.store.wing(o.wing.as_deref()).await?;
+        let filter = wing.map(|w| json!({"wing": w.filter()}));
         let sources = self.store.group(&["source_file"], filter.clone()).await?;
         let (mut done, mut current, mut size) = (0, 0, 0);
         let mut failed = Vec::new();

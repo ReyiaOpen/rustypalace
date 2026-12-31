@@ -15,7 +15,7 @@ use crate::llm::Llm;
 use crate::mine::Busy;
 use crate::palace::Palace;
 use crate::store::{Drawer, Query, Rows};
-use crate::text::{canonical_wing, now_iso, preview, sanitize_name};
+use crate::text::{now_iso, preview, sanitize_name};
 
 /// How much of each sampled drawer the model reads.
 const EXCERPT: usize = 700;
@@ -150,7 +150,7 @@ fn excerpts(sample: &[Drawer]) -> String {
 impl Palace {
     /// Asks a model for a wing's rooms, and saves them for the user to edit.
     pub async fn propose_rooms(&self, llm: &Llm, o: Propose) -> Result<Value> {
-        let wing = canonical_wing(&o.wing)?;
+        let wing = self.store.one_wing(&o.wing).await?;
         let query = Query::filter(json!({"wing": wing}));
         let mut sample = self.store.sample(&query, o.sample, o.seed).await?;
         sample.retain(|d| !d.document.trim().is_empty());
@@ -222,7 +222,7 @@ impl Palace {
 
     /// Moves a wing's drawers to the saved rooms, or tells what would move.
     pub async fn apply_rooms(&self, o: Apply) -> Result<Value> {
-        let wing = canonical_wing(&o.wing)?;
+        let wing = self.store.one_wing(&o.wing).await?;
         let first = format!("rustypalace rooms propose --wing {wing}");
         let set: RoomSet = load_plan(&self.store, &format!("rooms-{wing}"), &first)?;
         ensure!(set.wing == wing, "the plan is for wing {}, not {wing}", set.wing);

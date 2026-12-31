@@ -114,7 +114,7 @@ pub(super) fn wing_of(key: &str, wings: &BTreeSet<String>) -> (String, bool) {
 impl Palace {
     /// Plans or makes one wing for each project whose chats are in `wing`.
     pub async fn split_wing(&self, wing: &str, yes: bool) -> Result<Value> {
-        let wing = canonical_wing(wing)?;
+        let wing = self.store.one_wing(wing).await?;
         let name = format!("split-{wing}");
         let command = format!("rustypalace wings split --wing {wing}");
         let _lock = match yes {

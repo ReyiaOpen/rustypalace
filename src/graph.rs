@@ -10,7 +10,7 @@ use tokio_postgres::Row;
 use crate::local::{blocking, links};
 use crate::mine::spelling::{canonical, is_generic};
 use crate::store::{Query, Store};
-use crate::text::{parse_instant, preview, sha256_hex, tunnel_id, wing_slug};
+use crate::text::{parse_instant, preview, sha256_hex, tunnel_id, wing_key, wing_slug};
 
 #[derive(Default)]
 struct Room {
@@ -87,12 +87,12 @@ pub async fn traverse(store: &Store, start: &str, max_hops: usize) -> Result<Val
 
 /// Rooms whose name appears in two or more wings.
 pub async fn find_tunnels(store: &Store, a: Option<&str>, b: Option<&str>) -> Result<Value> {
-    let wanted: Vec<String> = [a, b].into_iter().flatten().map(wing_slug).collect();
+    let wanted: Vec<String> = [a, b].into_iter().flatten().map(wing_key).collect();
     let rooms = rooms(store).await?;
     let mut found: Vec<_> = rooms
         .iter()
         .filter(|(_, r)| r.wings.len() > 1)
-        .filter(|(_, r)| wanted.iter().all(|w| r.wings.iter().any(|have| wing_slug(have) == *w)))
+        .filter(|(_, r)| wanted.iter().all(|w| r.wings.iter().any(|have| wing_key(have) == *w)))
         .collect();
     found.sort_by_key(|(name, r)| (-r.count, *name));
     let list = found.iter().take(50).map(|(name, r)| {
@@ -163,6 +163,18 @@ fn tunnel(row: &Row) -> Value {
         "traversals": row.get::<_, i64>("traversals"),
         "created_at": row.get::<_, chrono::DateTime<chrono::Utc>>("created_at").to_rfc3339(),
     })
+}
+
+/// The spelling of a wing that has this room. The name as given wins, if it has it too.
+pub async fn wing_with_room(store: &Store, wing: &str, room: &str) -> Result<String> {
+    let names = store.wing(Some(wing)).await?.map(|w| w.names).unwrap_or_default();
+    for name in &names {
+        let filter = json!({"wing": name, "room": room});
+        if store.count(&Query::filter(filter)).await? > 0 {
+            return Ok(name.clone());
+        }
+    }
+    Ok(wing.trim().to_owned())
 }
 
 pub async fn create_tunnel(store: &Store, a: End<'_>, b: End<'_>, label: &str) -> Result<Value> {
@@ -263,11 +275,12 @@ pub async fn restore_tunnels(
 
 pub async fn list_tunnels(store: &Store, wing: Option<&str>) -> Result<Vec<Value>> {
     let sql = "SELECT * FROM rustypalace.tunnels WHERE palace = $1
-               AND ($2::text IS NULL OR source_wing = $2 OR target_wing = $2) ORDER BY created_at, id";
-    let wing = wing.map(wing_slug);
+               AND ($2::text[] IS NULL OR source_wing = ANY($2) OR target_wing = ANY($2))
+               ORDER BY created_at, id";
+    let wing = store.wing(wing).await?.map(|w| w.names);
     if let Some(chroma) = &store.chroma {
         let touches =
-            |t: &Value, w: &String| t["source"]["wing"] == *w || t["target"]["wing"] == *w;
+            |t: &Value, w: &[String]| w.iter().any(|w| ends(t).any(|end| end["wing"] == *w));
         let all = blocking(|| chroma.local.tunnels())?;
         let own = all.iter().filter(|t| wing.as_ref().is_none_or(|w| touches(t, w)));
         return Ok(own.map(links::shown).collect());
@@ -280,30 +293,38 @@ pub async fn delete_tunnel(store: &Store, id: &str) -> Result<bool> {
     Ok(delete_tunnels(store, &[id.to_owned()]).await? > 0)
 }
 
+fn ends(tunnel: &Value) -> impl Iterator<Item = &Value> {
+    ["source", "target"].into_iter().map(|side| &tunnel[side])
+}
+
+fn is_at(end: &Value, wings: &[String], room: &str) -> bool {
+    end["room"] == room && wings.iter().any(|w| end["wing"] == *w)
+}
+
 /// The tunnels that start or end in a room, the most used first.
-async fn tunnels_of(store: &Store, wing: &str, room: &str) -> Result<Vec<Value>> {
+async fn tunnels_of(store: &Store, wings: &[String], room: &str) -> Result<Vec<Value>> {
     if let Some(chroma) = &store.chroma {
-        let here = |end: &Value| end["wing"] == wing && end["room"] == room;
         let mut found = blocking(|| chroma.local.tunnels())?;
-        found.retain(|t| here(&t["source"]) || here(&t["target"]));
+        found.retain(|t| ends(t).any(|end| is_at(end, wings, room)));
         let mut found: Vec<Value> = found.iter().map(links::shown).collect();
         found.sort_by_key(|t| std::cmp::Reverse(t["traversals"].as_i64()));
         return Ok(found);
     }
     let sql = "SELECT * FROM rustypalace.tunnels WHERE palace = $1
-               AND ((source_wing = $2 AND source_room = $3) OR (target_wing = $2 AND target_room = $3))
+               AND ((source_wing = ANY($2) AND source_room = $3)
+                   OR (target_wing = ANY($2) AND target_room = $3))
                ORDER BY traversals DESC, created_at, id";
-    let rows = store.conn().await?.query(sql, &[&store.palace_key, &wing, &room]).await?;
+    let rows = store.conn().await?.query(sql, &[&store.palace_key, &wings, &room]).await?;
     Ok(rows.iter().map(tunnel).collect())
 }
 
 /// Lists what a room's tunnels lead to. `record` counts the crossing.
 pub async fn follow(store: &Store, wing: &str, room: &str, record: bool) -> Result<Vec<Value>> {
-    let wing = wing_slug(wing);
-    let tunnels = tunnels_of(store, &wing, room).await?;
+    let wings = store.wing(Some(wing)).await?.map(|w| w.names).unwrap_or_default();
+    let tunnels = tunnels_of(store, &wings, room).await?;
     let mut out = Vec::new();
     for t in &tunnels {
-        let outgoing = t["source"]["wing"] == *wing && t["source"]["room"] == *room;
+        let outgoing = is_at(&t["source"], &wings, room);
         let other = if outgoing { &t["target"] } else { &t["source"] };
         let mut link = json!({
             "direction": if outgoing { "outgoing" } else { "incoming" },
@@ -665,9 +686,12 @@ pub async fn list_hallways(
     limit: i64,
     offset: i64,
 ) -> Result<Value> {
-    let wing = wing.map(wing_slug);
+    let wing = store.wing(wing).await?.map(|w| w.names);
     if let Some(chroma) = &store.chroma {
-        let all = blocking(|| chroma.local.list_hallways(wing.as_deref()))?;
+        let mut all = blocking(|| chroma.local.list_hallways(None))?;
+        if let Some(names) = &wing {
+            all.retain(|h| names.iter().any(|w| h["wing"] == *w));
+        }
         let page = all.iter().skip(offset.max(0) as usize).take(limit.max(0) as usize);
         let keys = ["id", "wing", "entity_a", "entity_b", "co_occurrence_count", "rooms"];
         let row = |h: &Value| -> Value { keys.iter().map(|k| (*k, h[*k].clone())).collect() };
@@ -678,7 +702,7 @@ pub async fn list_hallways(
         }));
     }
     let conn = store.conn().await?;
-    let filter = "palace = $1 AND ($2::text IS NULL OR wing = $2)";
+    let filter = "palace = $1 AND ($2::text[] IS NULL OR wing = ANY($2))";
     let sql = format!("SELECT count(*) FROM rustypalace.hallways WHERE {filter}");
     let total: i64 = conn.query_one(&sql, &[&store.palace_key, &wing]).await?.get(0);
     let sql = format!(

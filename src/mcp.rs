@@ -12,7 +12,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Map, Value, json};
 
-use crate::palace::{Access, PROTOCOL, Palace};
+use crate::palace::{Access, PAGE, PROTOCOL, Palace};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effect {
@@ -365,11 +365,38 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "wing": text("Only this wing"), "room": text("Only this room"),
                 "since": text(&format!("Only drawers filed at or after this {when}")),
                 "before": text(&format!("Only drawers filed before this {when}")),
-                "limit": int("Drawers per page (default 20)", 1, Some(100)),
+                "limit": int("Drawers per page (default 20)", 1, Some(PAGE)),
+                "after": text("Only drawers after this id: next_after from the page before, or an empty text for the first page. Faster than offset in a large palace, and leaves out the total"),
                 "offset": int("Drawers to skip", 0, None),
                 "sort": choice("By id (default), or newest first", &["storage", "recent"]),
                 "include_content": flag("Return full text, not only a preview"),
             }),
+        ),
+        spec(
+            "mempalace_batch_upsert",
+            Write,
+            "File up to 1000 drawers under your own ids, for programs that mine. A drawer with the same id is replaced, and unchanged text is not embedded again. All are filed or none.",
+            &["drawers"],
+            json!({
+                "drawers": list("Drawers to file. Each is kept as one drawer, however long", json!({
+                    "type": "object", "required": ["wing", "room", "content"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "drawer_id": text("Your id for it. Made from the text if left out"),
+                        "wing": text("Wing, kept as you write it"), "room": text("Room"),
+                        "content": text("The exact text"),
+                        "source_file": text("Where the text came from"), "added_by": text(author),
+                        "extra_metadata": json!({"type": "object", "description": "Extra fields"}),
+                    },
+                })),
+            }),
+        ),
+        spec(
+            "mempalace_get_by_source",
+            Read,
+            "Fetch every drawer that came from one file, with its full text and metadata.",
+            &["source_file"],
+            json!({"source_file": text("The file's full stored path")}),
         ),
         spec(
             "mempalace_update_drawer",
@@ -669,6 +696,7 @@ pub async fn run(
     // Some clients send null for arguments they leave out.
     let args: Map<String, Value> = args.into_iter().filter(|(_, v)| !v.is_null()).collect();
     check(&Value::Object(tool.schema.clone()), &Value::Object(args.clone()), "arguments")?;
+    let _writing = tool.writes().then(|| palace.writing());
     palace.call(name, args, access).await
 }
 

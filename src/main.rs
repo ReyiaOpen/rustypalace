@@ -470,10 +470,10 @@ enum PgCommand {
         #[arg(long, value_enum, default_value = "full")]
         precision: Precision,
         /// HNSW: links per vector.
-        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(2..=100))]
+        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(2..=100))]
         m: u32,
         /// HNSW: candidates considered while building.
-        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(4..=1000))]
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(4..=1000))]
         ef_construction: u32,
         /// IVFFlat: number of lists. Chosen from the row count when unset.
         #[arg(long)]
@@ -485,6 +485,8 @@ enum PgCommand {
         #[arg(long)]
         trigram: bool,
     },
+    /// Build the index that pages through a large wing. New palaces have it already.
+    WingIndex,
     /// Drop this palace's vector indexes. Searches then compare every row.
     DropIndexes,
 }
@@ -855,6 +857,7 @@ async fn start() -> Result<()> {
             PgCommand::LexicalIndex { trigram } => {
                 println!("{}", palace.store.create_lexical_index(trigram).await?);
             }
+            PgCommand::WingIndex => println!("{}", palace.store.create_wing_index().await?),
             PgCommand::DropIndexes => show(&json!(palace.store.drop_vector_indexes().await?)),
         },
     }

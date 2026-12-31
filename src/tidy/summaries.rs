@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 use crate::palace::Palace;
 use crate::store::{Change, Drawer, NewDrawer, Query};
-use crate::text::canonical_wing;
 
 const BATCH: i64 = 500;
 
@@ -244,8 +243,9 @@ impl Palace {
         codes: &Codes,
         dry_run: bool,
     ) -> Result<Value> {
-        let wing = wing.map(canonical_wing).transpose()?;
-        let query = Query { filter: wing.map(|w| json!({"wing": w})), ..Query::default() };
+        let wing = self.store.wing(wing).await?;
+        let filter = wing.map(|w| json!({"wing": w.filter()}));
+        let query = Query { filter, ..Query::default() };
         let (mut offset, mut before, mut after) = (0, 0, 0);
         let mut shown = Vec::new();
         loop {

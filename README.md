@@ -325,6 +325,28 @@ put it behind a proxy that adds TLS. HTTP callers cannot make it read its own fi
 `--allow-files`.
 
 MCP revisions 2024-11-05 to 2026-07-28 work, both with and without the `initialize` handshake.
+A client needs no session either, so a restart of the server disconnects nobody.
+
+`/health`, or `/healthz`, needs no key and answers `{"status": "ok", "queue_depth": 0}`, or with status
+503 if the storage cannot be reached. `queue_depth` is the number of calls that write and have not
+ended, so a miner can slow down while it is high.
+
+### For programs that mine
+
+| Tool | What it does |
+| --- | --- |
+| `mempalace_batch_upsert` | Files up to 1,000 drawers under your own ids: `{"drawers": [{"drawer_id", "wing", "room", "content", "source_file", "added_by", "extra_metadata"}]}`. A drawer with the same id is replaced. Text that did not change is not embedded again. All are filed or none. |
+| `mempalace_get_by_source` | Every drawer of one `source_file`: `{"drawers": [{"id", "content", "metadata"}], "count"}`. |
+| `mempalace_delete_by_source` | Deletes only with `dry_run: false`. Without `dry_run` it deletes nothing and answers `success: false`. |
+| `mempalace_list_drawers` | Up to 1,000 drawers a page. A larger `limit` is an error. |
+
+To read a large wing, start `mempalace_list_drawers` with `after: ""` and pass the `next_after` of each
+answer to the next call, until it is null. These pages do not get slower the further you are, and leave out the total.
+
+**Names of wings** are kept as you write them, such as `PaperPlanes`, `garden-notes` or
+`wiki:~ann`. Filters ignore case and which separators a name has, and cover every spelling that is
+stored: `harbor` also finds `Harbor`. A `~` does count. If no wing has the name, the answer has a
+`note` that says so. `mine` still files folders under plain names, such as `my_app`.
 
 ## Use it on several machines
 
@@ -367,11 +389,15 @@ unencrypted database can sign in its name.
 | `--layout` | `per-palace`: one table each, as Python MemPalace does (default). `shared`: one table for all, with optional row-level security (`--rls`). `schema`: one schema each. |
 | `pg index --kind` | `hnsw` or `ivfflat`. With no index, search compares every row, which is exact and fine for small palaces. |
 | `pg index --precision` | `full`, `half` (16-bit floats) or `binary` (one bit per dimension, re-ranked with the full vectors). |
+| `pg index --m`, `--ef-construction` | How thorough an `hnsw` index is (32 and 200). Lower values build faster and miss more. |
+| `pg wing-index` | Builds the index that pages through a large wing. Palaces that RustyPalace creates have it already. |
 | `--lexical` | `fts` (full text), `trgm` (substrings), or `auto`, which picks trigrams for Chinese and Japanese. |
 | `--fusion` | `weighted` or `rrf` (reciprocal rank fusion). |
 
 Filters always run inside PostgreSQL. When an index returns too few rows, the search is repeated
 without it, so a narrow filter does not lose results. `rustypalace --help` lists every setting.
+
+[Large palaces](docs/scale.md) has figures for 10 million drawers, and which index to choose.
 
 Row-level security only protects against roles that are neither superusers nor marked `BYPASSRLS`.
 

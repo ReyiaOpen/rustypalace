@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -22,7 +22,8 @@ use crate::mcp::{self, Server};
 use crate::mesh;
 use crate::palace::{Access, Palace};
 
-const MAX_BODY: usize = 8 * 1024 * 1024;
+/// Holds a full batch of drawers.
+const MAX_BODY: usize = 64 * 1024 * 1024;
 
 pub struct HttpOptions {
     pub bind: SocketAddr,
@@ -72,6 +73,19 @@ fn refuse(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error": message}))).into_response()
 }
 
+/// The protocol asks clients to accept JSON and event streams. Answers here are JSON, so a client
+/// that takes JSON, or did not say what it takes, is served too.
+fn accept_json(headers: &mut HeaderMap) {
+    let all = headers.get_all(header::ACCEPT);
+    let given: Vec<&str> = all.iter().filter_map(|h| h.to_str().ok()).collect();
+    let given = given.join(",").to_ascii_lowercase();
+    let json = ["*/*", "application/*", "application/json"].iter().any(|kind| given.contains(kind));
+    if given.trim().is_empty() || json {
+        let both = HeaderValue::from_static("application/json, text/event-stream");
+        headers.insert(header::ACCEPT, both);
+    }
+}
+
 async fn guard(State(s): State<Arc<Shared>>, mut request: Request<Body>, next: Next) -> Response {
     if !host_allowed(request.headers(), request.uri(), &s.hosts) {
         return refuse(StatusCode::FORBIDDEN, "host not allowed; see --allowed-host");
@@ -82,13 +96,16 @@ async fn guard(State(s): State<Arc<Shared>>, mut request: Request<Body>, next: N
         return response;
     };
     request.extensions_mut().insert(access);
+    accept_json(request.headers_mut());
     next.run(request).await
 }
 
 async fn health(State(s): State<Arc<Shared>>) -> Response {
     let ping = s.palace.store.ping();
     match tokio::time::timeout(std::time::Duration::from_secs(5), ping).await {
-        Ok(Ok(_)) => Json(json!({"status": "ok"})).into_response(),
+        Ok(Ok(_)) => {
+            Json(json!({"status": "ok", "queue_depth": s.palace.queue_depth()})).into_response()
+        }
         _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "the storage of the palace is not reachable"),
     }
 }
@@ -146,6 +163,9 @@ pub fn router(
     hosts.extend(options.allowed_hosts.iter().cloned());
     let config = StreamableHttpServerConfig::default()
         .with_allowed_hosts(hosts.clone())
+        // Nothing is kept between requests, so a client need not shake hands first, and a restart
+        // of the server ends nobody's session.
+        .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_max_request_body_bytes(MAX_BODY)
         .with_cancellation_token(stop);
@@ -163,6 +183,7 @@ pub fn router(
         .layer(from_fn_with_state(shared.clone(), guard))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .route("/healthz", get(health))
+        .route("/health", get(health))
         .with_state(shared))
 }
 
@@ -171,9 +192,17 @@ pub async fn serve(palace: Arc<Palace>, options: HttpOptions) -> Result<()> {
     let bind = options.bind;
     let app = router(palace.clone(), options, stop.clone())?;
     if palace.store.settings.sync_interval > 0.0 {
-        tokio::spawn(mesh::run(palace, stop.clone()));
+        tokio::spawn(mesh::run(palace.clone(), stop.clone()));
     }
     let listener = tokio::net::TcpListener::bind(bind).await?;
+    // Counting the drawers takes long the first time in a large palace, so do not leave it to the
+    // first client.
+    let counting = palace.clone();
+    tokio::spawn(async move {
+        if let Err(error) = counting.store.taxonomy().await {
+            tracing::debug!("cannot count the drawers: {error:#}");
+        }
+    });
     tracing::info!("MCP server on http://{}/mcp", listener.local_addr()?);
     let shutdown = async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

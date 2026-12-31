@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::{Row, Transaction};
 
 use crate::config::{IndexKind, Layout, Lexical, Precision, Settings};
+use crate::counts;
 use crate::filter::{Params, to_sql};
 use crate::ledger::{self, Ledger};
 use crate::local::{self, Local, blocking};
@@ -22,12 +23,15 @@ use crate::seal::{self, Seal};
 use crate::text::{self, sha256_hex};
 
 /// The advisory-lock class Python MemPalace uses for index builds ("MEMP").
-const LOCK_CLASS: i32 = 0x4D45_4D50;
+pub(crate) const LOCK_CLASS: i32 = 0x4D45_4D50;
 /// Rows Python MemPalace's conversation miner writes to mark a processed file. Not memories.
-const NOT_BOOKKEEPING: &str =
+pub(crate) const NOT_BOOKKEEPING: &str =
     "NOT (metadata @> '{\"ingest_mode\": \"registry\"}' OR metadata @> '{\"is_sentinel\": true}')";
 const FTS_VECTOR: &str =
     "to_tsvector('simple', regexp_replace(document, '[[:punct:]]+', ' ', 'g'))";
+
+/// Most drawers to rank by their words in one search.
+const RANKED: i64 = 2_000;
 
 const STOP_WORDS: &[&str] = &[
     "about", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does", "for", "from",
@@ -112,16 +116,52 @@ pub struct Query {
     pub filter: Option<Value>,
     pub since: Option<DateTime<Utc>>,
     pub before: Option<DateTime<Utc>>,
+    /// Only drawers whose ids come after this one.
+    pub after: Option<String>,
+    /// The wings the filter names. Lists read each in the order of its index.
+    pub wings: Vec<String>,
+}
+
+/// A wing that a read is about, under every name it is stored with.
+#[derive(Clone, Debug)]
+pub struct Wing {
+    pub given: String,
+    /// The name as given comes first, and the ones that are stored follow.
+    pub names: Vec<String>,
+    /// Whether one of the names is that of a wing with drawers.
+    pub exists: bool,
+}
+
+impl Wing {
+    /// What a filter compares the wing with.
+    pub fn filter(&self) -> Value {
+        match self.names.as_slice() {
+            [one] => json!(one),
+            many => json!({"$in": many}),
+        }
+    }
 }
 
 impl Query {
     pub fn is_filtered(&self) -> bool {
-        self.filter.is_some() || self.since.is_some() || self.before.is_some()
+        self.filter.is_some()
+            || self.since.is_some()
+            || self.before.is_some()
+            || self.after.is_some()
     }
 
     pub fn filter(filter: Value) -> Self {
         Self { filter: Some(filter), ..Self::default() }
     }
+}
+
+/// How words are looked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Match {
+    Any,
+    All,
+    /// As parts of longer words, with pg_trgm.
+    Parts,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,17 +213,23 @@ pub struct Store {
     /// The drawers of an encrypted collection, decrypted for search.
     memory: tokio::sync::RwLock<Memory>,
     /// Quoted table name, with its schema where the layout has one.
-    table: String,
+    pub(crate) table: String,
     schema: Option<String>,
     /// Whether this is the main collection, and not one that is made from it.
-    holds_drawers: bool,
+    pub(crate) holds_drawers: bool,
     index_base: String,
     /// Constant predicate that keeps a shared table to this palace and collection. It is literal
     /// text because the planner only matches partial indexes against constants.
-    scope: String,
+    pub(crate) scope: String,
     dimension: Mutex<Option<usize>>,
     indexes: Mutex<Option<Cached<Vec<VectorIndex>>>>,
     version: Mutex<Option<(u32, u32)>>,
+    /// The names of the wings, where they are not counted.
+    wings: Mutex<Option<Cached<Vec<String>>>>,
+    /// Words that very many drawers have.
+    common: Mutex<Option<Cached<Arc<HashSet<String>>>>>,
+    /// When counting last failed to start.
+    pub(crate) uncounted: Mutex<Option<Instant>>,
 }
 
 /// The place that a row of a collection is bound to.
@@ -276,7 +322,7 @@ pub fn palace_key(s: &Settings) -> Result<String> {
     })
 }
 
-fn lock_id(name: &str) -> i32 {
+pub(crate) fn lock_id(name: &str) -> i32 {
     u32::from_str_radix(&sha256_hex(name.as_bytes())[..8], 16).unwrap_or(0) as i32
 }
 
@@ -293,6 +339,8 @@ const SIDE_TABLES: &[&str] = &[
     "hallways",
     "events",
     "artifacts",
+    "counted_palaces",
+    "drawer_counts",
 ];
 
 const SCHEMA_SQL: &str = r#"
@@ -439,6 +487,9 @@ impl Store {
             dimension: Mutex::new(None),
             indexes: Mutex::new(None),
             version: Mutex::new(None),
+            wings: Mutex::new(None),
+            common: Mutex::new(None),
+            uncounted: Mutex::new(None),
         }
     }
 
@@ -502,7 +553,8 @@ impl Store {
 
     /// The setup this configuration needs: a name, a digest and the statements.
     fn setup_parts(&self) -> Vec<(&'static str, String, String)> {
-        let mut parts = vec![("side tables", format!("{SCHEMA_SQL}{STATE_SQL}"))];
+        let mut parts =
+            vec![("side tables", format!("{SCHEMA_SQL}{STATE_SQL}{}", counts::setup()))];
         if self.settings.layout == Layout::Shared {
             parts.push(("shared table", SHARED_SQL.to_owned()));
         }
@@ -634,6 +686,9 @@ impl Store {
         *self.dimension.lock().unwrap() = None;
         *self.indexes.lock().unwrap() = None;
         *self.version.lock().unwrap() = None;
+        *self.wings.lock().unwrap() = None;
+        *self.common.lock().unwrap() = None;
+        *self.uncounted.lock().unwrap() = None;
     }
 
     /// Refuses vectors from another model: distances between two models mean nothing.
@@ -671,7 +726,7 @@ impl Store {
             return Ok(());
         }
         let mut conn = self.conn().await?;
-        let tx = conn.transaction().await?;
+        let mut tx = conn.transaction().await?;
         let lock = lock_id(&self.table);
         tx.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&LOCK_CLASS, &lock]).await?;
         if let Some(schema) = &self.schema {
@@ -683,11 +738,21 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS {table} (id text PRIMARY KEY,
                  document text NOT NULL DEFAULT '', metadata jsonb NOT NULL DEFAULT '{{}}',
                  embedding vector({dimension}), updated_at timestamptz{sealed});
-             CREATE INDEX IF NOT EXISTS {index} ON {table} USING gin (metadata jsonb_path_ops);",
+             CREATE INDEX IF NOT EXISTS {index} ON {table} USING gin (metadata jsonb_path_ops);
+             CREATE INDEX IF NOT EXISTS {wings} ON {table} ((metadata->>'wing'), id);",
+            wings = quote_ident(&self.index_name("wing")),
             table = self.table,
             sealed = if self.seal.is_some() { ", sealed_embedding bytea" } else { "" },
         ))
         .await?;
+        // Asked in this way because another program may have made it a moment ago, and
+        // `to_regclass` can take a while to notice.
+        let sql =
+            "SELECT xmin = pg_current_xact_id()::xid FROM pg_class WHERE oid = to_regclass($1)";
+        let is_new: bool = tx.query_one(sql, &[&self.table]).await?.get(0);
+        if is_new && self.holds_drawers {
+            self.count_from_the_start(&mut tx).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -824,6 +889,9 @@ impl Store {
         let settled = ledger.settle(self, &tx).await?;
         tx.commit().await?;
         self.remember_tallies(settled);
+        self.note_wings(
+            rows.iter().map(|r| &r.metadata).chain(change.restamp.iter().map(|(_, m)| m)),
+        );
         Ok(())
     }
 
@@ -854,6 +922,7 @@ impl Store {
         let settled = ledger.settle(self, &tx).await?;
         tx.commit().await?;
         self.remember_tallies(settled);
+        self.note_wings(drawers.iter().map(|d| &d.metadata));
         Ok(())
     }
 
@@ -1153,6 +1222,7 @@ impl Store {
             tx.execute(&sql, &[&ids, &metas]).await?;
             self.enter(ledger, &old, &new);
         }
+        *self.wings.lock().unwrap() = None;
         Ok(changed.iter().filter(|r| r.get(1)).count() as u64)
     }
 
@@ -1329,6 +1399,9 @@ impl Store {
                 sql += &format!(" AND rustypalace.instant(metadata->>'filed_at') {op} {p}");
             }
         }
+        if let Some(after) = &query.after {
+            sql += &format!(" AND id > {}", params.push(after.clone()));
+        }
         Ok(sql)
     }
 
@@ -1431,6 +1504,9 @@ impl Store {
         if !self.exists().await? {
             return Ok(vec![]);
         }
+        if let Some(limit) = limit.filter(|_| !recent && !query.wings.is_empty()) {
+            return self.page(query, limit, offset).await;
+        }
         let mut p = Params::default();
         let filter = self.where_sql(query, &mut p)?;
         let order = match recent {
@@ -1445,6 +1521,30 @@ impl Store {
             sql += &format!(" LIMIT {}", p.push(limit));
         }
         sql += &format!(" OFFSET {}", p.push(offset));
+        let rows = self.conn().await?.query(&sql, &p.refs()).await?;
+        rows.iter().map(|r| self.row(r)).collect()
+    }
+
+    /// A page of some wings in the order of ids. A wing's index has them in that order, so a page
+    /// costs the same however large the wing is, but only one wing at a time.
+    async fn page(&self, query: &Query, limit: i64, offset: i64) -> Result<Vec<Drawer>> {
+        let mut p = Params::default();
+        let filter = self.where_sql(query, &mut p)?;
+        let (most, limit, offset) = (p.push(limit + offset), p.push(limit), p.push(offset));
+        let one = |wing: &String| {
+            format!(
+                "(SELECT id, document, metadata FROM {} WHERE {filter}
+                  AND metadata->>'wing' = {} ORDER BY id LIMIT {most})",
+                self.table,
+                p.push(wing.clone())
+            )
+        };
+        let wings: Vec<String> = query.wings.iter().map(one).collect();
+        let sql = format!(
+            "SELECT id, document, metadata, NULL::float8 FROM ({}) AS wings
+             ORDER BY id LIMIT {limit} OFFSET {offset}",
+            wings.join(" UNION ALL ")
+        );
         let rows = self.conn().await?.query(&sql, &p.refs()).await?;
         rows.iter().map(|r| self.row(r)).collect()
     }
@@ -1553,8 +1653,89 @@ impl Store {
         Ok(self.conn().await?.query_one(&sql, &p.refs()).await?.get(0))
     }
 
-    /// Drawer counts by wing and room, counted by the server.
+    /// The stored spellings of a wing's name, which can differ in case and separators.
+    pub async fn wing(&self, given: Option<&str>) -> Result<Option<Wing>> {
+        let Some(given) = given.map(str::trim).filter(|w| !w.is_empty()) else { return Ok(None) };
+        if given.contains('\0') || given.chars().count() > text::MAX_NAME {
+            bail!("wing is not a name that a wing can have");
+        }
+        let key = text::wing_key(given);
+        let like = |w: &String| w == given || text::wing_key(w) == key;
+        let mut stored: Vec<String> = self.wing_names().await?.into_iter().filter(like).collect();
+        if stored.is_empty() && self.counted_wings().await?.is_some_and(|all| all.iter().any(like))
+        {
+            // It was made a moment ago.
+            *self.wings.lock().unwrap() = None;
+            stored = self.wing_names().await?.into_iter().filter(like).collect();
+        }
+        let exists = !stored.is_empty();
+        let mut names = vec![given.to_owned()];
+        names.extend(stored.into_iter().filter(|w| w != given));
+        // Tunnels and hallways can be left over from the time before a wing got its name.
+        let slug = text::wing_slug(given);
+        if !slug.is_empty() && text::wing_key(&slug) == key && !names.contains(&slug) {
+            names.push(slug);
+        }
+        Ok(Some(Wing { given: given.to_owned(), names, exists }))
+    }
+
+    /// The one wing that a command changes. Unlike reads, it does not take several together.
+    pub async fn one_wing(&self, given: &str) -> Result<String> {
+        let wings = self.wing_names().await?;
+        let given = given.trim();
+        if wings.iter().any(|w| w == given) {
+            return Ok(given.to_owned());
+        }
+        let key = text::wing_key(given);
+        let like: Vec<String> = wings.into_iter().filter(|w| text::wing_key(w) == key).collect();
+        match like.as_slice() {
+            [] => bail!("there are no drawers in wing {given}"),
+            [one] => Ok(one.clone()),
+            many => bail!("several wings are like {given}, so name one: {}", many.join(", ")),
+        }
+    }
+
+    /// Forgets the names of the wings if one of `metas` has a new one.
+    fn note_wings<'a>(&self, metas: impl IntoIterator<Item = &'a Map<String, Value>>) {
+        let mut wings = self.wings.lock().unwrap();
+        let known: HashSet<&str> =
+            wings.iter().flat_map(|c| &c.value).map(String::as_str).collect();
+        let is_known = |m: &Map<String, Value>| {
+            m.get("wing").and_then(Value::as_str).is_none_or(|w| known.contains(w))
+        };
+        if !metas.into_iter().all(is_known) {
+            *wings = None;
+        }
+    }
+
+    /// The names of all wings, as they were at most a few seconds ago.
+    async fn wing_names(&self) -> Result<Vec<String>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.wings());
+        }
+        if let Some(c) = &*self.wings.lock().unwrap()
+            && c.at.elapsed() < Duration::from_secs(10)
+        {
+            return Ok(c.value.clone());
+        }
+        let mut names = match self.counted_wings().await? {
+            Some(names) => names,
+            None => {
+                let wings = self.group(&["wing"], None).await?;
+                wings.into_iter().map(|(mut w, _)| w.remove(0)).collect()
+            }
+        };
+        // PostgreSQL's order depends on the language of the database.
+        names.sort_unstable();
+        *self.wings.lock().unwrap() = Some(Cached { at: Instant::now(), value: names.clone() });
+        Ok(names)
+    }
+
+    /// Drawer counts by wing and room.
     pub async fn taxonomy(&self) -> Result<BTreeMap<String, BTreeMap<String, i64>>> {
+        if let Some(counted) = self.counted().await? {
+            return Ok(counted);
+        }
         let mut out: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
         for row in self.group(&["wing", "room"], None).await? {
             *out.entry(row.0[0].clone()).or_default().entry(row.0[1].clone()).or_default() += row.1;
@@ -1761,42 +1942,83 @@ impl Store {
             drop(memory);
             return self.fetch(found).await;
         }
-        let mut p = Params::default();
-        let distance = match (vector, dim) {
-            (Some(v), Some(dim)) => {
-                let q = p.push(Vector::from(v.to_vec()));
-                format!("{} <=> {q}::vector", self.vector_expr(dim))
-            }
-            _ => "NULL::float8".to_owned(),
-        };
-        let filter = self.where_sql(query, &mut p)?;
+        let vector = vector.filter(|_| dim.is_some());
         let trigram = match self.settings.lexical {
             Lexical::Trgm => true,
             Lexical::Fts => false,
             // PostgreSQL's parser does not split Chinese or Japanese text into words.
             Lexical::Auto => words.chars().any(text::is_cjk),
         };
-        let (matches, rank) = if trigram {
+        if trigram {
+            return self.with_words(&tokens, Match::Parts, vector, limit, query).await;
+        }
+        let common = self.common_words().await?;
+        let (common, rare): (Vec<String>, Vec<String>) =
+            tokens.iter().cloned().partition(|t| common.contains(t));
+        // Common words alone match too many drawers to rank them all. Those with a rarer word come
+        // first, then those with every word, and then as many of the others as are needed.
+        let mut plans = vec![(&tokens, Match::Any)];
+        if !common.is_empty() {
+            plans.insert(0, (&tokens, Match::All));
+            if !rare.is_empty() {
+                plans.insert(0, (&rare, Match::Any));
+            }
+        }
+        let mut found: Vec<Drawer> = Vec::new();
+        for (words, how) in plans {
+            for d in self.with_words(words, how, vector, limit, query).await? {
+                if found.iter().all(|have| have.id != d.id) {
+                    found.push(d);
+                }
+            }
+            if found.len() as i64 >= limit {
+                break;
+            }
+        }
+        found.truncate(limit.max(0) as usize);
+        Ok(found)
+    }
+
+    /// Drawers with some or all of `words`, the best of the first `RANKED` that are found.
+    async fn with_words(
+        &self,
+        words: &[String],
+        how: Match,
+        vector: Option<&[f32]>,
+        limit: i64,
+        query: &Query,
+    ) -> Result<Vec<Drawer>> {
+        let mut p = Params::default();
+        let distance = match vector {
+            Some(v) => {
+                let q = p.push(Vector::from(v.to_vec()));
+                format!("{} <=> {q}::vector", self.vector_expr(v.len()))
+            }
+            _ => "NULL::float8".to_owned(),
+        };
+        let filter = self.where_sql(query, &mut p)?;
+        let (matches, rank) = if how == Match::Parts {
             let escape = |t: &String| {
                 format!("%{}%", t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
             };
-            let a = p.push(tokens.iter().map(escape).collect::<Vec<_>>());
+            let a = p.push(words.iter().map(escape).collect::<Vec<_>>());
             (
                 format!("document ILIKE ANY({a}::text[])"),
                 format!("(SELECT count(*) FROM unnest({a}::text[]) t WHERE document ILIKE t)"),
             )
         } else {
-            let list: Vec<String> = tokens.iter().map(|t| format!("'{t}'")).collect();
-            let q = p.push(list.join(" | "));
+            let list: Vec<String> = words.iter().map(|t| format!("'{t}'")).collect();
+            let q = p.push(list.join(if how == Match::All { " & " } else { " | " }));
             (
                 format!("{FTS_VECTOR} @@ to_tsquery('simple', {q}::text)"),
                 format!("ts_rank_cd({FTS_VECTOR}, to_tsquery('simple', {q}::text), 1)"),
             )
         };
-        let n = p.push(limit);
+        let (most, n) = (p.push(RANKED), p.push(limit));
         let sql = format!(
-            "SELECT id, document, metadata, {distance} FROM {}
-             WHERE {filter} AND {matches} ORDER BY {rank} DESC, id LIMIT {n}",
+            "SELECT id, document, metadata, {distance} FROM (
+                 SELECT id, document, metadata, embedding FROM {} WHERE {filter} AND {matches} LIMIT {most}
+             ) AS found ORDER BY {rank} DESC, id LIMIT {n}",
             self.table
         );
         let rows = self.conn().await?.query(&sql, &p.refs()).await?;
@@ -1805,6 +2027,39 @@ impl Store {
             d.distance = d.distance.filter(|v| !v.is_nan());
         }
         Ok(found)
+    }
+
+    /// Words that more than `RANKED` drawers have, as far as the statistics of the word index tell.
+    async fn common_words(&self) -> Result<Arc<HashSet<String>>> {
+        if let Some(c) = &*self.common.lock().unwrap()
+            && c.at.elapsed() < Duration::from_secs(300)
+        {
+            return Ok(c.value.clone());
+        }
+        let sql = "SELECT s.most_common_elems::text::text[], s.most_common_elem_freqs,
+                       t.reltuples::float8
+                   FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                       JOIN pg_class t ON t.oid = i.indrelid
+                       JOIN pg_stats s ON s.schemaname = c.relnamespace::regnamespace::text
+                           AND s.tablename = c.relname
+                   WHERE i.indrelid = to_regclass($1) AND i.indisvalid
+                       AND pg_get_indexdef(i.indexrelid) LIKE '%to_tsvector%'
+                       AND s.most_common_elems IS NOT NULL LIMIT 1";
+        let row = self.conn().await?.query_opt(sql, &[&self.table]).await?;
+        let mut words = HashSet::new();
+        if let Some(row) = row {
+            let (found, shares): (Vec<String>, Vec<f32>) = (row.get(0), row.get(1));
+            let rows: f64 = row.get(2);
+            // The shares have some numbers more at their end, which are not of one word.
+            for (word, share) in found.into_iter().zip(shares) {
+                if f64::from(share) * rows > RANKED as f64 {
+                    words.insert(word);
+                }
+            }
+        }
+        let words = Arc::new(words);
+        *self.common.lock().unwrap() = Some(Cached { at: Instant::now(), value: words.clone() });
+        Ok(words)
     }
 
     // ------------------------------------------------------------ indexes
@@ -2001,6 +2256,24 @@ impl Store {
         };
         let sql = format!(
             "CREATE INDEX CONCURRENTLY {} ON {} USING gin ({expr})",
+            quote_ident(&name),
+            self.table
+        );
+        self.build(&name, &sql).await?;
+        Ok(name)
+    }
+
+    /// Builds the index that pages through a wing. New palaces have it from the start.
+    pub async fn create_wing_index(&self) -> Result<String> {
+        if !self.exists().await? {
+            bail!("this palace is empty, and will get the index with its first drawer");
+        }
+        let (name, columns) = match self.settings.layout {
+            Layout::Shared => ("records_wing_idx".to_owned(), "palace, collection, "),
+            _ => (self.index_name("wing"), ""),
+        };
+        let sql = format!(
+            "CREATE INDEX CONCURRENTLY {} ON {} ({columns}(metadata->>'wing'), id)",
             quote_ident(&name),
             self.table
         );

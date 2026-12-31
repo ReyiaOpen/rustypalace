@@ -1,6 +1,7 @@
 //! The operations behind the MCP tools, the REST endpoints and the command line.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -18,10 +19,10 @@ use crate::logstream::{EventFilter, Logstream, NewEvent, shorten};
 use crate::mine::filing::NORMALIZE_VERSION;
 use crate::mine::project::{Target, pack};
 use crate::mine::{self, Options};
-use crate::store::{Change, Drawer, NewDrawer, Query, SUMMARIES, Store};
+use crate::store::{Change, Drawer, NewDrawer, Query, SUMMARIES, Store, Wing};
 use crate::text::{
-    ID_RECIPE, bm25, canonical_wing, drawer_id, now_iso, parse_instant, preview, sanitize_content,
-    sanitize_fact, sanitize_name, sanitize_temporal, sha256_hex, split_chars, wing_slug,
+    ID_RECIPE, bm25, drawer_id, now_iso, parse_instant, preview, sanitize_content, sanitize_fact,
+    sanitize_name, sanitize_temporal, sanitize_wing, sha256_hex, split_chars, wing_slug,
 };
 
 pub const PROTOCOL: &str = "\
@@ -44,6 +45,12 @@ AAAK is a shorthand for memory notes that a person or a model can read without a
 - One to five stars mark importance. Words between asterisks mark mood, such as *relieved*.
 - Room names are lower-case words joined by hyphens, such as index-tuning.
 Example: 2026-03-31 | PROJ: billing | ANA moved ledger to pgvector *relieved* | next: backfill";
+
+/// Most drawers that one call lists.
+pub const PAGE: i64 = 1000;
+/// Most drawers that one call files.
+const BATCH: usize = 1000;
+const MAX_ID: usize = 512;
 
 /// Tool arguments, already checked against the tool's schema.
 pub struct Args(pub Map<String, Value>);
@@ -74,8 +81,9 @@ impl Args {
     fn object(&self, key: &str) -> Map<String, Value> {
         self.0.get(key).and_then(Value::as_object).cloned().unwrap_or_default()
     }
+    /// The wing to file in.
     fn wing(&self) -> Result<Option<String>> {
-        self.opt("wing").map(canonical_wing).transpose()
+        self.opt("wing").map(sanitize_wing).transpose()
     }
     fn room(&self) -> Result<Option<String>> {
         self.opt("room").map(|r| sanitize_name(r, "room")).transpose()
@@ -99,6 +107,15 @@ pub struct Access {
     pub files: bool,
 }
 
+/// Counts a call that writes until it ends, however it ends.
+pub(crate) struct Writing<'a>(&'a AtomicUsize);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Palace {
     pub store: Store,
     /// Short lines that name the topics of each mined file.
@@ -107,6 +124,8 @@ pub struct Palace {
     pub assets: Store,
     /// Summaries of drawers, with the ids of their drawers.
     pub summaries: Store,
+    /// Calls of tools that write which have not ended, whether they run or wait.
+    writing: AtomicUsize,
     embedder: OnceCell<Arc<Embedder>>,
     notify: Arc<Notify>,
     listening: OnceLock<()>,
@@ -124,10 +143,10 @@ fn round(v: f64, places: i32) -> f64 {
     (v * scale).round() / scale
 }
 
-fn scope(wing: Option<String>, room: Option<String>, source: Option<&str>) -> Option<Value> {
+fn scope(wing: Option<&Wing>, room: Option<String>, source: Option<&str>) -> Option<Value> {
     let mut filter = Map::new();
     if let Some(w) = wing {
-        filter.insert("wing".into(), w.into());
+        filter.insert("wing".into(), w.filter());
     }
     if let Some(r) = room {
         filter.insert("room".into(), r.into());
@@ -136,6 +155,13 @@ fn scope(wing: Option<String>, room: Option<String>, source: Option<&str>) -> Op
         filter.insert("source_file".into(), s.trim().into());
     }
     (!filter.is_empty()).then_some(Value::Object(filter))
+}
+
+/// Says so when a filter names a wing that is not there, which would else look like an empty one.
+fn note_wing(out: &mut Value, wing: Option<&Wing>) {
+    if let Some(wing) = wing.filter(|w| !w.exists) {
+        out["note"] = format!("there is no wing {:?}; see mempalace_list_wings", wing.given).into();
+    }
 }
 
 /// Joins an entry's chunks back into the text that was filed.
@@ -218,11 +244,22 @@ impl Palace {
             assets: store.sibling("mempalace_assets"),
             summaries: store.sibling(SUMMARIES),
             store,
+            writing: AtomicUsize::new(0),
             embedder: OnceCell::new(),
             notify: Arc::new(Notify::new()),
             listening: OnceLock::new(),
         };
         Ok((palace, say))
+    }
+
+    pub(crate) fn writing(&self) -> Writing<'_> {
+        self.writing.fetch_add(1, Ordering::Relaxed);
+        Writing(&self.writing)
+    }
+
+    /// How many calls that write are running or waiting.
+    pub fn queue_depth(&self) -> usize {
+        self.writing.load(Ordering::Relaxed)
     }
 
     pub fn chunk_size(&self) -> usize {
@@ -349,8 +386,8 @@ impl Palace {
                 state.join("identity.txt").display()
             ),
         };
-        let wing = wing.map(wing_slug).filter(|w| !w.is_empty());
-        let query = Query { filter: wing.map(|w| json!({"wing": w})), ..Query::default() };
+        let wing = self.store.wing(wing).await?;
+        let query = Query { filter: scope(wing.as_ref(), None, None), ..Query::default() };
         let mut found = self.store.list(&query, Some(2000), 0, true).await?;
         let weight = |d: &Drawer| {
             let keys = ["importance", "emotional_weight", "weight"];
@@ -441,7 +478,7 @@ impl Palace {
         source: Option<&str>,
         by: &str,
     ) -> Result<Value> {
-        let (wing, room) = (canonical_wing(wing)?, sanitize_name(room, "room")?);
+        let (wing, room) = (sanitize_wing(wing)?, sanitize_name(room, "room")?);
         sanitize_content(content)?;
         let id = drawer_id(&wing, &room, &self.store.private(content));
         let now = now_iso();
@@ -451,9 +488,13 @@ impl Palace {
         }));
         let rows = self.rows(&id, content, &meta, &["parent_drawer_id"]);
         let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-        let probe = [id.clone(), ids[ids.len() - 1].clone()];
-        if !self.store.get(&probe).await?.is_empty() {
-            return Ok(json!({"success": true, "reason": "already_exists", "drawer_id": id}));
+        // Earlier versions, and Python MemPalace, file under the plain form of the wing's name.
+        let plain = drawer_id(&wing_slug(&wing), &room, &self.store.private(content));
+        for id in [&id, &plain] {
+            let probe = [id.clone(), format!("{id}_chunk_{:06}", ids.len() - 1)];
+            if !self.store.get(&probe).await?.is_empty() {
+                return Ok(json!({"success": true, "reason": "already_exists", "drawer_id": id}));
+            }
         }
         self.file(rows, Change::default()).await?;
         let mut out = json!({
@@ -575,18 +616,48 @@ impl Palace {
     }
 
     async fn list_drawers(&self, a: &Args) -> Result<Value> {
-        let (limit, offset) = (a.int("limit", 20, 1, 100), a.int("offset", 0, 0, i64::MAX));
+        let limit = a.int("limit", 20, i64::MIN, i64::MAX);
+        // A shorter page than the caller asked for would look like the last one.
+        ensure!((1..=PAGE).contains(&limit), "limit must be between 1 and {PAGE}, not {limit}");
+        let offset = a.int("offset", 0, 0, i64::MAX);
+        let recent = a.opt("sort") == Some("recent");
+        let after = a.0.get("after").and_then(Value::as_str);
+        ensure!(
+            after.is_none() || !recent,
+            "after follows the order of ids, so it needs that sort"
+        );
+        ensure!(after.is_none() || offset == 0, "give after or offset, not both");
+        let wing = self.store.wing(a.opt("wing")).await?;
         // One line for each entry: later chunks of a long entry are left out.
+        let room = a.room()?;
         let mut filters =
             vec![json!({"$or": [{"parent_drawer_id": {"$exists": false}}, {"chunk_index": 0}]})];
-        filters.extend(scope(a.wing()?, a.room()?, None));
+        filters.extend(scope(wing.as_ref(), room.clone(), None));
         let query = Query {
             filter: Some(json!({"$and": filters})),
             since: a.opt("since").map(|v| parse_instant(v, "since")).transpose()?,
             before: a.opt("before").map(|v| parse_instant(v, "before")).transpose()?,
+            after: after.map(str::to_owned),
+            wings: wing.as_ref().map(|w| w.names.clone()).unwrap_or_default(),
         };
-        let recent = a.opt("sort") == Some("recent");
         let rows = self.store.list(&query, Some(limit), offset, recent).await?;
+        let content = a.flag("include_content", false);
+        let mut chunks: HashMap<String, Vec<Drawer>> = HashMap::new();
+        if content {
+            let split = rows.iter().filter(|d| d.logical_id() != d.id);
+            let split: Vec<&str> = split.map(Drawer::logical_id).collect();
+            for key in ["parent_drawer_id", "parent_entry_id"].iter().filter(|_| !split.is_empty())
+            {
+                let filter = Query::filter(json!({*key: {"$in": split}}));
+                for d in self.store.list(&filter, None, 0, false).await? {
+                    let entry = chunks.entry(d.logical_id().to_owned()).or_default();
+                    if entry.iter().all(|have| have.id != d.id) {
+                        entry.push(d);
+                    }
+                }
+            }
+            chunks.values_mut().for_each(|rows| rows.sort_by_key(Drawer::chunk_index));
+        }
         let mut drawers = Vec::new();
         for d in &rows {
             let mut item = json!({
@@ -594,19 +665,123 @@ impl Palace {
                 "source_file": d.meta("source_file"), "created_at": d.meta("filed_at"),
                 "content_preview": preview(&d.document, 200),
             });
-            if a.flag("include_content", false) {
-                let whole = d.logical_id() != d.id;
-                item["content"] = match whole {
-                    true => assemble(&self.store.resolve(d.logical_id()).await?).into(),
-                    false => d.document.as_str().into(),
+            if content {
+                item["content"] = match chunks.get(d.logical_id()) {
+                    Some(rows) if d.logical_id() != d.id => assemble(rows).into(),
+                    _ => d.document.as_str().into(),
                 };
             }
             drawers.push(item);
         }
+        let mut out = json!({"drawers": drawers, "count": rows.len(), "limit": limit});
+        // The next page starts after this id. A page that is not full is the last one.
+        let last = rows.last().filter(|_| rows.len() as i64 == limit && !recent);
+        out["next_after"] = last.map(|d| d.id.as_str()).into();
+        if after.is_none() {
+            let kept = match query.since.or(query.before) {
+                Some(_) => None,
+                None => {
+                    let wings = wing.as_ref().map(|w| w.names.as_slice());
+                    self.store.count_entries(wings, room.as_deref()).await?
+                }
+            };
+            // Without kept counts this reads every match, which callers that use `after` are spared.
+            let total = match kept {
+                Some(total) => total,
+                None => self.store.count(&query).await?,
+            };
+            out["total"] = total.into();
+            out["offset"] = offset.into();
+        }
+        note_wing(&mut out, wing.as_ref());
+        Ok(out)
+    }
+
+    /// Files drawers under the ids that the caller gives them, replacing those that are there.
+    /// Either all are filed or none.
+    async fn batch_upsert(&self, a: &Args) -> Result<Value> {
+        let items =
+            a.0.get("drawers").and_then(Value::as_array).context("drawers must be a list")?;
+        ensure!(items.len() <= BATCH, "one call takes up to {BATCH} drawers, not {}", items.len());
+        let (now, mut rows) = (now_iso(), Vec::<NewDrawer>::new());
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            let row = self.given_drawer(&Args(object(item.clone())), &now);
+            let row = row.with_context(|| format!("drawers[{i}]"))?;
+            // Of two with one id, the later one counts.
+            if let Some(place) = at.get(&row.id) {
+                rows[*place] = row;
+            } else {
+                at.insert(row.id.clone(), rows.len());
+                rows.push(row);
+            }
+        }
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let known: HashMap<String, Drawer> =
+            self.store.get(&ids).await?.into_iter().map(|d| (d.id.clone(), d)).collect();
+        let mut change = Change::default();
+        // An entry that was split up is replaced as a whole.
+        let split = Query::filter(json!({"parent_drawer_id": {"$in": ids}}));
+        let split = self.store.list(&split, None, 0, false).await?;
+        change.delete = split.into_iter().map(|d| d.id).filter(|id| !at.contains_key(id)).collect();
+        let (total, mut same) = (rows.len(), 0);
+        let mut new = Vec::new();
+        for mut row in rows {
+            let Some(old) = known.get(&row.id).filter(|old| old.document == row.document) else {
+                new.push(row);
+                continue;
+            };
+            // The text has its vector already.
+            if let Some(filed) = old.metadata.get("filed_at") {
+                row.metadata.insert("filed_at".into(), filed.clone());
+            }
+            let plain = |meta: &Map<String, Value>| {
+                let mut meta = meta.clone();
+                meta.remove("last_modified");
+                meta
+            };
+            match plain(&old.metadata) == plain(&row.metadata) {
+                true => same += 1,
+                false => change.restamp.push((row.id, row.metadata)),
+            }
+        }
+        let (embedded, relabelled) = (new.len(), change.restamp.len());
+        if embedded + relabelled + change.delete.len() > 0 {
+            self.file(new, change).await?;
+        }
         Ok(json!({
-            "drawers": drawers, "count": rows.len(), "total": self.store.count(&query).await?,
-            "offset": offset, "limit": limit,
+            "success": true, "count": total, "embedded": embedded, "relabelled": relabelled,
+            "unchanged": same,
         }))
+    }
+
+    fn given_drawer(&self, a: &Args, now: &str) -> Result<NewDrawer> {
+        let (wing, room) = (sanitize_wing(a.str("wing")?)?, sanitize_name(a.str("room")?, "room")?);
+        let content = a.str("content")?;
+        sanitize_content(content)?;
+        let id = match a.opt("drawer_id") {
+            Some(id) => id.to_owned(),
+            None => drawer_id(&wing, &room, &self.store.private(content)),
+        };
+        ensure!(!id.contains('\0'), "drawer_id contains null bytes");
+        ensure!(id.chars().count() <= MAX_ID, "drawer_id is longer than {MAX_ID} characters");
+        let mut metadata = a.object("extra_metadata");
+        metadata.entry("filed_at").or_insert(now.into());
+        metadata.extend(object(json!({
+            "wing": wing, "room": room, "source_file": a.opt("source_file").unwrap_or(""),
+            "added_by": a.agent("mcp"), "last_modified": now,
+        })));
+        Ok(NewDrawer { id, document: content.to_owned(), metadata })
+    }
+
+    async fn get_by_source(&self, a: &Args) -> Result<Value> {
+        let query = Query::filter(json!({"source_file": a.str("source_file")?}));
+        let rows = self.store.list(&query, None, 0, false).await?;
+        let drawers: Vec<Value> = rows
+            .into_iter()
+            .map(|d| json!({"id": d.id, "content": d.document, "metadata": d.metadata}))
+            .collect();
+        Ok(json!({"count": drawers.len(), "drawers": drawers}))
     }
 
     async fn delete_by_source(&self, a: &Args) -> Result<Value> {
@@ -617,8 +792,13 @@ impl Palace {
         let dry_run = a.flag("dry_run", true);
         let mut out = json!({
             "success": true, "source_file": source, "dry_run": dry_run, "matched": ids.len(),
-            "sample": ids.iter().take(5).collect::<Vec<_>>(),
+            "sample": ids.iter().take(5).collect::<Vec<_>>(), "deleted": 0,
         });
+        if dry_run && !ids.is_empty() {
+            // A caller that did not ask for a dry run must not take this for a delete.
+            out["success"] = a.0.contains_key("dry_run").into();
+            out["note"] = "nothing was deleted; pass dry_run: false to delete these".into();
+        }
         if !dry_run {
             out["deleted"] = self.store.delete(&ids).await?.into();
             self.store.drop_revisions(&ids).await?;
@@ -635,11 +815,13 @@ impl Palace {
         let strategy = a.opt("candidate_strategy").unwrap_or("vector");
         let media = a.flag("include_media", false);
         ensure!(!media || strategy != "lexical", "media can only be found by meaning");
-        let (wing, room, source) = (a.wing()?, a.room()?, a.opt("source_file"));
+        let wing = self.store.wing(a.opt("wing")).await?;
+        let (room, source) = (a.room()?, a.opt("source_file"));
         let query = Query {
-            filter: scope(wing.clone(), room.clone(), source),
+            filter: scope(wing.as_ref(), room.clone(), source),
             since: a.opt("since").map(|v| parse_instant(v, "since")).transpose()?,
             before: a.opt("before").map(|v| parse_instant(v, "before")).transpose()?,
+            ..Query::default()
         };
         let mut found: Vec<(Drawer, &str)> = Vec::new();
         let mut vector = None;
@@ -648,7 +830,7 @@ impl Palace {
             let v = self.embed_query(&text).await?;
             let rows = self.store.nearest(&v, limit * 3, &query).await?;
             found.extend(rows.into_iter().map(|d| (d, "vector")));
-            let filter = scope(wing.clone(), room.clone(), source);
+            let filter = scope(wing.as_ref(), room.clone(), source);
             closets = self.closet_hits(&v, limit * 2, filter).await?;
             vector = Some(v);
         }
@@ -718,10 +900,11 @@ impl Palace {
             if media { self.with_media(&text, results, limit, a, &query).await? } else { results };
         let mut out = json!({
             "query": text,
-            "filters": {"wing": wing, "room": room, "source_file": source},
+            "filters": {"wing": wing.as_ref().map(|w| &w.given), "room": room, "source_file": source},
             "candidate_strategy": strategy, "candidates": total,
             "filtered_by_max_distance": total - kept, "results": results,
         });
+        note_wing(&mut out, wing.as_ref());
         let warnings = self.store.seal.as_ref().map(|seal| seal.alarms()).unwrap_or_default();
         if !warnings.is_empty() {
             out["warnings"] = json!(warnings);
@@ -843,8 +1026,8 @@ impl Palace {
             "$or": [{"parent_entry_id": {"$exists": false}}, {"chunk_index": 0}],
         });
         // Hooks write to the project's wing, so every wing is read unless one is named.
-        if let Some(wing) = a.wing()? {
-            filter["wing"] = wing.into();
+        if let Some(wing) = self.store.wing(a.opt("wing")).await? {
+            filter["wing"] = wing.filter();
         }
         let query = Query::filter(filter);
         let rows = self.store.list(&query, Some(a.int("last_n", 10, 1, 100)), 0, true).await?;
@@ -990,11 +1173,17 @@ impl Palace {
                 json!({"wings": wings.collect::<Map<_, _>>()})
             }
             "mempalace_list_rooms" => {
-                let wing = a.wing()?;
-                let filter = scope(wing.clone(), None, None);
-                let rooms = store.group(&["room"], filter).await?;
-                let rooms = rooms.into_iter().map(|(mut k, n)| (k.remove(0), n.into()));
-                json!({"wing": wing.unwrap_or("all".into()), "rooms": rooms.collect::<Map<_, _>>()})
+                let wing = store.wing(a.opt("wing")).await?;
+                let mut rooms: BTreeMap<String, i64> = BTreeMap::new();
+                for (name, own) in store.taxonomy().await? {
+                    if wing.as_ref().is_none_or(|w| w.names.contains(&name)) {
+                        own.into_iter().for_each(|(r, n)| *rooms.entry(r).or_default() += n);
+                    }
+                }
+                let name = wing.as_ref().map_or("all", |w| &w.given);
+                let mut out = json!({"wing": name, "rooms": rooms});
+                note_wing(&mut out, wing.as_ref());
+                out
             }
             "mempalace_get_taxonomy" => json!({"taxonomy": store.taxonomy().await?}),
             "mempalace_get_aaak_spec" => json!({"aaak_spec": AAAK}),
@@ -1058,9 +1247,10 @@ impl Palace {
             }
             "mempalace_graph_stats" => graph::stats(store).await?,
             "mempalace_create_tunnel" => {
+                let (source, target) = (a.str("source_wing")?, a.str("target_wing")?);
                 let wings = (
-                    canonical_wing(a.str("source_wing")?)?,
-                    canonical_wing(a.str("target_wing")?)?,
+                    graph::wing_with_room(store, source, a.str("source_room")?).await?,
+                    graph::wing_with_room(store, target, a.str("target_room")?).await?,
                 );
                 let from = End {
                     wing: &wings.0,
@@ -1112,6 +1302,8 @@ impl Palace {
                 json!({"results": results, "errors": errors})
             }
             "mempalace_list_drawers" => self.list_drawers(&a).await?,
+            "mempalace_batch_upsert" => self.batch_upsert(&a).await?,
+            "mempalace_get_by_source" => self.get_by_source(&a).await?,
             "mempalace_update_drawer" => self.update_drawer(&a).await?,
             "mempalace_delete_drawer" => self.delete_drawer(a.str("drawer_id")?).await?,
             "mempalace_delete_drawers" => {

@@ -23,12 +23,11 @@ use crate::mine::Busy;
 use crate::mine::registry::write_json;
 use crate::palace::Palace;
 use crate::store::{Query, Rows, Store};
-use crate::text::canonical_wing;
 
 /// The file where a plan waits for the user to read and change it.
 fn plan_path(store: &Store, name: &str) -> PathBuf {
     let plans = store.settings.state_dir().join("plans").join(&store.palace_key);
-    plans.join(format!("{name}.json"))
+    plans.join(format!("{}.json", name.replace(['/', '\\'], "_")))
 }
 
 fn save_plan(store: &Store, name: &str, plan: &impl Serialize) -> Result<PathBuf> {
@@ -107,7 +106,7 @@ impl Palace {
     pub async fn rebuild_hallways(&self, wing: Option<&str>) -> Result<()> {
         let _lock = self.store.mining_lock().await?.ok_or(Busy)?;
         let wings = match wing {
-            Some(wing) => vec![canonical_wing(wing)?],
+            Some(_) => self.store.wing(wing).await?.map(|w| w.names).unwrap_or_default(),
             None => self.store.taxonomy().await?.into_keys().collect(),
         };
         for wing in wings {
