@@ -211,7 +211,7 @@ mod tests {
         let mut used = HashSet::new();
         let mut next = |name: &str| claim(name, ".md", &mut used);
         assert_eq!(next("notes: a/b"), "notes_ a_b.md");
-        assert_eq!(next("Wiki: A/B"), "Wiki_ A_B-2.md");
+        assert_eq!(next("Notes: A/B"), "Notes_ A_B-2.md");
         assert_eq!(next("../.."), "_.md");
         assert_eq!(next(" . "), "unknown.md");
         assert!(next(&"é".repeat(300)).len() < 200);
