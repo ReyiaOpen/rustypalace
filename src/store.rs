@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::{GenericClient, Object, Pool};
 use pgvector::Vector;
@@ -2281,6 +2281,65 @@ impl Store {
         Ok(name)
     }
 
+    /// Rows that were deleted or replaced and that PostgreSQL has yet to clean up, as far as it
+    /// has noted them. In a shared table, those of all palaces.
+    pub async fn dead_rows(&self) -> Result<Option<i64>> {
+        if self.pool.is_none() {
+            return Ok(None);
+        }
+        let sql = "SELECT pg_stat_get_dead_tuples(to_regclass($1))";
+        Ok(self.conn().await?.query_one(sql, &[&self.table]).await?.get(0))
+    }
+
+    /// Builds the vector indexes anew without blocking writes, and has PostgreSQL clean up the
+    /// table. That is quick with new indexes, because they do not have the deleted rows.
+    pub async fn reindex(&self) -> Result<Value> {
+        let dead = self.dead_rows().await?;
+        let qualified = |name: &str| match &self.schema {
+            Some(s) => format!("{}.{}", quote_ident(s), quote_ident(name)),
+            None => quote_ident(name),
+        };
+        // Dropping the connection at the end frees the lock.
+        let (conn, _) = self.index_lock().await?;
+        *self.indexes.lock().unwrap() = None;
+        let (whole, broken): (Vec<_>, Vec<_>) =
+            self.vector_indexes().await?.into_iter().partition(|i| i.valid);
+        ensure!(!whole.is_empty(), "this palace has no vector index; `pg index` builds one");
+        // What an attempt that did not end has left behind.
+        for index in broken {
+            let sql = format!("DROP INDEX CONCURRENTLY IF EXISTS {}", qualified(&index.name));
+            conn.batch_execute(&sql).await?;
+        }
+        for index in &whole {
+            let sql = format!("REINDEX INDEX CONCURRENTLY {}", qualified(&index.name));
+            conn.batch_execute(&sql).await?;
+        }
+        *self.indexes.lock().unwrap() = None;
+        let sql = "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                   JOIN pg_am a ON a.oid = c.relam
+                   WHERE i.indrelid = to_regclass($1) AND a.amname IN ('hnsw', 'ivfflat')";
+        let all: i64 = conn.query_one(sql, &[&self.table]).await?.get(0);
+        let mut out = json!({
+            "rebuilt": whole.iter().map(|i| &i.name).collect::<Vec<_>>(), "dead_rows_before": dead,
+        });
+        let shared = all > whole.len() as i64;
+        if !shared {
+            conn.batch_execute(&format!("VACUUM {}", self.table)).await?;
+        }
+        let left = self.dead_rows().await?;
+        out["dead_rows"] = left.into();
+        if shared {
+            out["note"] = "other palaces have vector indexes on the same table. When theirs are \
+                           built anew too, run VACUUM on it"
+                .into();
+        } else if left.unwrap_or(0) > dead.unwrap_or(0) / 2 {
+            out["note"] = "many dead rows are left. An open transaction may still see them, so \
+                           end it and run this again"
+                .into();
+        }
+        Ok(out)
+    }
+
     pub async fn drop_vector_indexes(&self) -> Result<Vec<String>> {
         *self.indexes.lock().unwrap() = None;
         let names: Vec<String> = self.vector_indexes().await?.into_iter().map(|i| i.name).collect();
@@ -2345,6 +2404,7 @@ impl Store {
             "dimension": dimension,
             "drawers": self.count(&Query::default()).await?,
             "table_bytes": size,
+            "dead_rows": self.dead_rows().await?,
             "indexes": indexes,
             "row_level_security": self.settings.rls,
             "embedder": self.settings.embedder_name(),

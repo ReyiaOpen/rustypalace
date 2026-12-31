@@ -487,6 +487,9 @@ enum PgCommand {
     },
     /// Build the index that pages through a large wing. New palaces have it already.
     WingIndex,
+    /// Build the vector indexes anew without blocking writes, and clean up deleted rows. For after
+    /// a large share of the drawers was deleted or replaced.
+    Reindex,
     /// Drop this palace's vector indexes. Searches then compare every row.
     DropIndexes,
 }
@@ -858,6 +861,7 @@ async fn start() -> Result<()> {
                 println!("{}", palace.store.create_lexical_index(trigram).await?);
             }
             PgCommand::WingIndex => println!("{}", palace.store.create_wing_index().await?),
+            PgCommand::Reindex => show(&palace.store.reindex().await?),
             PgCommand::DropIndexes => show(&json!(palace.store.drop_vector_indexes().await?)),
         },
     }

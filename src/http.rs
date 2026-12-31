@@ -104,7 +104,8 @@ async fn health(State(s): State<Arc<Shared>>) -> Response {
     let ping = s.palace.store.ping();
     match tokio::time::timeout(std::time::Duration::from_secs(5), ping).await {
         Ok(Ok(_)) => {
-            Json(json!({"status": "ok", "queue_depth": s.palace.queue_depth()})).into_response()
+            let depth = s.palace.write_queue_depth();
+            Json(json!({"status": "ok", "write_queue_depth": depth})).into_response()
         }
         _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "the storage of the palace is not reachable"),
     }
