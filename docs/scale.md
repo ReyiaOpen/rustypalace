@@ -41,6 +41,11 @@ in 60 searches:
 A search took 10 ms, 16 ms and 67 ms with the index from the second row, without the time that a model
 needs for the question. `--exact` compares every drawer, so you can check your own palace against it.
 
+With 10 million drawers, a full index needs more memory to build than this machine had. `pg index
+--precision binary --m 16 --ef-construction 100` keeps one bit per dimension and compares the best
+candidates by their full vectors. It took 36 minutes to build with `maintenance_work_mem` at 7 GB, has
+3.3 GB, and found 98% of the 10 closest drawers in 46 ms.
+
 ## Adding and deleting many drawers
 
 - **Load first, build the index afterwards.** Adding to an `hnsw` index is slow: about 25 ms for each
