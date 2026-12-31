@@ -7,8 +7,10 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 
-use super::check::{beyond, coverage, integrity, skipped};
-use super::chroma::{Collection, DOCUMENT, Kind, Parts, applied, catch_up, find, set_applied};
+use super::check::{coverage, integrity, skipped};
+use super::chroma::{
+    Collection, DOCUMENT, Kind, Parts, applied, catch_up, find, put_right, set_applied,
+};
 use super::index::{Index, Rest, bloat};
 use super::sync::{Options, Source, rebuild, update};
 use super::{Local, sync};
@@ -114,8 +116,8 @@ impl Collection {
                 }
                 None => 0,
             };
-            if let Some(right) = beyond(tx, applied(tx, &parts.table)?)? {
-                set_applied(tx, &parts.table, right)?;
+            if put_right(tx, &parts)? {
+                catch_up(tx, &parts)?;
             }
             Ok(count)
         })?;
@@ -133,6 +135,7 @@ impl Collection {
         let Some(parts) = find(&db, self.name(), lists)? else { return Ok((false, vec![])) };
         let (options, to) = (Options::read(&db, &parts)?, applied(&db, &parts.table)?);
         let folder = local.folder.join(&parts.vectors);
+        sync::bring_back(local, &parts, &folder)?;
         let mut slot = None;
         Index::refresh(&mut slot, &db, &parts, &local.folder)?;
         let mut state = {

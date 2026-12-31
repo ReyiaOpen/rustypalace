@@ -197,6 +197,25 @@ async fn a_damaged_vector_index_is_noticed_and_repaired() {
 }
 
 #[tokio::test]
+async fn a_wrong_number_stays_out_of_chromas_files() {
+    let (_old, folder, s) = unpack();
+    sql(&folder, "UPDATE max_seq_id SET seq_id = 1234567890123456789");
+    let p = Palace::open(&s).await.unwrap();
+    assert!(problems(&upkeep::check(&s).await.unwrap()).contains("which no write has"));
+    // Many more than the 20 changes after which an index is written.
+    for i in 100..130 {
+        let text = format!("harbour log {i}");
+        let rows = vec![drawer(&format!("drawer_{i}"), &text, json!({"wing": "w", "room": "r"}))];
+        p.file(rows, Change::default()).await.unwrap();
+    }
+    drop(p);
+    let report = upkeep::check(&s).await.unwrap();
+    assert_eq!(report["success"], true, "the first write puts it right: {report}");
+    let have = ids(&s).await;
+    assert_eq!((have.len(), found(&s, &have).await), (79, 79));
+}
+
+#[tokio::test]
 async fn mining_does_not_hide_a_lost_index() {
     let (_old, folder, s) = unpack();
     std::fs::remove_dir_all(index(&folder)).unwrap();
@@ -475,6 +494,11 @@ async fn a_backup_brings_everything_back() {
         assert_eq!(upkeep::check(&other).await.unwrap()["success"], true);
 
         // One that was changed is not used.
+        let more = path.join("more.txt");
+        std::fs::write(&more, "x").unwrap();
+        assert!(backup::verify(&path).unwrap()["wrong"].to_string().contains("was added"));
+        std::fs::remove_file(&more).unwrap();
+        assert_eq!(backup::verify(&path).unwrap()["success"], true);
         let changed = std::fs::read_dir(&path).unwrap().map(|f| f.unwrap().path());
         let inside = |p: &PathBuf| p.extension().is_some_and(|e| e == "gz");
         let file =
@@ -582,7 +606,7 @@ async fn an_export_can_be_read() {
     let Some(s) = settings("export", &[]) else { return };
     let p = Arc::new(Palace::open(&s).await.unwrap());
     fill(&p).await;
-    let add = json!({"wing": "wiki: a/b", "room": "..", "content": "odd names"});
+    let add = json!({"wing": "notes: a/b", "room": "..", "content": "odd names"});
     p.file(vec![drawer("odd", "odd names", add)], Change::default()).await.unwrap();
     let folder = tempfile::tempdir().unwrap();
     let to = folder.path().join("export");
@@ -592,13 +616,13 @@ async fn an_export_can_be_read() {
     let read = |name: &str| std::fs::read_to_string(to.join(name)).unwrap();
     assert!(read("App/db.md").contains("> App: we chose postgres"));
     assert!(read("Site/web.md").contains("naïve 記憶 text"));
-    assert!(read("wiki_ a_b/unknown.md").contains("odd names"));
+    assert!(read("notes_ a_b/unknown.md").contains("odd names"));
     let list = read("index.md");
-    assert!(list.contains("wiki: a/b") && list.contains("App"), "{list}");
+    assert!(list.contains("notes: a/b") && list.contains("App"), "{list}");
     // A second one takes the place of the first, but not of anything else.
     call(&p, "mempalace_delete_drawer", json!({"drawer_id": "odd"})).await;
     export::export(&p.store, &to).await.unwrap();
-    assert!(!to.join("wiki_ a_b").exists() && to.join("App/db.md").exists());
+    assert!(!to.join("notes_ a_b").exists() && to.join("App/db.md").exists());
     std::fs::write(folder.path().join("mine.txt"), "x").unwrap();
     assert!(export::export(&p.store, folder.path()).await.is_err());
 }

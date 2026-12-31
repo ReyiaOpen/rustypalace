@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::chroma::{Kind, Parts, applied};
+use super::chroma::{HIGHEST, Kind, Parts, applied};
 use super::names::Names;
 use crate::memory::{dot, unit};
 
@@ -549,8 +549,13 @@ impl Index {
     /// Why Chroma cannot open files that can still be searched here.
     pub fn closed_to_chroma(&self, folder: &Path) -> Option<String> {
         let files = self.files.as_ref()?;
-        if let Err(e) = Notes::read(folder) {
-            return Some(format!("{e:#}"));
+        let notes = match Notes::read(folder) {
+            Ok(notes) => notes,
+            Err(e) => return Some(format!("{e:#}")),
+        };
+        let highest = notes.id_to_seq_id.values().chain(&notes.max_seq_id).max();
+        if let Some(number) = highest.filter(|number| **number > HIGHEST as u64) {
+            return Some(format!("the list of ids has the number {number}, which is too high"));
         }
         let lengths = folder.join(LENGTHS).metadata().map_or(0, |m| m.len());
         (lengths < files.count as u64 * 4).then(|| format!("{LENGTHS} ends too early"))

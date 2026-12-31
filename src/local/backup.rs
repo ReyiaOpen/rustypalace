@@ -67,8 +67,8 @@ fn copy_database(from: &Path, to: &Path) -> Result<()> {
         let mut target = Connection::open(to)?;
         target.busy_timeout(Duration::from_secs(30))?;
         transfer(&source, &mut target)?;
-        // Without this the copy could need a second file beside it.
-        let _ = target.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        // Without this the copy could need other files beside it, also to be read.
+        let _ = target.execute_batch("PRAGMA journal_mode = DELETE");
         target.close().map_err(|(_, e)| e)?;
         Ok(())
     };

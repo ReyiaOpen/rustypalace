@@ -21,6 +21,8 @@ use crate::store::{Change, Closest, Drawer, NewDrawer, Query, Rows, SUMMARIES};
 use crate::text::{self, sha256_hex};
 
 pub const FILE: &str = "chroma.sqlite3";
+/// The highest number of a write that Chroma can read in the files of an index.
+pub const HIGHEST: i64 = u32::MAX as i64;
 pub const DOCUMENT: &str = "chroma:document";
 /// Chroma cannot store a drawer without metadata, so MemPalace writes this instead.
 const EMPTY: &str = "_repaired_empty_meta";
@@ -243,6 +245,35 @@ pub fn applied(db: &Connection, segment: &str) -> Result<i64> {
     let sql = "SELECT seq_id FROM max_seq_id WHERE segment_id = ?1";
     let mut find = db.prepare_cached(sql)?;
     Ok(find.query_row([segment], |r| Ok(sequence(r.get_ref(0)?))).optional()?.unwrap_or(0))
+}
+
+/// A number that a segment noted for its last write, and that no write can have. Chroma counts
+/// from one. An old fault of it, which read bytes as a number, left such ones behind.
+pub fn impossible(db: &Connection, parts: &Parts) -> Result<Option<i64>> {
+    let noted = applied(db, &parts.table)?.max(applied(db, &parts.vectors)?);
+    if noted <= HIGHEST {
+        return Ok(None);
+    }
+    let sql = "SELECT COALESCE(max(seq_id), 0) FROM embeddings_queue";
+    let queued: i64 = db.query_row(sql, [], |r| r.get(0))?;
+    Ok((noted > queued).then_some(noted))
+}
+
+/// Puts such a number right. Every write that is still in the queue then counts as waiting. To
+/// carry them out once more ends in the same state, and none that was passed over stays out.
+pub fn put_right(db: &Connection, parts: &Parts) -> Result<bool> {
+    if impossible(db, parts)?.is_none() {
+        return Ok(false);
+    }
+    let sql = "SELECT COALESCE((SELECT min(seq_id) - 1 FROM embeddings_queue WHERE topic = ?1),
+                   (SELECT max(seq_id) FROM embeddings_queue), 0)";
+    let right: i64 = db.query_row(sql, [parts.topic()], |r| r.get(0))?;
+    for segment in [&parts.table, &parts.vectors] {
+        if applied(db, segment)? > HIGHEST {
+            set_applied(db, segment, right)?;
+        }
+    }
+    Ok(true)
 }
 
 pub fn set_applied(db: &Connection, segment: &str, number: i64) -> Result<()> {
@@ -510,6 +541,7 @@ struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     fn new(db: &'a Connection, parts: Parts) -> Result<Self> {
+        put_right(db, &parts)?;
         catch_up(db, &parts)?;
         // A segment never looks at a write with a lower number than its last one. That can happen
         // after a repair that emptied the queue.

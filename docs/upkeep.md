@@ -77,11 +77,13 @@ by their words as long as that lasts, and does not start new files over the old 
 - Embedding is the slow part, at about the speed of mining. All else takes seconds: on 4 CPU cores, an
   index of 7,500 drawers with a damaged header was back in 3 s.
 - `--rebuild` makes the vector indexes again even when they look right.
+- `check` reads all of Chroma's database, so it takes a while on a very large palace.
 - MemPalace can use the palace afterwards. Close it during a repair.
 
-This was tried with a palace of 7,505 real drawers that was damaged in eleven ways. In nine of them, five
-searches then found the same 50 drawers as before the damage. One had lost drawers with the end of its
-database.
+This was tried with a palace of 7,505 real drawers that was damaged in ten ways. After nine of the
+repairs, five searches found the same 50 drawers as before the damage. In one of these nine, pages of the
+database had been overwritten, and 14 drawers had lost their wing or room. The tenth had lost the end of its
+database, and a third of its drawers with it. MemPalace could use all ten afterwards.
 
 **Full disks.** Less than 1 GB of free space stops new drawers, new index files and backups, before
 anything is written. Deleting still works. `--min-free-disk-mb` changes the limit, and 0 turns it off. In

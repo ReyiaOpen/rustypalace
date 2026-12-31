@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value, json};
 
-use super::chroma::{Collection, DOCUMENT, Parts, applied, check_version, find};
+use super::chroma::{Collection, DOCUMENT, Parts, applied, check_version, find, impossible};
 use super::index::{Index, bloat};
 use super::{Local, MODELS, SETTINGS};
 
@@ -110,20 +110,6 @@ pub fn skipped(db: &Connection, parts: &Parts) -> Result<Option<(i64, i64)>> {
     let found: (Option<i64>, i64) =
         db.query_row(sql, (parts.topic(), &parts.table, done), |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(found.0.map(|first| (first, found.1)))
-}
-
-/// Chroma counts writes from one, so a number beyond this never came from it.
-const HIGHEST: i64 = 1 << 53;
-
-/// The right number of the last write, when the one that is noted cannot be.
-pub fn beyond(db: &Connection, noted: i64) -> Result<Option<i64>> {
-    if noted <= HIGHEST {
-        return Ok(None);
-    }
-    let sql = "SELECT max(COALESCE((SELECT max(seq_id) FROM embeddings_queue), 0),
-                   COALESCE((SELECT max(seq_id) FROM embeddings WHERE typeof(seq_id) = 'integer'), 0))";
-    let highest: i64 = db.query_row(sql, [], |r| r.get(0))?;
-    Ok((highest < noted).then_some(highest))
 }
 
 /// How many texts the index of words lacks, and how many it has that no drawer has.
@@ -304,10 +290,10 @@ impl Local {
             ));
         }
         let (table, vectors) = (applied(db, &parts.table)?, applied(db, &parts.vectors)?);
-        if let Some(right) = beyond(db, table)? {
+        if let Some(number) = impossible(db, parts)? {
             found(format!(
-                "the number of the last write is {table}, and it should be {right}. MemPalace \
-                 would ignore what is written from now on"
+                "the number of the last write is {number}, which no write has. MemPalace would \
+                 ignore what is written from now on"
             ));
         }
         let waiting: i64 = db.query_row(

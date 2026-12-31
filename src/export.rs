@@ -210,7 +210,7 @@ mod tests {
     fn names_fit_every_file_system() {
         let mut used = HashSet::new();
         let mut next = |name: &str| claim(name, ".md", &mut used);
-        assert_eq!(next("wiki: a/b"), "wiki_ a_b.md");
+        assert_eq!(next("notes: a/b"), "notes_ a_b.md");
         assert_eq!(next("Wiki: A/B"), "Wiki_ A_B-2.md");
         assert_eq!(next("../.."), "_.md");
         assert_eq!(next(" . "), "unknown.md");

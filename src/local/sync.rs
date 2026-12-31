@@ -16,7 +16,7 @@ use hnswlib::{HnswDistanceFunction, HnswIndex, HnswIndexInitConfig, HnswIndexLoa
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
-use super::chroma::{Kind, Parts, applied, find, set_applied};
+use super::chroma::{HIGHEST, Kind, Parts, applied, find, set_applied};
 use super::index::{self, NOTES, Notes, Rest, floats, space, stamp};
 use super::lock::Turn;
 use super::{Local, disk};
@@ -166,14 +166,21 @@ fn can_grow(
     Ok(false)
 }
 
+/// Brings back an index that a program had moved away when it was stopped. Returns where it would
+/// have been.
+pub fn bring_back(local: &Local, parts: &Parts, folder: &Path) -> Result<PathBuf> {
+    let old = local.folder.join(".mempalace").join(format!("index-{}.old", parts.vectors));
+    if !folder.exists() && old.exists() {
+        std::fs::rename(&old, folder)?;
+    }
+    Ok(old)
+}
+
 pub fn update(local: &Local, parts: &Parts, options: &Options, to: i64) -> Result<()> {
     let (db, _) = local.chroma()?.context("the palace is gone")?;
     let folder = local.folder.join(&parts.vectors);
     let work = local.folder.join(".mempalace");
-    let old = work.join(format!("index-{}.old", parts.vectors));
-    if !folder.exists() && old.exists() {
-        std::fs::rename(&old, &folder)?;
-    }
+    let old = bring_back(local, parts, &folder)?;
     let from = applied(&db, &parts.vectors)?;
     if from >= to {
         return Ok(()); // Another task of this process did it while this one waited.
@@ -381,6 +388,9 @@ fn save(index: HnswIndex, dimension: usize, notes: &mut Notes, fresh: &Path) -> 
     index.save()?;
     drop(index);
     notes.dimensionality = Some(dimension as i32);
+    // Chroma does without these numbers, but not with one that is too high.
+    notes.id_to_seq_id.retain(|_, number| *number <= HIGHEST as u64);
+    notes.max_seq_id = notes.max_seq_id.filter(|number| *number <= HIGHEST as u64);
     let mut file = std::io::BufWriter::new(std::fs::File::create(fresh.join(NOTES))?);
     serde_pickle::to_writer(&mut file, notes, Default::default())?;
     file.into_inner()?.sync_all()?;

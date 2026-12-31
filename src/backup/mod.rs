@@ -177,6 +177,13 @@ impl Manifest {
                 Err(e) => wrong.push(format!("{}: {e:#}", part.name)),
             }
         }
+        let mut names = Vec::new();
+        files_in(backup, Path::new(""), &mut names)?;
+        for name in names.iter().map(|name| part_name(name)).filter(|name| name != MANIFEST) {
+            if !self.files.iter().any(|part| part.name == name) {
+                wrong.push(format!("{name} was added"));
+            }
+        }
         for table in &self.tables {
             let listed = self.files.iter().any(|part| part.name == table.file);
             ensure!(listed, "{} is not in the list of files", table.file);
