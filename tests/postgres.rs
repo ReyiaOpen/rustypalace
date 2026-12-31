@@ -2017,12 +2017,24 @@ async fn the_kept_counts_stay_true() {
         let status = call(&p, "mempalace_status", json!({})).await;
         assert_eq!((&status["total_drawers"], &status["wings"]["Moved"]), (&json!(230), &json!(8)));
 
+        // A long entry has several rows, and lists count it once.
+        let long = json!({"wing": "w0", "room": "r0", "content": "long ".repeat(500)});
+        let long = call(&p, "mempalace_add_drawer", long).await;
+        for filter in [json!({}), json!({"wing": "W0"}), json!({"wing": "w0", "room": "r0"})] {
+            let mut all = filter.clone();
+            all["limit"] = 1000.into();
+            let all = call(&p, "mempalace_list_drawers", all).await;
+            assert_eq!(all["total"], all["count"], "{extra:?} {filter}");
+        }
+        let row = json!({"drawer_id": long["drawer_id"]});
+        call(&p, "mempalace_delete_drawer", row).await;
+
         // Another program changes the table, and does not know about the counts.
         let sql = format!("DELETE FROM {table} WHERE metadata->>'wing' = 'w1' AND id LIKE '3-%'");
         assert!(conn.execute(&sql, &[]).await.unwrap() > 0);
         let counted = p.store.taxonomy().await.unwrap();
         assert_eq!(counted, truth(p.clone()).await, "{extra:?}");
-        let notes = "SELECT count(*) FROM rustypalace.counted WHERE palace = $1 AND ready";
+        let notes = "SELECT count(*) FROM rustypalace.counted_palaces WHERE palace = $1 AND ready";
         let row = conn.query_one(notes, &[&p.store.palace_key]).await.unwrap();
         assert_eq!(row.get::<_, i64>(0), 1, "{extra:?}");
         if extra.is_empty() {
@@ -2036,5 +2048,26 @@ async fn the_kept_counts_stay_true() {
             p.store.conn().await.unwrap().batch_execute(&sql).await.unwrap();
             assert!(p.store.taxonomy().await.unwrap().is_empty());
         }
+    }
+}
+
+#[tokio::test]
+async fn first_writers_are_all_counted() {
+    needs_postgres!();
+    for _ in 0..10 {
+        let Some(s) = settings("first", &[]) else { return };
+        let write = |i: usize| {
+            let s = s.clone();
+            async move {
+                let p = Palace::open(&s).await.unwrap();
+                // Another may have written already, so the number is not known.
+                p.store.count(&Query::default()).await.unwrap();
+                let row = drawer(&format!("d{i}"), "text", json!({"wing": "w", "room": "r"}));
+                p.file(vec![row], Change::default()).await.unwrap();
+            }
+        };
+        futures_util::future::join_all((0..8).map(write)).await;
+        let p = Palace::open(&s).await.unwrap();
+        assert_eq!(p.store.taxonomy().await.unwrap()["w"]["r"], 8);
     }
 }

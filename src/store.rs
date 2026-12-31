@@ -31,7 +31,7 @@ const FTS_VECTOR: &str =
     "to_tsvector('simple', regexp_replace(document, '[[:punct:]]+', ' ', 'g'))";
 
 /// Most drawers to rank by their words in one search.
-const RANKED: i64 = 5_000;
+const RANKED: i64 = 2_000;
 
 const STOP_WORDS: &[&str] = &[
     "about", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does", "for", "from",
@@ -118,7 +118,7 @@ pub struct Query {
     pub before: Option<DateTime<Utc>>,
     /// Only drawers whose ids come after this one.
     pub after: Option<String>,
-    /// The wings the filter names. Lists that use `after` read each in the order of its index.
+    /// The wings the filter names. Lists read each in the order of its index.
     pub wings: Vec<String>,
 }
 
@@ -339,8 +339,8 @@ const SIDE_TABLES: &[&str] = &[
     "hallways",
     "events",
     "artifacts",
-    "counted",
-    "counts",
+    "counted_palaces",
+    "drawer_counts",
 ];
 
 const SCHEMA_SQL: &str = r#"
@@ -734,8 +734,6 @@ impl Store {
                 .await?;
         }
         let index = quote_ident(&clamp(&format!("{}_metadata_idx", self.index_base)));
-        let sql = "SELECT to_regclass($1) IS NULL";
-        let is_new: bool = tx.query_one(sql, &[&self.table]).await?.get(0);
         tx.batch_execute(&format!(
             "CREATE TABLE IF NOT EXISTS {table} (id text PRIMARY KEY,
                  document text NOT NULL DEFAULT '', metadata jsonb NOT NULL DEFAULT '{{}}',
@@ -747,6 +745,11 @@ impl Store {
             sealed = if self.seal.is_some() { ", sealed_embedding bytea" } else { "" },
         ))
         .await?;
+        // Asked in this way because another program may have made it a moment ago, and
+        // `to_regclass` can take a while to notice.
+        let sql =
+            "SELECT xmin = pg_current_xact_id()::xid FROM pg_class WHERE oid = to_regclass($1)";
+        let is_new: bool = tx.query_one(sql, &[&self.table]).await?.get(0);
         if is_new && self.holds_drawers {
             self.count_from_the_start(&mut tx).await?;
         }
@@ -1501,11 +1504,8 @@ impl Store {
         if !self.exists().await? {
             return Ok(vec![]);
         }
-        if query.after.is_some()
-            && !query.wings.is_empty()
-            && let Some(limit) = limit
-        {
-            return self.page(query, limit).await;
+        if let Some(limit) = limit.filter(|_| !recent && !query.wings.is_empty()) {
+            return self.page(query, limit, offset).await;
         }
         let mut p = Params::default();
         let filter = self.where_sql(query, &mut p)?;
@@ -1527,14 +1527,14 @@ impl Store {
 
     /// A page of some wings in the order of ids. A wing's index has them in that order, so a page
     /// costs the same however large the wing is, but only one wing at a time.
-    async fn page(&self, query: &Query, limit: i64) -> Result<Vec<Drawer>> {
+    async fn page(&self, query: &Query, limit: i64, offset: i64) -> Result<Vec<Drawer>> {
         let mut p = Params::default();
         let filter = self.where_sql(query, &mut p)?;
-        let limit = p.push(limit);
+        let (most, limit, offset) = (p.push(limit + offset), p.push(limit), p.push(offset));
         let one = |wing: &String| {
             format!(
                 "(SELECT id, document, metadata FROM {} WHERE {filter}
-                  AND metadata->>'wing' = {} ORDER BY id LIMIT {limit})",
+                  AND metadata->>'wing' = {} ORDER BY id LIMIT {most})",
                 self.table,
                 p.push(wing.clone())
             )
@@ -1542,7 +1542,7 @@ impl Store {
         let wings: Vec<String> = query.wings.iter().map(one).collect();
         let sql = format!(
             "SELECT id, document, metadata, NULL::float8 FROM ({}) AS wings
-             ORDER BY id LIMIT {limit}",
+             ORDER BY id LIMIT {limit} OFFSET {offset}",
             wings.join(" UNION ALL ")
         );
         let rows = self.conn().await?.query(&sql, &p.refs()).await?;

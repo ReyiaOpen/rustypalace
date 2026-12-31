@@ -341,7 +341,7 @@ ended, so a miner can slow down while it is high.
 | `mempalace_list_drawers` | Up to 1,000 drawers a page. A larger `limit` is an error. |
 
 To read a large wing, start `mempalace_list_drawers` with `after: ""` and pass the `next_after` of each
-answer to the next call, until it is null. These pages do not get slower, and leave out the total.
+answer to the next call, until it is null. These pages do not get slower the further you are, and leave out the total.
 
 **Names of wings** are kept as you write them, such as `PaperPlanes`, `garden-notes` or
 `wiki:~ann`. Filters ignore case and which separators a name has, and cover every spelling that is

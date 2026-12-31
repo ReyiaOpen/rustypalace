@@ -629,9 +629,10 @@ impl Palace {
         ensure!(after.is_none() || offset == 0, "give after or offset, not both");
         let wing = self.store.wing(a.opt("wing")).await?;
         // One line for each entry: later chunks of a long entry are left out.
+        let room = a.room()?;
         let mut filters =
             vec![json!({"$or": [{"parent_drawer_id": {"$exists": false}}, {"chunk_index": 0}]})];
-        filters.extend(scope(wing.as_ref(), a.room()?, None));
+        filters.extend(scope(wing.as_ref(), room.clone(), None));
         let query = Query {
             filter: Some(json!({"$and": filters})),
             since: a.opt("since").map(|v| parse_instant(v, "since")).transpose()?,
@@ -677,8 +678,19 @@ impl Palace {
         let last = rows.last().filter(|_| rows.len() as i64 == limit && !recent);
         out["next_after"] = last.map(|d| d.id.as_str()).into();
         if after.is_none() {
-            // Counting reads every match, so callers that page with `after` are spared it.
-            out["total"] = self.store.count(&query).await?.into();
+            let kept = match query.since.or(query.before) {
+                Some(_) => None,
+                None => {
+                    let wings = wing.as_ref().map(|w| w.names.as_slice());
+                    self.store.count_entries(wings, room.as_deref()).await?
+                }
+            };
+            // Without kept counts this reads every match, which callers that use `after` are spared.
+            let total = match kept {
+                Some(total) => total,
+                None => self.store.count(&query).await?,
+            };
+            out["total"] = total.into();
             out["offset"] = offset.into();
         }
         note_wing(&mut out, wing.as_ref());
