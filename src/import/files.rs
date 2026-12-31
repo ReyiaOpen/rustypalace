@@ -14,11 +14,15 @@ use tokio::sync::Notify;
 use super::{Source, sqlite};
 use crate::graph;
 use crate::kg::{Entity, Graph, Provenance, Triple};
+use crate::local::{Local, blocking};
 use crate::logstream::Logstream;
 use crate::palace::Palace;
 use crate::text::{parse_instant, sha256_hex};
 
 const FACTS: &str = "knowledge_graph.sqlite3";
+const MESSAGES: &str = "logstream.sqlite3";
+const REVISIONS: &str = "drawer_revisions.jsonl";
+const TUNNELS: &str = "tunnels.json";
 
 /// A column that older versions of MemPalace may not have.
 fn text(row: &Row<'_>, name: &str) -> Option<String> {
@@ -68,13 +72,19 @@ fn read_facts(path: &Path) -> Result<Facts> {
     Ok((entities, triples))
 }
 
+fn read_tunnels(path: &Path) -> Result<Vec<Value>> {
+    let text = std::fs::read_to_string(path)?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .with_context(|| format!("{} is damaged", path.display()))
+}
+
 struct Messages {
     artifacts: Vec<Value>,
     events: Vec<Value>,
 }
 
 fn read_messages(folder: &Path) -> Result<Messages> {
-    let db = sqlite::open(&folder.join("logstream.sqlite3"))?;
+    let db = sqlite::open(&folder.join(MESSAGES))?;
     // MemPalace numbers messages for syncing since version 3.4. Before that all were its own.
     let replica = std::fs::read(folder.join("replica.json")).ok();
     let replica = replica.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -182,9 +192,7 @@ impl Palace {
 
     /// Several palaces can share the file, so this takes the tunnels between wings that are here.
     async fn import_tunnels(&self, path: &Path, dry_run: bool) -> Result<Value> {
-        let text = std::fs::read_to_string(path)?;
-        let all: Vec<Value> = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .with_context(|| format!("{} is damaged", path.display()))?;
+        let all = read_tunnels(path)?;
         let mut out = json!({"found": all.len()});
         if !dry_run {
             let wings: BTreeSet<String> = self.store.taxonomy().await?.into_keys().collect();
@@ -267,25 +275,72 @@ impl Palace {
         })
     }
 
+    /// A palace in Chroma has the same files, so they are copied as they are.
+    async fn copy_files(
+        &self,
+        local: &Local,
+        source: &Source,
+        out: &mut Value,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        let dry_run = source.options.dry_run;
+        let facts = self.facts_of(source, warnings)?;
+        let own = |name: &str| Some(source.folder.join(name)).filter(|path| path.is_file());
+        let files = [
+            ("facts", FACTS, facts),
+            ("messages", MESSAGES, own(MESSAGES)),
+            ("earlier_texts", REVISIONS, own(REVISIONS)),
+        ];
+        for (what, name, from) in files {
+            let Some(from) = from else { continue };
+            let done = match dry_run {
+                true => json!({"from": from}),
+                false => {
+                    let copied = blocking(|| local.adopt(&from, name))?;
+                    if !copied {
+                        let theirs = from.display();
+                        warnings
+                            .push(format!("this palace has its own {name}, so {theirs} stays out"));
+                    }
+                    json!({"from": from, "copied": copied})
+                }
+            };
+            out[what] = done;
+        }
+        let tunnels = source.folder.with_file_name(TUNNELS);
+        if tunnels.is_file() && tunnels != Path::new(&local.folder).with_file_name(TUNNELS) {
+            let all = read_tunnels(&tunnels)?;
+            out["tunnels"] = json!({"found": all.len()});
+            if !dry_run {
+                let wings: BTreeSet<String> = self.store.taxonomy().await?.into_keys().collect();
+                out["tunnels"]["imported"] = blocking(|| local.adopt_tunnels(all, &wings))?.into();
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn import_files(
         &self,
         source: &Source,
         out: &mut Value,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
+        if let Some(chroma) = &self.store.chroma {
+            return self.copy_files(&chroma.local, source, out, warnings).await;
+        }
         let dry_run = source.options.dry_run;
         if let Some(path) = self.facts_of(source, warnings)? {
             out["facts"] = self.import_facts(path, dry_run).await?;
         }
-        let tunnels = source.folder.with_file_name("tunnels.json");
+        let tunnels = source.folder.with_file_name(TUNNELS);
         if tunnels.is_file() {
             out["tunnels"] = self.import_tunnels(&tunnels, dry_run).await?;
         }
-        if sqlite::is_database(&source.folder.join("logstream.sqlite3")) {
+        if sqlite::is_database(&source.folder.join(MESSAGES)) {
             let folder = source.folder.clone();
             out["messages"] = self.import_messages(folder, dry_run, warnings).await?;
         }
-        let revisions = source.folder.join("drawer_revisions.jsonl");
+        let revisions = source.folder.join(REVISIONS);
         if revisions.is_file() {
             out["earlier_texts"] = self.import_revisions(&revisions, dry_run, warnings).await?;
         }

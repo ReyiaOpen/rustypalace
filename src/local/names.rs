@@ -26,7 +26,8 @@ pub struct Names {
 
 impl Names {
     pub fn read(folder: &Path) -> Result<Self> {
-        let bytes = std::fs::read(folder.join(NOTES))?;
+        let bytes =
+            std::fs::read(folder.join(NOTES)).with_context(|| format!("cannot open {NOTES}"))?;
         let mut names = Self::default();
         if names.scan(&bytes).is_none() {
             // Not in the form that Chroma writes now. The slower way knows every form.

@@ -285,6 +285,21 @@ changed file later leaves drawers where they were moved. Facts keep their histor
 an earlier date still finds the old wording. Summaries leave most of the text out, search does not
 use them, and one is deleted when its drawer changes.
 
+## Check, repair and back up
+
+| Command | What it does |
+|---|---|
+| `check` | Looks for damage: in Chroma's database, vectors and word index, or in PostgreSQL's indexes. |
+| `repair --yes` | Makes a backup, then repairs what `check` found. |
+| `backup` | Copies the whole palace, vectors and facts included, and checks the copy. |
+| `backup --scheduled` | The same for a timer. The ten newest stay, and those made by hand are never deleted. |
+| `backup list`, `backup verify B` | Shows the backups, or checks one again. |
+| `restore B` | Brings a palace back, here or under another name. |
+| `export FOLDER` | Writes all drawers as Markdown, for reading. |
+
+These work on both storages. [More about them](docs/upkeep.md), and about what a backup leaves out: keys,
+above all.
+
 ## Save conversations automatically
 
 ```sh
@@ -451,8 +466,7 @@ Some forks use these PostgreSQL extensions. RustyPalace uses neither for now.
   [imported](docs/switching.md), but not used in place
 - `hallways --prune-spellings`, because two spellings of one name are never stored here, and
   `kg import-legacy`, which copies facts between SQLite files
-- The background daemon, backups, and repair of damaged local databases. MemPalace's own `repair` works on a
-  palace in Chroma that both programs use
+- The background daemon, and changing the model that a palace in Chroma has noted (`palace set-embedder`)
 
 ## Development
 

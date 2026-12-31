@@ -436,7 +436,9 @@ impl Store {
             if settings.rls || settings.layout != Layout::PerPalace {
                 bail!("a palace in Chroma has no table layouts and no row-level security");
             }
-            let local = Arc::new(Local::new(Path::new(&settings.palace_path())));
+            let mut local = Local::new(Path::new(&settings.palace_path()));
+            local.min_free = settings.min_free_bytes();
+            let local = Arc::new(local);
             let chroma = local::Collection::new(local, &settings.collection);
             return Ok(Self::with(settings.clone(), key, None, Some(chroma)));
         }
@@ -729,6 +731,18 @@ impl Store {
         let mut tx = conn.transaction().await?;
         let lock = lock_id(&self.table);
         tx.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&LOCK_CLASS, &lock]).await?;
+        self.make_table(&mut tx, dimension, self.seal.is_some()).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Makes the table of a palace that does not share one.
+    pub(crate) async fn make_table(
+        &self,
+        tx: &mut Transaction<'_>,
+        dimension: usize,
+        sealed: bool,
+    ) -> Result<()> {
         if let Some(schema) = &self.schema {
             tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {}", quote_ident(schema)))
                 .await?;
@@ -742,7 +756,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS {wings} ON {table} ((metadata->>'wing'), id);",
             wings = quote_ident(&self.index_name("wing")),
             table = self.table,
-            sealed = if self.seal.is_some() { ", sealed_embedding bytea" } else { "" },
+            sealed = if sealed { ", sealed_embedding bytea" } else { "" },
         ))
         .await?;
         // Asked in this way because another program may have made it a moment ago, and
@@ -751,9 +765,8 @@ impl Store {
             "SELECT xmin = pg_current_xact_id()::xid FROM pg_class WHERE oid = to_regclass($1)";
         let is_new: bool = tx.query_one(sql, &[&self.table]).await?.get(0);
         if is_new && self.holds_drawers {
-            self.count_from_the_start(&mut tx).await?;
+            self.count_from_the_start(tx).await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -2181,6 +2194,60 @@ impl Store {
         result
     }
 
+    /// The indexes that PostgreSQL does not use because they are not finished, and whether it is
+    /// building one for this table at this moment. If so, they are no sign of a build that was
+    /// stopped: each new index looks like that until it is done.
+    pub async fn unfinished(&self) -> Result<(Vec<String>, bool)> {
+        let names = |rows: Vec<(String, String, bool)>| -> Vec<String> {
+            rows.into_iter().filter(|(_, _, valid)| !valid).map(|(name, _, _)| name).collect()
+        };
+        let mut found = names(self.index_rows().await?);
+        if found.is_empty() {
+            return Ok((found, false));
+        }
+        // Who builds an index keeps a lock on its table. Unlike the table's name in the list of
+        // builds, this can be seen for the builds of other users too.
+        let sql = "SELECT EXISTS (
+                       SELECT 1 FROM pg_stat_progress_create_index p JOIN pg_locks l USING (pid)
+                       WHERE l.locktype = 'relation' AND l.granted
+                           AND l.relation = to_regclass($1) AND l.database =
+                               (SELECT oid FROM pg_database WHERE datname = current_database()))";
+        if self.conn().await?.query_one(sql, &[&self.table]).await?.get(0) {
+            return Ok((found, true));
+        }
+        // The build may have ended after the first look.
+        let now = names(self.index_rows().await?);
+        found.retain(|name| now.contains(name));
+        Ok((found, false))
+    }
+
+    /// Finishes an index whose build was stopped. Returns whether that was still needed.
+    pub async fn build_again(&self, name: &str) -> Result<bool> {
+        let (conn, _) = self.index_lock().await?;
+        let (unfinished, building) = self.unfinished().await?;
+        if building || !unfinished.iter().any(|index| index == name) {
+            return Ok(false);
+        }
+        let index = match &self.schema {
+            Some(s) => format!("{}.{}", quote_ident(s), quote_ident(name)),
+            None => quote_ident(name),
+        };
+        // What such a build leaves behind beside the index that it was to replace.
+        let leftover = name.contains("_ccnew") || name.contains("_ccold");
+        let sql = match leftover {
+            true => format!("DROP INDEX CONCURRENTLY IF EXISTS {index}"),
+            false => format!("REINDEX INDEX CONCURRENTLY {index}"),
+        };
+        conn.batch_execute(&sql).await?;
+        *self.indexes.lock().unwrap() = None;
+        Ok(true)
+    }
+
+    /// What is wrong with the vector index of a palace in Chroma, if search misses drawers.
+    pub fn index_problem(&self) -> Result<Option<String>> {
+        self.chroma.as_ref().map_or(Ok(None), |chroma| blocking(|| chroma.index_problem()))
+    }
+
     /// Builds a vector index without blocking writes. Returns its name.
     pub async fn create_vector_index(&self, o: &IndexOptions) -> Result<String> {
         if self.seal.is_some() {
@@ -2305,8 +2372,10 @@ impl Store {
         let (whole, broken): (Vec<_>, Vec<_>) =
             self.vector_indexes().await?.into_iter().partition(|i| i.valid);
         ensure!(!whole.is_empty(), "this palace has no vector index; `pg index` builds one");
-        // What an attempt that did not end has left behind.
-        for index in broken {
+        // What an attempt that did not end has left behind. If one is being built at this moment,
+        // it cannot be told from those.
+        let building = self.unfinished().await?.1;
+        for index in broken.iter().filter(|_| !building) {
             let sql = format!("DROP INDEX CONCURRENTLY IF EXISTS {}", qualified(&index.name));
             conn.batch_execute(&sql).await?;
         }

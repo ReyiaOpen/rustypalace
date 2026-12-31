@@ -962,9 +962,29 @@ impl Palace {
             closets = self.closet_hits(&v, limit * 2, filter).await?;
             vector = Some(v);
         }
-        if strategy != "vector" {
+        let mut warnings = self.store.seal.as_ref().map(|s| s.alarms()).unwrap_or_default();
+        let mut with_words = strategy != "vector";
+        if vector.is_some()
+            && let Some(problem) = self.store.index_problem()?
+        {
+            // Words can still find the drawers that have no vector.
+            warnings.push(problem);
+            with_words = true;
+        }
+        if with_words {
             let pool = (limit * 10).clamp(50, 500);
-            for d in self.store.lexical(&text, vector.as_deref(), pool, &query).await? {
+            let by_words = self.store.lexical(&text, vector.as_deref(), pool, &query).await;
+            let by_words = match by_words {
+                Err(e) if vector.is_some() && self.store.chroma.is_some() => {
+                    warnings.push(format!(
+                        "search by words did not work, so these were only found by meaning: {e:#}. \
+                         Run `rustypalace check`"
+                    ));
+                    vec![]
+                }
+                found => found?,
+            };
+            for d in by_words {
                 match found.iter_mut().find(|(have, _)| have.id == d.id) {
                     Some(have) => have.1 = "vector+lexical",
                     None => found.push((d, "lexical")),
@@ -1033,7 +1053,6 @@ impl Palace {
             "filtered_by_max_distance": total - kept, "results": results,
         });
         note_wing(&mut out, wing.as_ref());
-        let warnings = self.store.seal.as_ref().map(|seal| seal.alarms()).unwrap_or_default();
         if !warnings.is_empty() {
             out["warnings"] = json!(warnings);
         }
@@ -1291,7 +1310,8 @@ impl Palace {
                 if let Some(dead) = store.dead_rows().await? {
                     out["dead_rows"] = dead.into();
                 }
-                let warnings = store.check_tallies(None).await?;
+                let mut warnings = store.check_tallies(None).await?;
+                warnings.extend(store.index_problem()?);
                 if !warnings.is_empty() {
                     out["warnings"] = json!(warnings);
                 }
@@ -1417,7 +1437,11 @@ impl Palace {
             "mempalace_check_duplicate" => {
                 let threshold = a.float("threshold").unwrap_or(0.9);
                 let found = self.duplicates(a.str("content")?, threshold).await?;
-                json!({"is_duplicate": !found.is_empty(), "matches": found})
+                let mut out = json!({"is_duplicate": !found.is_empty(), "matches": found});
+                if let Some(problem) = store.index_problem()? {
+                    out["warnings"] = json!([problem]);
+                }
+                out
             }
             "mempalace_add_drawer" => {
                 let content = a.str("content")?;

@@ -81,6 +81,8 @@ If the vectors came from a model on a server, name it with `--embedder http`, `-
   (`rustypalace.json`), so that the folder's name stands for the palace in PostgreSQL from then on. To use
   the old one, add `--storage chroma`.
 - Palaces in SQLite, Qdrant and Milvus can only be imported, not used in place.
+- With `--storage chroma` and another `--palace`, the new palace is in Chroma. Facts, messages and earlier
+  texts are then copied as files, but not over those that the new palace has already.
 
 Every format was tested with a palace that MemPalace itself filled (December 2026), with Qdrant 1.17,
 Milvus 2.6 and Milvus Lite 3.2. Every drawer, its metadata and its vector were compared with what

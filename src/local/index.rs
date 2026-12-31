@@ -4,15 +4,16 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::chroma::{Kind, Parts, applied};
+use super::chroma::{HIGHEST, Kind, Parts, applied};
 use super::names::Names;
 use crate::memory::{dot, unit};
 
@@ -33,18 +34,73 @@ pub struct Notes {
 pub const NOTES: &str = "index_metadata.pickle";
 const DATA: &str = "data_level0.bin";
 const LINKS: &str = "link_lists.bin";
+const LENGTHS: &str = "length.bin";
+/// A healthy file of links is far smaller than the vectors. A fault in old versions of Chroma
+/// let it grow until the disk was full.
+const BLOATED: u64 = 10;
+const BLOATED_FROM: u64 = 64 << 20;
+/// A write is still going on when the last one was less than this ago.
+const MOMENT: Duration = Duration::from_secs(2);
+/// Files that were written this lately have to stay the same for a while to count as quiet.
+const LATELY: Duration = Duration::from_secs(30);
+const QUIET: Duration = Duration::from_millis(500);
+/// How often, and after how many milliseconds, files that are being written are opened again.
+const TRIES: usize = 5;
+const PAUSE: u64 = 100;
 
 impl Notes {
     pub fn read(folder: &Path) -> Result<Self> {
-        let file = BufReader::with_capacity(1 << 20, File::open(folder.join(NOTES))?);
+        let file = BufReader::with_capacity(1 << 20, file(folder, NOTES)?);
         let options = serde_pickle::DeOptions::new().replace_unresolved_globals();
         serde_pickle::from_reader(file, options).context("the list of ids cannot be read")
     }
 }
 
-/// Whether Chroma has written an index to this folder. It waits until there is enough to write.
-pub fn is_written(folder: &Path) -> bool {
-    folder.join(NOTES).is_file() && folder.join("header.bin").is_file()
+const HEADER: &str = "header.bin";
+
+fn file(folder: &Path, name: &str) -> Result<File> {
+    File::open(folder.join(name)).with_context(|| format!("cannot open {name}"))
+}
+
+/// Tells whether an index is still the one that was opened. A repair can put another one in its
+/// place that holds the same writes.
+pub type Stamp = Option<(SystemTime, u64)>;
+
+pub fn stamp(folder: &Path) -> Stamp {
+    let about = folder.join(NOTES).metadata().ok()?;
+    Some((about.modified().ok()?, about.len()))
+}
+
+/// Changes with each write to the files of an index. Chroma writes them in place, one after the
+/// other, and until it is done they look damaged.
+pub fn traces(folder: &Path) -> Vec<Option<(SystemTime, u64)>> {
+    let trace = |name: &&str| {
+        let about = folder.join(name).metadata().ok()?;
+        Some((about.modified().ok()?, about.len()))
+    };
+    [HEADER, DATA, LENGTHS, LINKS, NOTES].iter().map(trace).collect()
+}
+
+/// Whether a program wrote to the files less than `ago` before now.
+fn written_since(folder: &Path, ago: Duration) -> bool {
+    let last = traces(folder).into_iter().flatten().map(|(at, _)| at).max();
+    // A time in the future comes from a clock that was set back, and tells nothing.
+    last.is_some_and(|at| at.elapsed().map_or(true, |passed| passed < ago))
+}
+
+/// Whether the files are still as they were at `before`, and nobody is about to change them.
+pub fn is_quiet(folder: &Path, before: &[Option<(SystemTime, u64)>]) -> bool {
+    if written_since(folder, LATELY) {
+        std::thread::sleep(QUIET);
+    }
+    traces(folder) == before
+}
+
+/// How large the file of links is, when that is far more than it can need.
+pub fn bloat(folder: &Path) -> Option<u64> {
+    let size = |name: &str| folder.join(name).metadata().map_or(0, |m| m.len());
+    let links = size(LINKS);
+    (links > BLOATED_FROM && links / BLOATED > size(DATA)).then_some(links)
 }
 
 #[cfg(unix)]
@@ -89,6 +145,45 @@ fn keep(heap: &mut BinaryHeap<Near>, limit: usize, near: Near) {
     } else if heap.peek().is_some_and(|worst| near < *worst) {
         heap.pop();
         heap.push(near);
+    }
+}
+
+/// Where the parts of an element are.
+struct Shape {
+    count: usize,
+    size: usize,
+    label_at: usize,
+    vector_at: usize,
+    top: i32,
+    enter: u32,
+}
+
+impl Shape {
+    /// Reads the header, and checks that it fits the data.
+    fn read(folder: &Path, dimension: usize, bytes: u64) -> Result<Self> {
+        let mut header = [0; 60];
+        file(folder, HEADER)?.read_exact(&mut header).context("header.bin ends too early")?;
+        let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+        let long = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap()) as usize;
+        let (count, size, label_at, vector_at) = (long(20), long(28), long(36), long(44));
+        let fits = word(0) == 1
+            && size < 1 << 24
+            && label_at.checked_add(8).is_some_and(|end| end <= size)
+            && vector_at.checked_add(dimension * 4).is_some_and(|end| end <= label_at)
+            && vector_at >= 8
+            && vector_at.is_multiple_of(4)
+            && (count as u64).checked_mul(size as u64).is_some_and(|all| all <= bytes);
+        ensure!(fits, "the sizes in header.bin do not fit data_level0.bin");
+        Ok(Self { count, size, label_at, vector_at, top: word(52) as i32, enter: word(56) })
+    }
+
+    /// What the header must have said, for as much of the data as there is.
+    fn guess(dimension: usize, neighbours: usize, bytes: u64) -> Self {
+        let vector_at = neighbours * 8 + 4;
+        let label_at = vector_at + dimension * 4;
+        let size = label_at + 8;
+        let count = (bytes / size as u64) as usize;
+        Self { count, size, label_at, vector_at, top: 0, enter: 0 }
     }
 }
 
@@ -162,40 +257,54 @@ pub fn floats(bytes: &[u8]) -> Vec<f32> {
 
 impl Files {
     fn open(folder: &Path, dimension: usize, even: bool) -> Result<Self> {
-        let mut header = [0; 60];
-        File::open(folder.join("header.bin"))?.read_exact(&mut header)?;
-        let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
-        let long = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap()) as usize;
-        let (count, size, label_at, vector_at) = (long(20), long(28), long(36), long(44));
-        let (top, enter) = (word(52) as i32, word(56));
-        let data = File::open(folder.join(DATA))?;
-        let bytes = data.metadata()?.len();
-        let fits = word(0) == 1
-            && size < 1 << 24
-            && label_at.checked_add(8).is_some_and(|end| end <= size)
-            && vector_at.checked_add(dimension * 4).is_some_and(|end| end <= label_at)
-            && vector_at >= 8
-            && vector_at.is_multiple_of(4)
-            && (count as u64).checked_mul(size as u64).is_some_and(|all| all <= bytes);
-        ensure!(fits, "the sizes in header.bin do not fit data_level0.bin");
-        let lowest = vector_at / 4 - 1;
-        let higher = lowest / 2;
+        let data = file(folder, DATA)?;
+        let shape = Shape::read(folder, dimension, data.metadata()?.len())?;
+        let mut files = Self::with(data, shape, dimension, even, Names::read(folder)?);
+        files.read_links(folder)?;
+        Ok(files)
+    }
 
-        let links = std::fs::read(folder.join(LINKS))?;
-        let (mut starts, mut at) = (HashMap::new(), 0);
-        let level = 4 + higher * 4;
-        for element in 0..count as u32 {
-            let Some(size) = links.get(at..at + 4) else { break };
-            let size = u32::from_le_bytes(size.try_into().unwrap()) as usize;
-            at += 4;
-            if size > 0 {
-                let whole = size.is_multiple_of(level) && at + size <= links.len();
-                ensure!(whole, "the sizes in {LINKS} do not fit");
-                starts.insert(element, at);
-                at += size;
+    /// Opens what is left of a damaged index, without the links between the vectors.
+    /// `neighbours` is how many of them Chroma was told to keep.
+    fn salvage(folder: &Path, dimension: usize, neighbours: usize, even: bool) -> Result<Self> {
+        let data = file(folder, DATA)?;
+        let bytes = data.metadata()?.len();
+        let shape = Shape::read(folder, dimension, bytes)
+            .unwrap_or_else(|_| Shape::guess(dimension, neighbours, bytes));
+        Ok(Self::with(data, shape, dimension, even, Names::read(folder)?))
+    }
+
+    /// Reads the links on the higher levels. Only what belongs to the elements is read, because
+    /// the file can be far too large.
+    fn read_links(&mut self, folder: &Path) -> Result<()> {
+        let mut file = BufReader::with_capacity(1 << 20, file(folder, LINKS)?);
+        let level = 4 + self.higher * 4;
+        for element in 0..self.count as u32 {
+            let mut size = [0; 4];
+            match file.read_exact(&mut size) {
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                done => done?,
             }
+            let size = u32::from_le_bytes(size) as usize;
+            if size == 0 {
+                continue;
+            }
+            let at = self.links.len();
+            // No element is on more than a few levels.
+            let whole = size.is_multiple_of(level) && size / level <= 64;
+            ensure!(whole, "the sizes in {LINKS} do not fit");
+            self.links.resize(at + size, 0);
+            let read = file.read_exact(&mut self.links[at..]);
+            read.with_context(|| format!("{LINKS} ends too early"))?;
+            self.starts.insert(element, at);
         }
-        Ok(Self {
+        Ok(())
+    }
+
+    fn with(data: File, shape: Shape, dimension: usize, even: bool, names: Names) -> Self {
+        let Shape { count, size, label_at, vector_at, top, enter } = shape;
+        let lowest = vector_at / 4 - 1;
+        Self {
             data,
             count,
             size,
@@ -204,14 +313,14 @@ impl Files {
             dimension,
             even,
             lowest,
-            higher,
+            higher: lowest / 2,
             top,
             enter,
-            links,
-            starts,
-            names: Names::read(folder)?,
+            links: Vec::new(),
+            starts: HashMap::new(),
+            names,
             places: OnceLock::new(),
-        })
+        }
     }
 
     fn read<'a>(&'a self, place: u32, bytes: &'a mut Vec<u8>) -> Result<Element<'a>> {
@@ -348,6 +457,17 @@ impl Files {
         Ok(best.into_iter().filter_map(named).collect())
     }
 
+    /// The labels of all vectors that are whole.
+    fn labels(&self) -> Result<HashSet<u32>> {
+        let mut labels = HashSet::with_capacity(self.count);
+        self.scan(0, self.count, |_, element| {
+            if !element.is_deleted() && element.vector().iter().all(|x| x.is_finite()) {
+                labels.insert(element.label());
+            }
+        })?;
+        Ok(labels)
+    }
+
     fn is_shown(&self, element: &Element<'_>, label: u32, skip: &HashSet<u32>) -> bool {
         !element.is_deleted() && !skip.contains(&label) && self.names.id(label).is_some()
     }
@@ -364,6 +484,14 @@ pub struct Index {
     fresh: HashMap<String, Option<Box<[f32]>>>,
     /// The labels in the files that these replace.
     replaced: HashSet<u32>,
+    /// Which files were opened.
+    stamp: Stamp,
+    /// Why the files cannot be used, and whether that is only because a program is writing them.
+    broken: Option<String>,
+    writing: bool,
+    /// How many drawers there are, and how many of them have no vector.
+    rows: usize,
+    missing: usize,
 }
 
 impl Index {
@@ -372,10 +500,11 @@ impl Index {
         applied(db, &parts.table)
     }
 
-    pub fn is_current(&self, db: &Connection, parts: &Parts) -> Result<bool> {
+    pub fn is_current(&self, db: &Connection, parts: &Parts, palace: &Path) -> Result<bool> {
         Ok(self.segment == parts.vectors
             && self.written == applied(db, &parts.vectors)?
-            && self.read == Self::last(db, parts)?)
+            && self.read == Self::last(db, parts)?
+            && self.stamp == stamp(&palace.join(&parts.vectors)))
     }
 
     /// Reads what changed since the last search, or everything if the files were written again.
@@ -386,25 +515,26 @@ impl Index {
         palace: &Path,
     ) -> Result<()> {
         let (written, last) = (applied(db, &parts.vectors)?, Self::last(db, parts)?);
-        let usable = slot
-            .as_ref()
-            .is_some_and(|i| i.segment == parts.vectors && i.written == written && i.read <= last);
+        let folder = palace.join(&parts.vectors);
+        let mut now = stamp(&folder);
+        let usable = slot.as_ref().is_some_and(|i| {
+            i.segment == parts.vectors && i.written == written && i.read <= last && i.stamp == now
+        });
         if !usable {
-            let folder = palace.join(&parts.vectors);
-            let files = match parts.dimension.filter(|_| is_written(&folder)) {
-                Some(dimension) => {
-                    let even = space(db, parts)? == "cosine";
-                    let files = Files::open(&folder, dimension, even);
-                    files.map(Some).unwrap_or_else(|e| {
-                        tracing::warn!(
-                            "Chroma's vector index in {} cannot be read, so search misses the \
-                             vectors in it: {e:#}. `mempalace repair` makes it again",
-                            folder.display()
-                        );
-                        None
-                    })
+            let mut opened = open(db, parts, &folder);
+            let mut writing = false;
+            for _ in 0..TRIES {
+                writing = opened.is_err() && written_since(&folder, MOMENT);
+                if !writing {
+                    break;
                 }
-                None => None,
+                std::thread::sleep(Duration::from_millis(PAUSE));
+                now = stamp(&folder);
+                opened = open(db, parts, &folder);
+            }
+            let (files, broken) = match opened {
+                Ok(files) => (files, None),
+                Err(e) => (None, Some(format!("{e:#}"))),
             };
             *slot = Some(Self {
                 segment: parts.vectors.clone(),
@@ -413,21 +543,101 @@ impl Index {
                 files,
                 fresh: HashMap::new(),
                 replaced: HashSet::new(),
+                stamp: now,
+                writing: writing && broken.is_some(),
+                broken,
+                rows: 0,
+                missing: 0,
             });
         }
         let index = slot.as_mut().context("the index was just opened")?;
-        index.catch_up(db, parts)?;
+        index.catch_up(db, parts, last)?;
         index.read = last;
+        // New drawers come with their vectors, so none are missed later that were not before.
+        if !usable || index.missing > 0 {
+            let sql = "SELECT count(*) FROM embeddings WHERE segment_id = ?1";
+            let rows: i64 = db.query_row(sql, [&parts.table], |r| r.get(0))?;
+            index.rows = rows as usize;
+            index.missing = index.rows.saturating_sub(index.len());
+        }
         Ok(())
     }
 
-    fn catch_up(&mut self, db: &Connection, parts: &Parts) -> Result<()> {
+    /// How many vectors there are.
+    pub fn len(&self) -> usize {
+        let old = self.files.as_ref().map_or(0, |f| f.names.len().min(f.count));
+        let fresh = self.fresh.values().filter(|v| v.is_some()).count();
+        old.saturating_sub(self.replaced.len()) + fresh
+    }
+
+    /// What is wrong, in words for the user. An index that is gone is no problem as long as no
+    /// drawer needs it.
+    pub fn problem(&self) -> Option<String> {
+        if self.missing == 0 {
+            return None;
+        }
+        let (missing, rows) = (self.missing, self.rows);
+        if self.writing {
+            return Some(format!(
+                "search by meaning misses {missing} of {rows} drawers at this moment, because \
+                 another program is writing Chroma's vector index. Search again when it is done"
+            ));
+        }
+        let why = match (&self.broken, &self.files) {
+            (Some(why), _) => format!(", because Chroma's vector index cannot be read ({why})"),
+            (None, None) if self.written > 0 => ", because Chroma's vector index is gone".into(),
+            _ => String::new(),
+        };
+        Some(format!(
+            "{missing} of {rows} drawers have no vector{why}, so search by meaning misses them. \
+             Run `rustypalace repair`"
+        ))
+    }
+
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
+    /// Why Chroma cannot open files that can still be searched here.
+    pub fn closed_to_chroma(&self, folder: &Path) -> Option<String> {
+        let files = self.files.as_ref()?;
+        let notes = match Notes::read(folder) {
+            Ok(notes) => notes,
+            Err(e) => return Some(format!("{e:#}")),
+        };
+        let highest = notes.id_to_seq_id.values().chain(&notes.max_seq_id).max();
+        if let Some(number) = highest.filter(|number| **number > HIGHEST as u64) {
+            return Some(format!("the list of ids has the number {number}, which is too high"));
+        }
+        let lengths = folder.join(LENGTHS).metadata().map_or(0, |m| m.len());
+        (lengths < files.count as u64 * 4).then(|| format!("{LENGTHS} ends too early"))
+    }
+
+    /// The labels of all vectors in the files that can be used.
+    pub fn labels(&self) -> Result<HashSet<u32>> {
+        let Some(files) = &self.files else { return Ok(HashSet::new()) };
+        files.labels()
+    }
+
+    /// Whether a drawer has a vector. `labels` are those of the files.
+    pub fn has(&self, id: &str, labels: &HashSet<u32>) -> bool {
+        match self.fresh.get(id) {
+            Some(vector) => vector.is_some(),
+            None => {
+                let label = self.files.as_ref().and_then(|f| f.names.label(id));
+                label.is_some_and(|label| labels.contains(&label))
+            }
+        }
+    }
+
+    /// Reads the writes up to `last` from the queue. Newer ones are not in the table yet.
+    fn catch_up(&mut self, db: &Connection, parts: &Parts, last: i64) -> Result<()> {
         let mut find = db.prepare(
             "SELECT operation, id, vector, encoding FROM embeddings_queue
-             WHERE topic = ?1 AND seq_id > ?2 AND (vector IS NOT NULL OR operation = 3)
-             ORDER BY seq_id",
+             WHERE topic = ?1 AND seq_id > ?2 AND seq_id <= ?3
+             AND (vector IS NOT NULL OR operation = 3) ORDER BY seq_id",
         )?;
-        let mut rows = find.query((parts.topic(), self.read))?;
+        let mut rows = find.query((parts.topic(), self.read, last))?;
         while let Some(row) = rows.next()? {
             let (kind, id) = (Kind::of(row.get(0)?)?, row.get::<_, String>(1)?);
             let known = match self.fresh.get(&id) {
@@ -461,6 +671,11 @@ impl Index {
     /// How many vectors are in Chroma's files.
     pub fn saved(&self) -> usize {
         self.files.as_ref().map_or(0, |f| f.names.len())
+    }
+
+    /// How many vectors in the files belong to drawers that are gone. Chroma only marks them.
+    pub fn dead(&self) -> usize {
+        self.files.as_ref().map_or(0, |f| f.count.saturating_sub(f.names.len()))
     }
 
     pub fn vector(&self, id: &str) -> Result<Option<Vec<f32>>> {
@@ -528,6 +743,110 @@ impl Index {
         }
         sort(&mut found, limit);
         Ok(found.into_iter().map(|(d, id)| (id, f64::from(d))).collect())
+    }
+}
+
+/// Opens the files of a collection's index. `None` when Chroma has written none.
+fn open(db: &Connection, parts: &Parts, folder: &Path) -> Result<Option<Files>> {
+    let Some(dimension) = parts.dimension.filter(|_| holds_files(folder)) else { return Ok(None) };
+    // Chroma makes empty files at first. The list of ids comes with the first vectors.
+    if !folder.join(NOTES).exists() && applied(db, &parts.vectors)? == 0 {
+        return Ok(None);
+    }
+    Files::open(folder, dimension, space(db, parts)? == "cosine").map(Some)
+}
+
+/// Whether there is anything of an index in this folder.
+pub fn holds_files(folder: &Path) -> bool {
+    [NOTES, HEADER, DATA].iter().any(|name| folder.join(name).is_file())
+}
+
+/// Fails when the files of an index cannot be used. Returns whether there are any.
+pub fn check(db: &Connection, parts: &Parts, folder: &Path) -> Result<bool> {
+    Ok(open(db, parts, folder)?.is_some())
+}
+
+/// Cuts off the empty room at the end of the files that hnswlib has just written, which can be half
+/// of them. Chroma does not write it either.
+pub fn trim(folder: &Path, dimension: usize) -> Result<()> {
+    let open = |name: &str| File::options().write(true).open(folder.join(name));
+    let (data, lengths) = (open(DATA)?, open(LENGTHS)?);
+    let shape = Shape::read(folder, dimension, data.metadata()?.len())?;
+    data.set_len((shape.count * shape.size) as u64)?;
+    if lengths.metadata()?.len() > shape.count as u64 * 4 {
+        lengths.set_len(shape.count as u64 * 4)?;
+    }
+    Ok(())
+}
+
+/// Takes the mark off up to `wanted` deleted vectors, so that others can be written over them.
+/// Returns their labels. `names` are the labels in use, and `free` those that are free already.
+/// The files must be a copy that nobody has opened.
+pub fn revive(
+    folder: &Path,
+    dimension: usize,
+    wanted: usize,
+    names: &HashMap<u32, String>,
+    free: &[u32],
+) -> Result<Vec<u32>> {
+    let path = folder.join(DATA);
+    let mut data = File::options().read(true).write(true).open(&path)?;
+    let shape = Shape::read(folder, dimension, data.metadata()?.len())?;
+    let wanted = wanted.min(shape.count.saturating_sub(names.len() + free.len()));
+    let part = ((1 << 20) / shape.size).max(1);
+    let (mut bytes, mut labels) = (vec![0; part * shape.size], Vec::new());
+    for start in (0..shape.count).step_by(part) {
+        if labels.len() >= wanted {
+            break;
+        }
+        let at = (start * shape.size) as u64;
+        let bytes = &mut bytes[..part.min(shape.count - start) * shape.size];
+        read_at(&data, bytes, at)?;
+        let before = labels.len();
+        for element in bytes.chunks_exact_mut(shape.size) {
+            let label = &element[shape.label_at..shape.label_at + 8];
+            let label = u64::from_le_bytes(label.try_into().unwrap()) as u32;
+            if labels.len() < wanted && element[2] & 1 == 1 && !names.contains_key(&label) {
+                element[2] &= !1;
+                labels.push(label);
+            }
+        }
+        if labels.len() > before {
+            data.seek(SeekFrom::Start(at))?;
+            data.write_all(bytes)?;
+        }
+    }
+    Ok(labels)
+}
+
+/// The vectors of a damaged index that can still be read.
+pub struct Rest(Files);
+
+impl Rest {
+    pub fn open(db: &Connection, parts: &Parts, folder: &Path, neighbours: usize) -> Result<Self> {
+        let dimension = parts.dimension.context("the collection has no dimension")?;
+        let even = space(db, parts)? == "cosine";
+        Files::salvage(folder, dimension, neighbours, even).map(Self)
+    }
+
+    /// Where the vector of each drawer is.
+    pub fn places(&self) -> Result<HashMap<String, u32>> {
+        let mut places = HashMap::new();
+        self.0.scan(0, self.0.count, |place, element| {
+            let vector = element.vector();
+            let whole = vector.iter().all(|x| x.is_finite()) && vector.iter().any(|x| *x != 0.0);
+            if whole
+                && !element.is_deleted()
+                && let Some(id) = self.0.names.id(element.label())
+            {
+                places.insert(id.to_owned(), place);
+            }
+        })?;
+        Ok(places)
+    }
+
+    pub fn vector(&self, place: u32) -> Result<Vec<f32>> {
+        Ok(self.0.read(place, &mut Vec::new())?.vector())
     }
 }
 

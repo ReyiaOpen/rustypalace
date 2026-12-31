@@ -225,6 +225,27 @@ pub struct Settings {
     /// How many topics two wings must share before mining links them.
     #[arg(long, global = true, env = "MEMPALACE_TOPIC_TUNNEL_MIN_COUNT", default_value_t = 1)]
     pub topic_tunnel_min_count: usize,
+    /// Refuse to write to a palace in Chroma when less than this many megabytes would stay free on
+    /// its disk. Backups keep to it too. 0 turns this off.
+    #[arg(
+        long,
+        global = true,
+        env = "MEMPALACE_MIN_FREE_DISK_MB",
+        default_value_t = 1024.0,
+        value_parser = megabytes
+    )]
+    pub min_free_disk_mb: f64,
+    /// Folder for the backups of all palaces (default: `backups` beside the palace).
+    #[arg(long, global = true, env = "RUSTYPALACE_BACKUP_DIR")]
+    pub backup_dir: Option<PathBuf>,
+    /// How many automatic backups of a palace to keep. 0 keeps them all.
+    #[arg(long, global = true, env = "MEMPALACE_MAX_BACKUPS", default_value_t = 10)]
+    pub max_backups: usize,
+}
+
+fn megabytes(text: &str) -> Result<f64, String> {
+    let number = text.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+    number.ok_or_else(|| "give a number of megabytes".into())
 }
 
 impl Settings {
@@ -260,6 +281,11 @@ impl Settings {
         }
         let home = dirs::home_dir().unwrap_or_default();
         home.join(".mempalace").join("palace").to_string_lossy().into_owned()
+    }
+
+    /// The least that must stay free on the disk of a palace in files.
+    pub fn min_free_bytes(&self) -> u64 {
+        (self.min_free_disk_mb * f64::from(1 << 20)) as u64
     }
 
     pub fn peers_file(&self) -> PathBuf {

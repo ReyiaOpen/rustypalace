@@ -6,10 +6,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
+use rustypalace::backup;
 use rustypalace::config::{EmbedderKind, IndexKind, Precision, Settings, Storage};
 use rustypalace::create::Creation;
 use rustypalace::embed;
 use rustypalace::engine::{self, Build};
+use rustypalace::export;
 use rustypalace::graph;
 use rustypalace::hooks;
 use rustypalace::http::{self, HttpOptions};
@@ -21,8 +23,9 @@ use rustypalace::mine::{closets, project, query, split};
 use rustypalace::palace::{Access, Palace};
 use rustypalace::setup;
 use rustypalace::sign::Signer;
-use rustypalace::store::IndexOptions;
+use rustypalace::store::{IndexOptions, Store};
 use rustypalace::tidy::{audit, facts, rooms, summaries};
+use rustypalace::upkeep;
 use serde_json::{Value, json};
 
 /// Long-term memory for AI agents, stored in PostgreSQL with pgvector, or in a palace of Python
@@ -64,7 +67,8 @@ enum Command {
     ///
     /// Reads palaces in Chroma, SQLite, Qdrant and Milvus, and leaves them as they are. Facts,
     /// tunnels, messages and earlier texts come along. Stop MemPalace first. Run it again to
-    /// finish an import that was stopped.
+    /// finish an import that was stopped. With --storage chroma and another --palace, the new
+    /// palace is in Chroma. That is how one from an older version of Chroma is brought up to date.
     Import {
         #[command(flatten)]
         options: import::Options,
@@ -303,6 +307,50 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Look for damage in the storage of the palace, and say what helps. Changes nothing.
+    ///
+    /// Exits with an error when something is wrong, so that a timer can call it.
+    Check,
+    /// Repair what `check` finds: indexes that are damaged, incomplete or were not finished.
+    ///
+    /// Without --yes, it only says what is wrong. Drawers are never changed.
+    Repair {
+        #[arg(long)]
+        yes: bool,
+        /// Do not make a backup first.
+        #[arg(long)]
+        no_backup: bool,
+        /// Make the vector indexes of a palace in Chroma again, even if they look right.
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// Make a backup of the palace, and read it again to check it.
+    ///
+    /// It holds drawers, vectors, facts, tunnels and messages. Keys are not in it.
+    #[command(args_conflicts_with_subcommands = true)]
+    Backup {
+        #[command(subcommand)]
+        command: Option<BackupCommand>,
+        /// Another folder to put the backup in. The palace's own backups are not cleaned up then.
+        #[arg(long, value_name = "FOLDER")]
+        to: Option<PathBuf>,
+        /// For timers: old backups of this kind are deleted, up to --max-backups.
+        #[arg(long)]
+        scheduled: bool,
+    },
+    /// Bring the palace back as it was when a backup was made.
+    Restore {
+        /// The folder of the backup, as `backup list` shows it.
+        backup: PathBuf,
+        /// Replace a palace that holds something. It is backed up first.
+        #[arg(long)]
+        force: bool,
+        /// Do not back up what is replaced.
+        #[arg(long)]
+        no_backup: bool,
+    },
+    /// Write all drawers as Markdown, with a folder for each wing and a file for each room.
+    Export { folder: PathBuf },
     /// Save conversations automatically from AI clients.
     #[command(subcommand)]
     Hook(HookCommand),
@@ -312,6 +360,18 @@ enum Command {
     /// Inspect PostgreSQL and manage indexes.
     #[command(subcommand)]
     Pg(PgCommand),
+}
+
+#[derive(Subcommand)]
+enum BackupCommand {
+    /// Show the backups of this palace, the newest first.
+    List {
+        /// The folder to look in, if it is not the usual one.
+        #[arg(long, value_name = "FOLDER")]
+        from: Option<PathBuf>,
+    },
+    /// Read a backup and compare it with its list of files.
+    Verify { backup: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -492,10 +552,52 @@ enum PgCommand {
     Reindex,
     /// Drop this palace's vector indexes. Searches then compare every row.
     DropIndexes,
+    /// Let PostgreSQL count what is in the tables, so that it plans searches well.
+    Analyze,
 }
 
 fn show(value: &Value) {
     println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+}
+
+/// Shows a result, and fails with `error` when it was no success.
+fn done(result: &Value, error: &'static str) -> Result<()> {
+    show(result);
+    if result["success"] != true {
+        bail!(error);
+    }
+    Ok(())
+}
+
+fn warn(result: &Value) {
+    for warning in result["warnings"].as_array().into_iter().flatten() {
+        eprintln!("Warning: {}\n", warning.as_str().unwrap_or_default());
+    }
+}
+
+async fn keep(
+    settings: &Settings,
+    command: Option<BackupCommand>,
+    to: Option<PathBuf>,
+    scheduled: bool,
+) -> Result<()> {
+    match command {
+        Some(BackupCommand::List { from }) => show(&backup::list(settings, from.as_deref())?),
+        Some(BackupCommand::Verify { backup }) => {
+            return done(&backup::verify(&backup)?, "this backup is damaged");
+        }
+        None => {
+            let store = Store::new(settings)?;
+            store.init().await?;
+            let kind = if scheduled { backup::Kind::Scheduled } else { backup::Kind::Manual };
+            let made = backup::make(&store, kind, to.as_deref()).await?;
+            show(&made);
+            if let Some(warning) = made["warning"].as_str() {
+                bail!("{warning}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Lets the user pick the model of a new palace, when there is somebody to ask.
@@ -587,15 +689,34 @@ async fn start() -> Result<()> {
         other => other,
     };
 
+    // These must also work on a palace that is too damaged to be opened.
+    let command = match command {
+        Command::Check => {
+            let found = upkeep::check(&cli.settings).await?;
+            return done(&found, "something is wrong with this palace");
+        }
+        Command::Repair { yes, no_backup, rebuild } => {
+            let options = upkeep::Repair { yes, backup: !no_backup, rebuild };
+            let found = upkeep::repair(&cli.settings, &options).await?;
+            return done(&found, "something is still wrong with this palace");
+        }
+        Command::Backup { command, to, scheduled } => {
+            return keep(&cli.settings, command, to, scheduled).await;
+        }
+        Command::Restore { backup, force, no_backup } => {
+            let options = backup::Restore { force, backup: !no_backup };
+            show(&backup::restore(&cli.settings, &backup, &options).await?);
+            return Ok(());
+        }
+        other => other,
+    };
+
     let mut settings = cli.settings;
     if let Command::Import { .. } = command {
-        if settings.storage == Storage::Chroma {
-            bail!(
-                "an import brings a palace into PostgreSQL. One in Chroma can be used as it is: \
-                 run `rustypalace status --storage chroma`"
-            );
+        // A palace in Chroma is only made when that is asked for.
+        if settings.storage == Storage::Auto {
+            settings.storage = Storage::Postgres;
         }
-        settings.storage = Storage::Postgres;
     }
     let create = async |encrypt: bool, ask: Box<dyn Fn() -> _ + Send + Sync>| {
         let (palace, say) = Palace::create(&settings, Creation { encrypt, ask }).await?;
@@ -725,9 +846,16 @@ async fn start() -> Result<()> {
                 bail!("some closets were not rewritten");
             }
         }
-        Command::Split { .. } | Command::Hook(_) | Command::Engine(_) => {
+        Command::Split { .. }
+        | Command::Hook(_)
+        | Command::Engine(_)
+        | Command::Check
+        | Command::Repair { .. }
+        | Command::Backup { .. }
+        | Command::Restore { .. } => {
             unreachable!("handled before the palace is opened")
         }
+        Command::Export { folder } => show(&export::export(&palace.store, &folder).await?),
         Command::WakeUp { wing } => println!("{}", palace.wake_up(wing.as_deref()).await?),
         Command::Search { query, wing, room, limit, strategy, include_media, json } => {
             let args = json!({
@@ -735,6 +863,7 @@ async fn start() -> Result<()> {
                 "candidate_strategy": strategy, "include_media": include_media,
             });
             let found = call("mempalace_search", args).await?;
+            warn(&found);
             if json {
                 show(&found);
                 return Ok(());
@@ -758,6 +887,9 @@ async fn start() -> Result<()> {
         Command::Status => {
             let taxonomy = call("mempalace_get_taxonomy", json!({})).await?;
             show(&taxonomy["taxonomy"]);
+            if let Some(problem) = palace.store.index_problem()? {
+                warn(&json!({"warnings": [problem]}));
+            }
         }
         Command::Sync { project_dir, wing, apply } => {
             let args = json!({"project_dir": project_dir, "wing": wing, "apply": apply});
@@ -862,6 +994,7 @@ async fn start() -> Result<()> {
             }
             PgCommand::WingIndex => println!("{}", palace.store.create_wing_index().await?),
             PgCommand::Reindex => show(&palace.store.reindex().await?),
+            PgCommand::Analyze => show(&upkeep::analyze(&palace.store).await?),
             PgCommand::DropIndexes => show(&json!(palace.store.drop_vector_indexes().await?)),
         },
     }
