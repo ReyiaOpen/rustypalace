@@ -35,6 +35,11 @@ fn settings(name: &str, extra: &[&str]) -> Option<Settings> {
     }
     let palace = common::palace(name)?;
     let mut args = vec!["test", "--embedder", "hash"];
+    // Tests leave nothing in the user's own folder.
+    let state = std::env::temp_dir().join("rustypalace-tests").to_string_lossy().into_owned();
+    if !extra.contains(&"--state-dir") {
+        args.extend(["--state-dir", &state]);
+    }
     args.extend(palace.iter().map(String::as_str).chain(extra.iter().copied()));
     Some(Cli::parse_from(args).settings)
 }
@@ -1495,4 +1500,290 @@ async fn an_encrypted_palace_finds_what_a_plain_one_finds() {
             assert_eq!(look(x.await.unwrap()), look(y.await.unwrap()));
         }
     }
+}
+
+/// Writes a bit of everything to an encrypted palace, with several writers at once.
+async fn fill(p: &Arc<Palace>) {
+    let file = |i: usize| {
+        let p = p.clone();
+        async move {
+            let meta = json!({"wing": format!("w{}", i % 2), "room": "r", "source_file": format!("f{i}"),
+                "source_mtime": 1_766_999_999.123_456_7_f64, "entities": "Zuleika;Zebulon"});
+            let rows = (0..3)
+                .map(|n| drawer(&format!("d{i}_{n}"), &format!("text {i} {n}"), meta.clone()));
+            p.file(rows.collect(), Change::default()).await.unwrap();
+            let fact = json!({"subject": "Ana", "predicate": "knows", "object": format!("Bo {i}")});
+            call(&p, "mempalace_kg_add", fact).await;
+            let note = json!({"type": "note", "stream": "s", "room": "r", "from_agent": "x",
+                "body": format!("note {i}")});
+            call(&p, "mempalace_event_append", note).await;
+        }
+    };
+    futures_util::future::join_all((0..8).map(file)).await;
+    // Every kind of change.
+    let change = Change {
+        delete: vec!["d1_0".into()],
+        restamp: vec![(
+            "d1_1".into(),
+            json!({"wing": "w1", "room": "q"}).as_object().unwrap().clone(),
+        )],
+        journal: vec![("d1_0".into(), "an earlier text".into(), Map::new())],
+    };
+    let rows = vec![drawer("d0_0", "text 0 0, but longer", json!({"wing": "w0", "room": "r"}))];
+    p.file(rows, change).await.unwrap();
+    let mut some = p.store.get(&["d2_0".to_owned()]).await.unwrap();
+    some[0].metadata.insert("room".into(), "other".into());
+    p.store.set_metadata(&some).await.unwrap();
+    p.store.delete(&["d2_1".to_owned()]).await.unwrap();
+    p.store.save_revision("d3_0", "earlier", &json!({"wing": "w1"})).await.unwrap();
+    p.store.save_revision("d3_0", "earlier still", &json!({})).await.unwrap();
+    let at = "2026-01-01T00:00:00Z".parse().unwrap();
+    p.store.restore_revision("d3_1", "old", &json!({}), at).await.unwrap();
+    p.store.drop_revisions(&["d3_0".to_owned()]).await.unwrap();
+    let kg = rustypalace::kg::Graph::new(&p.store);
+    let from = Some("2026-01-01");
+    // An open fact gets the time that it lacked.
+    kg.add("Ana", "knows", "Bo 1", from, None, &Default::default()).await.unwrap();
+    kg.invalidate("Ana", "knows", "Bo 2", "2026-05-05").await.unwrap();
+    kg.supersede("Ana", "knows", "Bo 3", "Cy", None).await.unwrap();
+    kg.supersede("Ana", "knows", "Cy", "Bo 4", None).await.unwrap();
+    let facts = kg.outside(&["none".to_owned()]).await.unwrap();
+    let now = rustypalace::text::now_z();
+    kg.rewrite(&facts[0].id, "is_friend_of", "Bo 5", &now).await.unwrap().unwrap();
+    rustypalace::graph::rebuild_hallways(&p.store, "w0").await.unwrap();
+    let artifact = p.log().put_artifact("note", "a note", "x", &Map::new()).await.unwrap();
+    p.log().put_artifact("note", "another", "x", &Map::new()).await.unwrap();
+    p.log().drop_artifact(artifact["id"].as_str().unwrap()).await.unwrap();
+}
+
+async fn check(p: &Palace) -> (Vec<String>, Vec<String>) {
+    let done = p.store.check_encryption().await.unwrap();
+    let list = |k: &str| {
+        done[k].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect()
+    };
+    (list("changed"), list("unreadable"))
+}
+
+#[tokio::test]
+async fn changes_to_an_encrypted_palace_are_noticed() {
+    needs_postgres!();
+    for layout in ["per-palace", "shared", "schema"] {
+        let (folder, key) = key_file();
+        let state = folder.path().join("state").to_string_lossy().into_owned();
+        let extra = ["--layout", layout, "--palace-key-file", &key, "--state-dir", &state];
+        let Some(s) = settings("tamper", &extra) else { return };
+        let (p, _) = Palace::create(&s, new_palace(true)).await.unwrap();
+        let p = Arc::new(p);
+        fill(&p).await;
+        assert_eq!(check(&p).await, (vec![], vec![]), "{layout}");
+        let conn = p.store.conn().await.unwrap();
+        let palace = &p.store.palace_key;
+        let (table, scope): (String, String) = {
+            let sql = "SELECT quote_ident(schemaname) || '.' || quote_ident(tablename)
+                       FROM pg_tables WHERE (tablename LIKE $1 || '%drawers' OR schemaname = $1)
+                       AND tablename LIKE '%drawers'";
+            match layout {
+                "shared" => ("rustypalace.records".into(), format!("palace = '{palace}'")),
+                _ => (conn.query_one(sql, &[palace]).await.unwrap().get(0), "TRUE".into()),
+            }
+        };
+        let run = async |sql: &str| {
+            let sql = sql.replace("DRAWERS", &table).replace("SCOPE", &scope);
+            let n = conn.execute(&sql, &[]).await.unwrap();
+            assert!(n > 0, "{sql}");
+        };
+        let own = format!("palace = '{palace}'");
+        let copy = format!("copy_{}", hex::encode(rand::random::<[u8; 6]>()));
+        run(&format!("CREATE TABLE {copy} AS SELECT * FROM DRAWERS WHERE SCOPE AND id = 'd4_0'"))
+            .await;
+        let put_back = format!(
+            "UPDATE DRAWERS t SET document = c.document, metadata = c.metadata,
+                 sealed_embedding = c.sealed_embedding FROM {copy} c WHERE t.SCOPE AND t.id = c.id"
+        )
+        .replace("t.TRUE", "TRUE");
+        let put_back =
+            put_back.replace("t.SCOPE", if layout == "shared" { "t.SCOPE" } else { "TRUE" });
+
+        // One text in the place of another, and a drawer in another wing.
+        run("UPDATE DRAWERS SET document = (SELECT document FROM DRAWERS WHERE SCOPE AND id = 'd5_1')
+             WHERE SCOPE AND id = 'd5_0'")
+            .await;
+        run("UPDATE DRAWERS SET metadata = metadata || '{\"wing\": \"w9\"}'
+             WHERE SCOPE AND id = 'd5_2'")
+        .await;
+        let (changed, unreadable) = check(&p).await;
+        assert_eq!(unreadable.len(), 2, "{unreadable:?}");
+        assert!(changed[0].contains("not the newest"), "{changed:?}");
+        let error = fails(&p, "mempalace_get_drawer", json!({"drawer_id": "d5_2"})).await;
+        assert!(error.contains("changed outside"), "{error}");
+        // Another program that loads the palace does not use them either.
+        let other = Palace::open(&s).await.unwrap();
+        assert!(fails(&other, "mempalace_search", json!({"query": "text"})).await.contains("d5_"));
+        // They can be given up.
+        assert!(p.store.accept(false).await.unwrap_err().to_string().contains("d5_0"));
+        assert_eq!(p.store.accept(true).await.unwrap()["deleted"], 2);
+        assert_eq!(check(&p).await, (vec![], vec![]));
+
+        // An earlier version of a drawer, all of which was written here.
+        let new = drawer("d4_0", "newer text", json!({"wing": "w0", "room": "r"}));
+        p.file(vec![new], Change::default()).await.unwrap();
+        run(&put_back).await;
+        let (changed, unreadable) = check(&p).await;
+        assert!(unreadable.is_empty() && changed.len() == 1, "{changed:?} {unreadable:?}");
+        // Whoever writes afterwards does not hide it.
+        p.store.delete(&["d6_0".to_owned()]).await.unwrap();
+        assert_eq!(check(&p).await.0.len(), 1);
+        let other = Palace::open(&s).await.unwrap();
+        let hits = call(&other, "mempalace_search", json!({"query": "text"})).await;
+        assert!(hits["warnings"][0].as_str().unwrap().contains("not the newest"));
+        p.store.accept(false).await.unwrap();
+
+        // Rows that are gone.
+        run("DELETE FROM DRAWERS WHERE SCOPE AND id = 'd4_0'").await;
+        run(&format!("DELETE FROM rustypalace.events WHERE {own}")).await;
+        let status = call(&p, "mempalace_status", json!({})).await;
+        assert_eq!(status["warnings"].as_array().unwrap().len(), 2, "{status}");
+        assert!(status["warnings"][1].as_str().unwrap().contains("should be 8, and 0 are left"));
+        p.store.accept(false).await.unwrap();
+        assert!(call(&p, "mempalace_status", json!({})).await["warnings"].is_null());
+
+        // A fact that nobody stated, from one that somebody did.
+        run(&format!("UPDATE rustypalace.triples SET predicate = 'not_' || predicate WHERE {own}"))
+            .await;
+        let error = fails(&p, "mempalace_kg_query", json!({"entity": "Ana"})).await;
+        assert!(error.contains("changed outside"), "{error}");
+        assert!(p.store.accept(true).await.unwrap()["deleted"].as_i64().unwrap() > 5);
+
+        // The whole palace as it was before, with its tallies.
+        let dump =
+            format!("CREATE TABLE {copy}_s AS SELECT * FROM rustypalace.settings WHERE {own}");
+        run(&dump).await;
+        run(&format!("CREATE TABLE {copy}_d AS SELECT * FROM DRAWERS WHERE SCOPE")).await;
+        let new = drawer("late", "a late text", json!({"wing": "w0", "room": "r"}));
+        p.file(vec![new], Change::default()).await.unwrap();
+        run("DELETE FROM DRAWERS WHERE SCOPE").await;
+        run(&format!("INSERT INTO DRAWERS SELECT * FROM {copy}_d")).await;
+        run(&format!("DELETE FROM rustypalace.settings WHERE {own}")).await;
+        run(&format!("INSERT INTO rustypalace.settings SELECT * FROM {copy}_s")).await;
+        let p = Palace::open(&s).await.unwrap();
+        // It stays known after more is written.
+        for id in ["a", "b", "c"] {
+            let new = drawer(id, "more", json!({"wing": "w0", "room": "r"}));
+            p.file(vec![new], Change::default()).await.unwrap();
+        }
+        let p = Palace::open(&s).await.unwrap();
+        let (changed, unreadable) = check(&p).await;
+        assert!(changed.len() == 1 && changed[0].contains("earlier state"), "{changed:?}");
+        assert!(unreadable.is_empty());
+        p.store.accept(false).await.unwrap();
+        assert_eq!(check(&p).await, (vec![], vec![]));
+    }
+}
+
+#[tokio::test]
+async fn a_palace_in_the_first_form_of_encryption_is_upgraded() {
+    needs_postgres!();
+    let (folder, key) = key_file();
+    std::fs::write(&key, "01".repeat(32)).unwrap();
+    let state = folder.path().join("state").to_string_lossy().into_owned();
+    let extra = ["--palace-key-file", &key, "--state-dir", &state];
+    let Some(s) = settings("first-form", &extra) else { return };
+    let (p, _) = Palace::create(&s, new_palace(false)).await.unwrap();
+    let record = rustypalace::seal::Seal::first_form(&s, &p.store.palace_key).unwrap();
+    p.store.set_setting("encryption", &record).await.unwrap();
+    let p = Arc::new(Palace::open(&s).await.unwrap());
+    assert!(!p.store.seal.as_ref().unwrap().is_bound());
+    fill(&p).await;
+    call(&p, "mempalace_hook_settings", json!({"auto_save": false})).await;
+    let look = async |p: &Palace| {
+        let ask = json!({"query": "text 0 0", "limit": 20});
+        json!([
+            call(p, "mempalace_search", ask).await,
+            call(p, "mempalace_kg_timeline", json!({})).await,
+            call(p, "mempalace_event_list", json!({"stream": "s"})).await,
+            call(p, "mempalace_hook_settings", json!({})).await,
+            rustypalace::graph::list_hallways(&p.store, None, 9, 0).await.unwrap(),
+        ])
+    };
+    let before = look(&p).await;
+    assert_eq!(p.store.upgrade_encryption().await.unwrap()["success"], true);
+    // A program that still runs cannot spoil it.
+    let late = drawer("late", "late", json!({"wing": "w", "room": "r"}));
+    let error = p.file(vec![late], Change::default()).await.unwrap_err().to_string();
+    assert!(error.contains("Start this program again"), "{error}");
+    let p = Arc::new(Palace::open(&s).await.unwrap());
+    assert_eq!(look(&p).await, before);
+    assert_eq!(check(&p).await, (vec![], vec![]));
+    fill(&p).await;
+    assert_eq!(check(&p).await, (vec![], vec![]));
+    // The database cannot take that back.
+    p.store.set_setting("encryption", &record).await.unwrap();
+    let error = format!("{:#}", Palace::open(&s).await.err().unwrap());
+    assert!(error.contains("before its encryption was upgraded"), "{error}");
+}
+
+#[tokio::test]
+async fn a_signed_event_is_believed_from_anybody() {
+    let secret = "a-key-of-enough-length";
+    let folder = tempfile::tempdir().unwrap();
+    let file = |name: &str| folder.path().join(name).to_string_lossy().into_owned();
+    let (a_file, b_file) = (file("a.json"), file("b.json"));
+    let write = |file: &str, peers: Value, keys: Value| {
+        std::fs::write(file, json!({"peers": peers, "keys": keys}).to_string()).unwrap();
+    };
+    let say = |body: &str| json!({"type": "note", "stream": "s", "room": "r", "from_agent": "x", "body": body});
+    let h = Arc::new(palace!("sign_honest"));
+    let relay = Arc::new(palace!("sign_relay", "--peers", &a_file));
+    let p = palace!("sign_here", "--peers", &b_file);
+    let honest = json!({"name": "h", "url": serve(&h, secret).await, "token": secret});
+    let middle = json!({"name": "m", "url": serve(&relay, secret).await, "token": secret});
+    let own = h.log().replica().await.unwrap();
+
+    // It reaches us through another machine, before anybody signs.
+    call(&h, "mempalace_event_append", say("first")).await;
+    write(&a_file, json!([honest]), json!([]));
+    write(&b_file, json!([middle]), json!([]));
+    rustypalace::mesh::round(&relay).await.unwrap();
+    rustypalace::mesh::round(&p).await.unwrap();
+    assert_eq!(bodies(&p).await, ["first"]);
+
+    let signer = rustypalace::sign::Signer::load(&h, true).await.unwrap().unwrap();
+    let again = rustypalace::sign::Signer::load(&h, true).await.unwrap().unwrap();
+    assert_eq!(signer.public(), again.public());
+    let patch = h.log().put_artifact("patch", "good patch\n", "x", &Map::new()).await.unwrap();
+    let mut with = say("second");
+    with["artifact_ids"] = json!([patch["id"]]);
+    with["metadata"] = json!({"ratio": 1.0, "big": 1e20, "list": [1, {"b": 2, "a": null}]});
+    call(&h, "mempalace_event_append", with).await;
+    write(&b_file, json!([middle]), json!([signer.public()]));
+    rustypalace::mesh::round(&relay).await.unwrap();
+    // The machine in the middle makes something up, and changes nothing else.
+    let forged = foreign(&own, 1 << 40, "forged");
+    relay.log().apply_event(&forged, &own).await.unwrap();
+    let done = rustypalace::mesh::round(&p).await.unwrap();
+    assert_eq!(bodies(&p).await, ["first", "second"], "{done:?}");
+    assert_eq!(done[0]["skipped"][0]["seq"], json!(1_i64 << 40));
+    assert!(done[0]["skipped"][0]["why"].as_str().unwrap().contains("not signed"), "{done:?}");
+    let got = p.log().get_artifact(patch["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert_eq!(got["content"], "good patch\n");
+    let list = call(&p, "mempalace_event_list", json!({"stream": "s", "order": "asc"})).await;
+    // What came before the key was known has no signature yet, and nobody sees the others'.
+    assert_eq!(list["events"][0]["unverified"], true);
+    assert!(list["events"][1]["unverified"].is_null());
+    assert!(list["events"][1]["metadata"]["_signature"].is_null());
+
+    // A peer that says it is that machine cannot show it.
+    let claim = json!({"replica_id": own, "version_vector": {&own: 1_i64 << 40}});
+    let pages = move |after: i64, _| {
+        let left = if after < 1 << 40 { vec![forged.clone()] } else { vec![] };
+        json!({"events": left}).to_string()
+    };
+    let liar = json!({"name": "liar", "url": fake_peer(claim, pages).await});
+    write(&b_file, json!([liar, honest]), json!([signer.public()]));
+    let done = rustypalace::mesh::round(&p).await.unwrap();
+    assert!(done[0]["warning"].as_str().unwrap().contains("does not have that key"), "{done:?}");
+    // And from the machine itself, the first event now comes signed.
+    let list = call(&p, "mempalace_event_list", json!({"stream": "s"})).await;
+    let events = list["events"].as_array().unwrap();
+    assert!(events.len() == 2 && events.iter().all(|e| e["unverified"].is_null()), "{list}");
 }

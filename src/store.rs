@@ -10,14 +10,15 @@ use chrono::{DateTime, Utc};
 use deadpool_postgres::{GenericClient, Object, Pool};
 use pgvector::Vector;
 use serde_json::{Map, Value, json};
-use tokio_postgres::Row;
+use tokio_postgres::{Row, Transaction};
 
 use crate::config::{IndexKind, Layout, Lexical, Precision, Settings};
 use crate::filter::{Params, to_sql};
+use crate::ledger::{self, Ledger};
 use crate::local::{self, Local, blocking};
 use crate::memory::{self, Entry, Memory};
 use crate::pg::{self, quote_ident, quote_literal};
-use crate::seal::Seal;
+use crate::seal::{self, Seal};
 use crate::text::{self, sha256_hex};
 
 /// The advisory-lock class Python MemPalace uses for index builds ("MEMP").
@@ -140,6 +141,20 @@ pub struct IndexOptions {
     pub lists: Option<u32>,
 }
 
+/// The ends of the encrypted parts of a row, which tell it from every other version of it.
+#[derive(Clone)]
+struct Tags {
+    text: String,
+    meta: String,
+    vector: String,
+}
+
+impl Tags {
+    fn join(&self) -> String {
+        [&*self.text, &self.meta, &self.vector].concat()
+    }
+}
+
 struct Cached<T> {
     at: Instant,
     value: T,
@@ -171,14 +186,22 @@ pub struct Store {
     version: Mutex<Option<(u32, u32)>>,
 }
 
+/// The place that a row of a collection is bound to.
+pub(crate) fn place(collection: &str, id: &str) -> String {
+    format!("drawers/{collection}/{id}")
+}
+
 type Opened = Result<Result<Vec<(String, Entry)>>, tokio::task::JoinError>;
 
-/// Decrypts what search needs of one row.
-fn open_entry(seal: &Seal, row: &Row) -> Result<(String, Entry)> {
+/// Decrypts what search needs of one row of a collection.
+fn open_entry(seal: &Seal, collection: &str, row: &Row) -> Result<(String, Entry)> {
+    let place = place(collection, row.get(0));
     let metadata: Value = row.get(3);
     let memory = metadata["ingest_mode"] != "registry" && metadata["is_sentinel"] != true;
-    let (document, _) = text::decode_record(seal.reveal(row.get(2))?, metadata);
-    let vector = row.get::<_, Option<&[u8]>>(4).map(|v| seal.reveal_vector(v)).transpose()?;
+    let (document, metadata) = seal.reveal_drawer(&place, row.get(2), metadata)?;
+    let (document, _) = text::decode_record(document, metadata);
+    let vector = row.get::<_, Option<&[u8]>>(4);
+    let vector = vector.map(|v| seal.reveal_vector(&place, v)).transpose()?;
     Ok((row.get(0), Entry::new(row.get(1), vector, &document, memory)))
 }
 
@@ -331,6 +354,8 @@ CREATE TABLE IF NOT EXISTS rustypalace.artifacts (
 ALTER TABLE rustypalace.events ADD COLUMN IF NOT EXISTS origin_replica text,
     ADD COLUMN IF NOT EXISTS origin_seq bigint, ADD COLUMN IF NOT EXISTS hlc text COLLATE "C";
 ALTER TABLE rustypalace.artifacts ADD COLUMN IF NOT EXISTS origin_replica text;
+-- Shows that a fact of an encrypted palace was written with its key.
+ALTER TABLE rustypalace.triples ADD COLUMN IF NOT EXISTS proof text;
 CREATE UNIQUE INDEX IF NOT EXISTS events_origin
     ON rustypalace.events (palace, origin_replica, origin_seq);
 CREATE INDEX IF NOT EXISTS events_clock ON rustypalace.events (palace, hlc);
@@ -708,20 +733,30 @@ impl Store {
             if last[row.id.as_str()] != i {
                 continue;
             }
-            let (doc, meta) = self.encode(&row.document, &row.metadata)?;
+            let (doc, meta) = self.encode(&row.id, &row.document, &row.metadata)?;
             ids.push(row.id.clone());
             docs.push(doc);
             metas.push(meta);
             match &self.seal {
-                Some(seal) => sealed.push(seal.close_vector(&vector)?),
+                Some(seal) => sealed.push(seal.close_vector(&self.place(&row.id), &vector)?),
                 None => vecs.push(Vector::from(vector)),
             }
         }
         let mut conn = self.conn().await?;
         let tx = conn.transaction().await?;
-        self.drop_summaries(&tx, &[ids.as_slice(), &change.delete].concat()).await?;
+        let mut ledger = self.ledger(&tx).await?;
+        self.drop_summaries(&tx, &mut ledger, &[ids.as_slice(), &change.delete].concat()).await?;
         for (id, document, meta) in &change.journal {
-            self.write_revision(&tx, id, document, &Value::Object(meta.clone())).await?;
+            let meta = Value::Object(meta.clone());
+            self.write_revision(&tx, &mut ledger, id, document, &meta).await?;
+        }
+        // What each row that changes is known by, before and after.
+        let restamped: Vec<String> = change.restamp.iter().map(|(id, _)| id.clone()).collect();
+        let touched = [ids.as_slice(), &change.delete, &restamped].concat();
+        let old = self.tags(&tx, &ledger, &touched).await?;
+        let mut new = old.clone();
+        for id in &change.delete {
+            new.remove(id);
         }
         if !change.delete.is_empty() {
             let sql = format!("DELETE FROM {} WHERE {} AND id = ANY($1)", self.table, self.scope);
@@ -731,7 +766,11 @@ impl Store {
             let (mut ids, mut metas) = (vec![], vec![]);
             for (id, meta) in &change.restamp {
                 ids.push(id);
-                metas.push(self.encode("", meta)?.1);
+                let (_, meta) = self.encode(id, "", meta)?;
+                if let Some(tags) = new.get_mut(id) {
+                    tags.meta = seal::tail(Seal::sealed_part(&meta)).to_owned();
+                }
+                metas.push(meta);
             }
             // The mark for escaped text belongs to the stored text, which does not change.
             let sql = format!(
@@ -767,13 +806,24 @@ impl Store {
                  updated_at = EXCLUDED.updated_at",
             self.table
         );
+        for (i, sealed) in sealed.iter().enumerate() {
+            let tags = Tags {
+                text: seal::tail(&docs[i]).to_owned(),
+                meta: seal::tail(Seal::sealed_part(&metas[i])).to_owned(),
+                vector: ledger::vector_tag(sealed),
+            };
+            new.insert(ids[i].clone(), tags);
+        }
+        self.enter(&mut ledger, &old, &new);
         if !ids.is_empty() && self.seal.is_some() {
             tx.execute(&sql, &[&ids, &docs, &metas, &sealed]).await?;
         } else if !ids.is_empty() {
             tx.execute(&sql, &[&ids, &docs, &metas, &vecs]).await?;
         }
         self.count_write(&tx).await?;
+        let settled = ledger.settle(self, &tx).await?;
         tx.commit().await?;
+        self.remember_tallies(settled);
         Ok(())
     }
 
@@ -789,12 +839,21 @@ impl Store {
             self.table, self.scope
         );
         let ids: Vec<String> = drawers.iter().map(|d| d.id.clone()).collect();
-        self.drop_summaries(&tx, &ids).await?;
+        let mut ledger = self.ledger(&tx).await?;
+        self.drop_summaries(&tx, &mut ledger, &ids).await?;
+        let old = self.tags(&tx, &ledger, &ids).await?;
+        let mut new = old.clone();
         for d in drawers {
-            let (_, meta) = self.encode(&d.document, &d.metadata)?;
+            let (_, meta) = self.encode(&d.id, &d.document, &d.metadata)?;
+            if let Some(tags) = new.get_mut(&d.id) {
+                tags.meta = seal::tail(Seal::sealed_part(&meta)).to_owned();
+            }
             tx.execute(&sql, &[&d.id, &meta]).await?;
         }
+        self.enter(&mut ledger, &old, &new);
+        let settled = ledger.settle(self, &tx).await?;
         tx.commit().await?;
+        self.remember_tallies(settled);
         Ok(())
     }
 
@@ -808,15 +867,118 @@ impl Store {
         let sql = format!("DELETE FROM {} WHERE {} AND id = ANY($1)", self.table, self.scope);
         let mut conn = self.conn().await?;
         let tx = conn.transaction().await?;
-        self.drop_summaries(&tx, ids).await?;
+        let mut ledger = self.ledger(&tx).await?;
+        self.drop_summaries(&tx, &mut ledger, ids).await?;
+        let old = self.tags(&tx, &ledger, ids).await?;
+        self.enter(&mut ledger, &old, &HashMap::new());
         let deleted = tx.execute(&sql, &[&ids]).await?;
         self.count_write(&tx).await?;
+        let settled = ledger.settle(self, &tx).await?;
         tx.commit().await?;
+        self.remember_tallies(settled);
         Ok(deleted)
     }
 
+    /// What the rows with these ids are known by. Empty when there is no tally to keep.
+    async fn tags(
+        &self,
+        tx: &Transaction<'_>,
+        ledger: &Ledger,
+        ids: &[String],
+    ) -> Result<HashMap<String, Tags>> {
+        if ids.is_empty() || !ledger.is_kept() {
+            return Ok(HashMap::new());
+        }
+        let sql = format!(
+            "SELECT id, right(document, 24), right(coalesce(metadata->>'_sealed', ''), 24),
+                 coalesce(encode(substr(sealed_embedding,
+                     greatest(octet_length(sealed_embedding) - 15, 1)), 'hex'), '')
+             FROM {} WHERE {} AND id = ANY($1)",
+            self.table, self.scope
+        );
+        let rows = tx.query(&sql, &[&ids]).await?;
+        let tags = |r: &Row| Tags { text: r.get(1), meta: r.get(2), vector: r.get(3) };
+        Ok(rows.iter().map(|r| (r.get(0), tags(r))).collect())
+    }
+
+    /// The same as one text for each row of the collection, after its id.
+    pub(crate) fn tags_sql(&self) -> String {
+        format!("SELECT id, {} FROM {} WHERE {}", ledger::DRAWER_TAG, self.table, self.scope)
+    }
+
+    fn enter(&self, ledger: &mut Ledger, old: &HashMap<String, Tags>, new: &HashMap<String, Tags>) {
+        if !ledger.is_kept() {
+            return;
+        }
+        let part = ledger::drawers(&self.settings.collection);
+        for (id, tags) in old {
+            ledger.take(self, &part, id, &tags.join());
+        }
+        for (id, tags) in new {
+            ledger.add(self, &part, id, &tags.join());
+        }
+    }
+
+    pub(crate) async fn exists_in(&self, tx: &Transaction<'_>) -> Result<bool> {
+        let sql = "SELECT to_regclass($1) IS NOT NULL";
+        Ok(tx.query_one(sql, &[&self.table]).await?.get(0))
+    }
+
+    /// Rows of an encrypted collection as they are stored, in the order of their ids.
+    pub(crate) async fn sealed_rows(
+        &self,
+        tx: &Transaction<'_>,
+        after: &str,
+        limit: i64,
+    ) -> Result<Vec<Row>> {
+        let sql = format!(
+            "SELECT id, document, metadata, sealed_embedding FROM {} WHERE {} AND id > $1
+             ORDER BY id LIMIT $2",
+            self.table, self.scope
+        );
+        Ok(tx.query(&sql, &[&after, &limit]).await?)
+    }
+
+    pub(crate) async fn delete_row(&self, tx: &Transaction<'_>, id: &str) -> Result<()> {
+        let sql = format!("DELETE FROM {} WHERE {} AND id = $1", self.table, self.scope);
+        tx.execute(&sql, &[&id]).await?;
+        self.count_write(tx).await
+    }
+
+    /// Encrypts rows again that were encrypted by `old`.
+    pub(crate) async fn reseal(
+        &self,
+        tx: &Transaction<'_>,
+        old: &Seal,
+        rows: &[Row],
+    ) -> Result<()> {
+        let new = self.seal.as_ref().context("this palace is not encrypted")?;
+        let (mut ids, mut docs, mut metas, mut vectors) = (vec![], vec![], vec![], vec![]);
+        for row in rows {
+            let id: String = row.get(0);
+            let place = self.place(&id);
+            let (text, meta) = old.reveal_drawer(&place, row.get(1), row.get(2))?;
+            let (text, meta) = new.close_drawer(&place, &text, meta)?;
+            let vector = row
+                .get::<_, Option<&[u8]>>(3)
+                .map(|v| new.close_vector(&place, &old.reveal_vector(&place, v)?));
+            ids.push(id);
+            docs.push(text);
+            metas.push(meta);
+            vectors.push(vector.transpose()?);
+        }
+        let sql = format!(
+            "UPDATE {} SET document = r.d, metadata = r.m, sealed_embedding = r.e
+             FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::bytea[]) AS r(i, d, m, e)
+             WHERE {} AND id = r.i",
+            self.table, self.scope
+        );
+        tx.execute(&sql, &[&ids, &docs, &metas, &vectors]).await?;
+        self.count_write(tx).await
+    }
+
     /// Tells programs that hold this encrypted collection in memory to look for changes.
-    async fn count_write(&self, tx: &impl GenericClient) -> Result<()> {
+    async fn count_write(&self, tx: &Transaction<'_>) -> Result<()> {
         if self.seal.is_some() {
             let sql = "INSERT INTO rustypalace.versions AS v VALUES ($1, $2, 1)
                        ON CONFLICT (palace, collection) DO UPDATE SET version = v.version + 1";
@@ -838,6 +1000,7 @@ impl Store {
         }
         drop(current);
         let mut memory = self.memory.write().await;
+        let first = memory.seen.is_none();
         if memory.seen.is_none_or(|seen| seen < version) {
             // Counted before the rows are read, so a write in between is looked for again.
             let sql =
@@ -860,15 +1023,21 @@ impl Store {
                     self.keep(&mut memory, jobs.join_next().await)?;
                 }
                 let rows = conn.query(&sql, &[&part]).await?;
-                let seal = seal.clone();
+                let (seal, collection) = (seal.clone(), self.settings.collection.clone());
                 jobs.spawn_blocking(move || {
-                    rows.iter().map(|row| open_entry(&seal, row)).collect::<Result<Vec<_>>>()
+                    let open = |row| open_entry(&seal, &collection, row);
+                    rows.iter().map(open).collect::<Result<Vec<_>>>()
                 });
             }
             while let Some(done) = jobs.join_next().await {
                 self.keep(&mut memory, Some(done))?;
             }
             memory.seen = Some(version);
+        }
+        drop(conn);
+        if first {
+            // Rows that are gone or out of date do not show by themselves.
+            self.check_tallies(Some(&ledger::drawers(&self.settings.collection))).await?;
         }
         Ok(memory.downgrade())
     }
@@ -902,13 +1071,19 @@ impl Store {
     }
 
     /// Deletes the summaries of drawers that change, because they tell the old text and place.
-    async fn drop_summaries(&self, tx: &impl GenericClient, ids: &[String]) -> Result<()> {
+    async fn drop_summaries(
+        &self,
+        tx: &Transaction<'_>,
+        ledger: &mut Ledger,
+        ids: &[String],
+    ) -> Result<()> {
         if ids.is_empty() || !self.holds_drawers {
             return Ok(());
         }
         let summaries = self.sibling(SUMMARIES);
-        let sql = "SELECT to_regclass($1) IS NOT NULL";
-        if tx.query_one(sql, &[&summaries.table]).await?.get(0) {
+        if summaries.exists_in(tx).await? {
+            let old = summaries.tags(tx, ledger, ids).await?;
+            summaries.enter(ledger, &old, &HashMap::new());
             let sql = format!(
                 "DELETE FROM {} WHERE {} AND id = ANY($1)",
                 summaries.table, summaries.scope
@@ -922,17 +1097,19 @@ impl Store {
     /// finished file change too, but only drawers are counted.
     pub async fn retag(
         &self,
-        tx: &impl GenericClient,
+        tx: &Transaction<'_>,
+        ledger: &mut Ledger,
         filter: &Value,
         rows: Rows<'_>,
         patch: &Value,
     ) -> Result<u64> {
-        let sql = "SELECT to_regclass($1) IS NOT NULL";
-        if !tx.query_one(sql, &[&self.table]).await?.get::<_, bool>(0) {
+        if !self.exists_in(tx).await? {
             return Ok(0);
         }
         let mut p = Params::default();
-        let patch = p.push(patch.clone());
+        // The labels of an encrypted drawer are bound to its text, so the server cannot change them.
+        let given = if self.bound().is_some() { &json!({}) } else { patch };
+        let shown = p.push(given.clone());
         let mut filter = to_sql(filter, &mut p)?;
         match rows {
             Rows::All => {}
@@ -943,41 +1120,76 @@ impl Store {
             }
         }
         let sql = format!(
-            "UPDATE {} SET metadata = metadata || {patch}, updated_at = now()
-             WHERE {} AND {filter} RETURNING id, {NOT_BOOKKEEPING}",
+            "UPDATE {} SET metadata = metadata || {shown}, updated_at = now()
+             WHERE {} AND {filter} RETURNING id, {NOT_BOOKKEEPING}, metadata",
             self.table, self.scope
         );
         let changed = tx.query(&sql, &p.refs()).await?;
         let ids: Vec<String> = changed.iter().map(|r| r.get(0)).collect();
-        self.drop_summaries(tx, &ids).await?;
+        self.drop_summaries(tx, ledger, &ids).await?;
+        if let Some(seal) = self.bound() {
+            let old = self.tags(tx, ledger, &ids).await?;
+            let mut new = old.clone();
+            let mut metas = Vec::new();
+            for row in &changed {
+                let (id, meta): (&str, Value) = (row.get(0), row.get(2));
+                let mut meta = seal
+                    .reveal_metadata(&self.place(id), meta)
+                    .with_context(|| format!("cannot open the drawer {id}"))?;
+                for (key, value) in patch.as_object().into_iter().flatten() {
+                    meta[key] = value.clone();
+                }
+                let meta = seal.close_metadata(&self.place(id), meta)?;
+                if let Some(tags) = new.get_mut(id) {
+                    tags.meta = seal::tail(Seal::sealed_part(&meta)).to_owned();
+                }
+                metas.push(meta);
+            }
+            let sql = format!(
+                "UPDATE {} SET metadata = r.m FROM unnest($1::text[], $2::jsonb[]) AS r(i, m)
+                 WHERE {} AND id = r.i",
+                self.table, self.scope
+            );
+            tx.execute(&sql, &[&ids, &metas]).await?;
+            self.enter(ledger, &old, &new);
+        }
         Ok(changed.iter().filter(|r| r.get(1)).count() as u64)
     }
 
     /// A drawer's text and metadata as they are stored.
-    fn encode(&self, document: &str, meta: &Map<String, Value>) -> Result<(String, Value)> {
+    fn encode(
+        &self,
+        id: &str,
+        document: &str,
+        meta: &Map<String, Value>,
+    ) -> Result<(String, Value)> {
         let (document, meta) = text::encode_record(document, meta)?;
         match &self.seal {
-            Some(seal) => Ok((seal.close(&document)?, seal.close_metadata(meta)?)),
+            Some(seal) => seal.close_drawer(&self.place(id), &document, meta),
             None => Ok((document, meta)),
         }
     }
 
-    /// Text that is stored outside drawers. An encrypted palace encrypts it.
-    pub fn hide(&self, text: &str) -> Result<String> {
-        self.seal.as_ref().map_or_else(|| Ok(text.to_owned()), |s| s.close(text))
+    /// Text that is stored outside drawers. An encrypted palace encrypts it, so that it only opens
+    /// at the same `place`.
+    pub fn hide(&self, place: &str, text: &str) -> Result<String> {
+        self.seal.as_ref().map_or_else(|| Ok(text.to_owned()), |s| s.close(place, text))
     }
 
-    pub fn reveal(&self, text: String) -> Result<String> {
-        self.seal.as_ref().map_or(Ok(text.clone()), |s| s.reveal(&text))
+    pub fn reveal(&self, place: &str, text: String) -> Result<String> {
+        let Some(seal) = &self.seal else { return Ok(text) };
+        seal.reveal(place, &text).with_context(|| format!("cannot open {place}"))
     }
 
-    pub fn hide_value(&self, value: &Value) -> Result<Value> {
-        self.seal.as_ref().map_or_else(|| Ok(value.clone()), |s| s.close_value(value))
+    pub fn hide_value(&self, place: &str, value: &Value) -> Result<Value> {
+        self.seal.as_ref().map_or_else(|| Ok(value.clone()), |s| s.close_value(place, value))
     }
 
-    pub fn reveal_value(&self, value: Value) -> Result<Value> {
+    pub fn reveal_value(&self, place: &str, value: Value) -> Result<Value> {
         match &self.seal {
-            Some(seal) => seal.reveal_value(value),
+            Some(seal) => {
+                seal.reveal_value(place, &value).with_context(|| format!("cannot open {place}"))
+            }
             None => Ok(value),
         }
     }
@@ -987,9 +1199,28 @@ impl Store {
         self.seal.as_ref().map_or_else(|| text.to_owned(), |s| s.digest(text))
     }
 
+    pub(crate) fn revision_place(collection: &str, id: &str) -> String {
+        format!("revisions/{collection}/{id}")
+    }
+
+    /// The id, the text and the metadata of an earlier version.
+    pub(crate) fn open_revision(&self, row: &Row) -> Result<(String, String, Value)> {
+        let id: String = row.get("drawer_id");
+        let (text, meta): (String, Value) = (row.get("document"), row.get("metadata"));
+        let (text, meta) = match &self.seal {
+            Some(seal) => {
+                let place = Self::revision_place(row.get("collection"), &id);
+                seal.reveal_drawer(&place, &text, meta)?
+            }
+            None => (text, meta),
+        };
+        Ok((id, text, meta))
+    }
+
     async fn write_revision(
         &self,
-        conn: &impl GenericClient,
+        conn: &Transaction<'_>,
+        ledger: &mut Ledger,
         id: &str,
         document: &str,
         meta: &Value,
@@ -1000,9 +1231,13 @@ impl Store {
                    VALUES ($1, $2, $3, $4, $5)";
         let c = &self.settings.collection;
         let (document, meta) = match &self.seal {
-            Some(seal) => (seal.close(&document)?, seal.close_metadata(meta.clone())?),
+            Some(seal) => {
+                seal.close_drawer(&Self::revision_place(c, id), &document, meta.clone())?
+            }
             None => (document, meta.clone()),
         };
+        let tag = ledger::tag(&document, &meta);
+        ledger.add(self, ledger::REVISIONS, &format!("{c}/{id}"), &tag);
         conn.execute(sql, &[&self.palace_key, c, &id, &document, &meta]).await?;
         Ok(())
     }
@@ -1013,7 +1248,14 @@ impl Store {
             let text = (drawer_id.to_owned(), document.to_owned(), meta);
             return blocking(|| chroma.local.keep_revisions(&[text]));
         }
-        self.write_revision(&self.conn().await?, drawer_id, document, meta).await
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+        let mut ledger = self.ledger(&tx).await?;
+        self.write_revision(&tx, &mut ledger, drawer_id, document, meta).await?;
+        let settled = ledger.settle(self, &tx).await?;
+        tx.commit().await?;
+        self.remember_tallies(settled);
+        Ok(())
     }
 
     /// Adds an earlier text from another palace, unless it is here already.
@@ -1032,11 +1274,14 @@ impl Store {
             return Ok(false);
         }
         let tx = conn.transaction().await?;
-        self.write_revision(&tx, id, document, meta).await?;
+        let mut ledger = self.ledger(&tx).await?;
+        self.write_revision(&tx, &mut ledger, id, document, meta).await?;
         let sql = "UPDATE rustypalace.revisions SET replaced_at = $4
                    WHERE palace = $1 AND collection = $2 AND drawer_id = $3 AND replaced_at = now()";
         tx.execute(sql, &[&self.palace_key, c, &id, &at]).await?;
+        let settled = ledger.settle(self, &tx).await?;
         tx.commit().await?;
+        self.remember_tallies(settled);
         Ok(true)
     }
 
@@ -1044,10 +1289,21 @@ impl Store {
         if let Some(chroma) = &self.chroma {
             return blocking(|| chroma.local.drop_revisions(ids));
         }
-        let sql = "DELETE FROM rustypalace.revisions
-                   WHERE palace = $1 AND collection = $2 AND drawer_id = ANY($3)";
-        let conn = self.conn().await?;
-        Ok(conn.execute(sql, &[&self.palace_key, &self.settings.collection, &ids]).await?)
+        let sql = format!(
+            "DELETE FROM rustypalace.revisions
+             WHERE palace = $1 AND collection = $2 AND drawer_id = ANY($3)
+             RETURNING collection || '/' || drawer_id, {}",
+            ledger::REVISION_TAG
+        );
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+        let mut ledger = self.ledger(&tx).await?;
+        let gone = tx.query(&sql, &[&self.palace_key, &self.settings.collection, &ids]).await?;
+        ledger.take_rows(self, ledger::REVISIONS, &gone);
+        let settled = ledger.settle(self, &tx).await?;
+        tx.commit().await?;
+        self.remember_tallies(settled);
+        Ok(gone.len() as u64)
     }
 
     // ------------------------------------------------------------ reads
@@ -1055,7 +1311,8 @@ impl Store {
     fn row(&self, row: &Row) -> Result<Drawer> {
         let (mut document, mut metadata): (String, Value) = (row.get(1), row.get(2));
         if let Some(seal) = &self.seal {
-            (document, metadata) = (seal.reveal(&document)?, seal.reveal_metadata(metadata)?);
+            (document, metadata) =
+                seal.reveal_drawer(&self.place(row.get(0)), &document, metadata)?;
         }
         let (document, metadata) = text::decode_record(document, metadata);
         Ok(Drawer { id: row.get(0), document, metadata, distance: row.get(3) })

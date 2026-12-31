@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::logstream::{Logstream, MAX_SEQ, check_artifact, check_event};
 use crate::palace::Palace;
+use crate::sign::{self, Keys, Signer};
 use crate::store::Query;
 use crate::text::now_z;
 
@@ -52,11 +53,11 @@ impl Peer {
     }
 }
 
-/// Reads `peers.json`. No file means no peers.
-pub fn peers(palace: &Palace) -> Result<Vec<Peer>> {
+/// Reads `peers.json`: the peers, and the keys of machines that sign. No file means no peers.
+pub fn peers(palace: &Palace) -> Result<(Vec<Peer>, Keys)> {
     let path = palace.store.settings.peers_file();
     let raw = match std::fs::read(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         other => other.with_context(|| format!("cannot read {}", path.display()))?,
     };
     let folder = path.parent().unwrap_or(&path);
@@ -76,7 +77,8 @@ pub fn peers(palace: &Palace) -> Result<Vec<Peer>> {
             let name = Some(text("name")).filter(|n| !n.is_empty()).unwrap_or(url.clone());
             Ok(Peer { name, url, token, token_file })
         };
-        list.iter().map(one).collect::<Result<Vec<_>>>()
+        let peers = list.iter().map(one).collect::<Result<Vec<_>>>()?;
+        anyhow::Ok((peers, sign::parse_keys(&data["keys"])?))
     };
     read().with_context(|| format!("{} is malformed", path.display()))
 }
@@ -168,18 +170,27 @@ enum Answer {
 struct Contact {
     link: Link,
     remote: Value,
+    /// Off when the key of the machine that it says it is is known, and it does not have it.
+    proven: bool,
 }
 
 impl Contact {
-    async fn open(peer: &Peer) -> Result<Self> {
+    async fn open(peer: &Peer, keys: &Keys) -> Result<Self> {
         let link = Link::open(peer)?;
-        let remote = link.get("/sync/version_vector", &[]).await?;
+        let nonce = hex::encode(rand::random::<[u8; 16]>());
+        let query = [("challenge", nonce.clone())];
+        // Only somebody who listed keys can use the answer.
+        let query = if keys.is_empty() { &[][..] } else { &query };
+        let remote = link.get("/sync/version_vector", query).await?;
         ensure!(remote["version_vector"].is_object(), "version_vector is not an object");
-        Ok(Self { link, remote })
+        let name = remote["replica_id"].as_str().unwrap_or_default();
+        let proven =
+            keys.get(name).is_none_or(|key| sign::is_proven(key, name, &nonce, &remote["proof"]));
+        Ok(Self { link, remote, proven })
     }
 
     fn replica(&self) -> Option<&str> {
-        self.remote["replica_id"].as_str()
+        self.remote["replica_id"].as_str().filter(|_| self.proven)
     }
 }
 
@@ -209,6 +220,8 @@ struct Terms<'a> {
     direct: Option<&'a str>,
     /// Other machines that were reached in this round, and can speak for themselves.
     present: HashSet<&'a str>,
+    /// The machines whose events must be signed, whoever they come from.
+    keys: &'a Keys,
 }
 
 /// Fetches what one peer has and this palace lacks. An event is added only after its artifacts,
@@ -266,7 +279,7 @@ async fn pull(
                 let place = serde_json::from_str::<Place>(raw.get()).ok();
                 let seq = place.map(|p| p.origin_seq).filter(|n| *n > after);
                 let seq = seq.with_context(|| format!("{origin} did not go on after {after}"))?;
-                match take(&log, link, &raw, origin, direct).await? {
+                match take(&log, link, &raw, origin, direct, terms.keys).await? {
                     Ok((new, more)) => {
                         pulled += usize::from(new);
                         artifacts += more;
@@ -305,12 +318,19 @@ async fn take(
     raw: &RawValue,
     origin: &str,
     direct: bool,
+    keys: &Keys,
 ) -> Result<Result<(bool, usize)>> {
     let event = serde_json::from_str(raw.get()).map_err(anyhow::Error::from);
     let event = match event.and_then(|e: Value| check_event(&e, origin)) {
         Ok(event) => event,
         Err(e) => return Ok(Err(e)),
     };
+    let hashes = match keys.get(origin).map(|key| sign::verify(key, &event)).transpose() {
+        Ok(hashes) => hashes,
+        Err(e) => return Ok(Err(e)),
+    };
+    // A signed event is the word of its machine, whoever passed it on.
+    let direct = direct || hashes.is_some();
     let mut added = 0;
     for id in event["artifact_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         let have = match direct {
@@ -319,6 +339,10 @@ async fn take(
             false if log.has_artifact(id).await? => continue,
             false => None,
         };
+        let signed = hashes.as_ref().and_then(|hashes| hashes.get(id));
+        if signed.is_some() && signed == have.as_ref().map(|have| &have["sha256"]) {
+            continue;
+        }
         let Answer::Body(body) = link.fetch("/sync/artifact", &[("id", id.to_owned())]).await?
         else {
             return Ok(Err(anyhow!("its artifact {id:?} cannot be fetched")));
@@ -326,7 +350,8 @@ async fn take(
         let found = serde_json::from_slice::<Value>(&body).map_err(anyhow::Error::from);
         let checked = found.and_then(|found| {
             let checked = check_artifact(&found["artifact"])?;
-            ensure!(checked["id"] == id, "another artifact came in place of {id:?}");
+            let right = hashes.as_ref().is_none_or(|h| h.get(id) == Some(&checked["sha256"]));
+            ensure!(checked["id"] == id && right, "another artifact came in place of {id:?}");
             Ok(checked)
         });
         match (checked, have) {
@@ -349,22 +374,34 @@ async fn take(
 /// Pulls from one address that is not in `peers.json`. Nothing is known about who answers there, so
 /// its word about any machine counts no more than that of others.
 pub async fn pull_once(palace: &Palace, peer: &Peer) -> Result<Value> {
-    let contact = Contact::open(peer).await?;
-    let terms = Terms { direct: None, present: HashSet::new() };
+    let (_, keys) = peers(palace)?;
+    let contact = Contact::open(peer, &keys).await?;
+    let terms = Terms { direct: None, present: HashSet::new(), keys: &keys };
     pull(palace, peer, &contact, &terms, &mut Map::new()).await
 }
 
 /// Pulls from every peer once and records how it went. A peer that is down does not stop the rest.
 pub async fn round(palace: &Palace) -> Result<Vec<Value>> {
-    let peers = peers(palace)?;
+    let (peers, keys) = peers(palace)?;
     if peers.is_empty() {
         return Ok(vec![]);
     }
     let before = state(palace).await?;
     let (mut known, mut statuses) = (object(&before["profiles"]), Map::new());
     let mut read = object(&before["read"]);
+    let mut pinned = object(&before["pinned"]);
+    pinned.retain(|name, _| keys.contains_key(name));
+    for (name, key) in &keys {
+        // What came before the key was known is read again, now with its signature.
+        let key = Value::from(hex::encode(key));
+        if pinned.get(name) != Some(&key) {
+            read.remove(name);
+            pinned.insert(name.clone(), key);
+        }
+    }
     // All are asked first, to know which machines can speak for themselves.
-    let contacts = futures_util::future::join_all(peers.iter().map(Contact::open)).await;
+    let contacts =
+        futures_util::future::join_all(peers.iter().map(|p| Contact::open(p, &keys))).await;
     let now: Vec<_> = contacts.iter().map(|c| c.as_ref().ok()?.replica()).collect();
     let was: Vec<_> =
         peers.iter().map(|p| before["peers"][&p.name]["replica_id"].as_str()).collect();
@@ -379,7 +416,7 @@ pub async fn round(palace: &Palace) -> Result<Vec<Value>> {
             Ok(contact) => {
                 let others = owners.iter().filter(|(_, at)| **at != i && contacts[**at].is_ok());
                 let present = others.map(|(name, _)| *name).collect();
-                let terms = Terms { direct: now[i].filter(|_| believed), present };
+                let terms = Terms { direct: now[i].filter(|_| believed), present, keys: &keys };
                 pull(palace, peer, contact, &terms, &mut read).await
             }
         };
@@ -392,6 +429,11 @@ pub async fn round(palace: &Palace) -> Result<Vec<Value>> {
                         now[i].unwrap_or_default()
                     )
                     .into();
+                }
+                if contact.as_ref().is_ok_and(|c| !c.proven) {
+                    done["warning"] = "it says that it is a machine whose key is in peers.json, \
+                                       but it does not have that key"
+                        .into();
                 }
                 status.extend(object(&json!({
                     "replica_id": now[i].filter(|_| believed), "reachable": true, "last_error": null,
@@ -421,7 +463,7 @@ pub async fn round(palace: &Palace) -> Result<Vec<Value>> {
         out.push(result);
     }
     let state = json!({
-        "peers": statuses, "profiles": known, "read": read, "written_at": now_z(),
+        "peers": statuses, "profiles": known, "read": read, "pinned": pinned, "written_at": now_z(),
     });
     palace.set_setting("mesh", state).await?;
     Ok(out)
@@ -481,15 +523,35 @@ pub async fn answer(
     Ok(Some(match path {
         "version_vector" => {
             let (own, profile) = (log.replica().await?, profile(palace).await?);
-            json!({
+            let mut out = json!({
                 "replica_id": own, "version_vector": log.version_vector().await?,
                 "profiles": profiles(palace, &own, &profile).await?, "profile": profile,
-            })
+            });
+            let nonce = text("challenge");
+            if !nonce.is_empty()
+                && nonce.len() <= 128
+                && let Some(signer) = Signer::load(palace, false).await?
+            {
+                out["proof"] = signer.prove(nonce);
+            }
+            out
         }
         "ops" => {
             let origin = text("origin");
             let mut events =
                 log.operations(origin, number("after", 0)?, number("limit", PAGE)?).await?;
+            if origin == log.replica().await?
+                && let Some(signer) = Signer::load(palace, false).await?
+            {
+                for event in &mut events {
+                    let mut hashes = Map::new();
+                    for id in event["artifact_ids"].as_array().into_iter().flatten() {
+                        let id = id.as_str().unwrap_or_default();
+                        hashes.insert(id.to_owned(), log.artifact_hash(id).await?.into());
+                    }
+                    signer.sign(event, hashes);
+                }
+            }
             let mut size = 0;
             let fits = events.iter().take_while(|e| {
                 let room = size < FULL_PAGE;
@@ -515,7 +577,8 @@ pub async fn estate(palace: &Palace) -> Result<Value> {
     let (own, vector) = (log.replica().await?, log.version_vector().await?);
     let mut named = vec![own.clone()];
     let mut list = Vec::new();
-    for peer in peers(palace)? {
+    let (peers, keys) = peers(palace)?;
+    for peer in peers {
         let mut entry = object(&json!({"name": peer.name}));
         entry.extend(object(&state["peers"][&peer.name]));
         entry.insert("url".into(), peer.url.into());
@@ -530,10 +593,26 @@ pub async fn estate(palace: &Palace) -> Result<Value> {
             "replica_id": own, "name": palace.store.settings.host_name(),
             "version_vector": vector, "profile": profile,
         },
-        "peers": list, "unnamed_origins": unnamed, "origin_profiles": profiles,
+        "peers": list, "unnamed_origins": unnamed, "signing_origins": keys.keys().collect::<Vec<_>>(), "origin_profiles": profiles,
         "sync_interval_s": palace.store.settings.sync_interval,
         "estate_source": {"published_at": state["written_at"]},
     }))
+}
+
+/// Prepares events to be shown. Once keys are in use, an event that nothing vouches for says so.
+pub async fn present(palace: &Palace, events: &mut [Value]) -> Result<()> {
+    let (_, keys) = peers(palace)?;
+    let own = if keys.is_empty() { String::new() } else { palace.log().replica().await? };
+    for event in events {
+        let origin = event["origin_replica"].as_str().unwrap_or_default();
+        let good = || keys.get(origin).is_some_and(|key| sign::verify(key, event).is_ok());
+        let unverified = !keys.is_empty() && origin != own && !good();
+        sign::strip(event);
+        if unverified {
+            event["unverified"] = true.into();
+        }
+    }
+    Ok(())
 }
 
 /// Syncs again and again until stopped. `peers.json` is read every time, so peers can be added

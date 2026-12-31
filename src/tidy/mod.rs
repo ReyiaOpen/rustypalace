@@ -86,16 +86,19 @@ async fn relocate(
     }
     let mut conn = store.conn().await?;
     let tx = conn.transaction().await?;
+    let mut ledger = store.ledger(&tx).await?;
     let mut counts = Vec::new();
     for m in moves {
-        counts.push(m.store.retag(&tx, &m.filter, m.rows, &m.patch).await?);
+        counts.push(m.store.retag(&tx, &mut ledger, &m.filter, m.rows, &m.patch).await?);
     }
     let tunnels = match renames.is_empty() {
         true => 0,
         false => graph::rename_wings(store, &tx, renames).await?,
     };
+    let settled = ledger.settle(store, &tx).await?;
     last()?;
     tx.commit().await?;
+    store.remember_tallies(settled);
     Ok((counts, tunnels))
 }
 

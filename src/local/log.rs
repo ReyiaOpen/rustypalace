@@ -9,7 +9,7 @@ use super::facts::shared;
 use super::lock::FileLock;
 use super::{Local, read_object, replace};
 use crate::import::sqlite;
-use crate::logstream::{next_clock, same_event};
+use crate::logstream::{next_clock, same_event, warn_replaced};
 use crate::text::parse_instant;
 
 const FILE: &str = "logstream.sqlite3";
@@ -235,10 +235,10 @@ impl Log {
                 return Ok(false);
             }
             for old in stored {
-                let (id, origin) = (old["id"].as_str(), &new["origin_replica"]);
-                tracing::warn!("event {id:?} was not what {origin} wrote, and is replaced");
-                tx.execute("DELETE FROM event_artifacts WHERE event_id = ?1", [id])?;
-                tx.execute("DELETE FROM events WHERE id = ?1", [id])?;
+                let id = old["id"].as_str().map(str::to_owned);
+                warn_replaced(Some(old), new);
+                tx.execute("DELETE FROM event_artifacts WHERE event_id = ?1", [&id])?;
+                tx.execute("DELETE FROM events WHERE id = ?1", [&id])?;
             }
         }
         let added = insert(&tx, new, seq)?.is_some();
@@ -342,6 +342,11 @@ impl Log {
             }))
         });
         Ok(found.optional()?)
+    }
+
+    pub fn artifact_hash(&self, id: &str) -> Result<Option<String>> {
+        let sql = "SELECT sha256 FROM artifacts WHERE id = ?1";
+        Ok(self.db.query_row(sql, [id], |r| r.get(0)).optional()?)
     }
 
     pub fn has_artifact(&self, id: &str) -> Result<bool> {

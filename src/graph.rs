@@ -425,6 +425,34 @@ pub async fn link_topics(
     replace_links(store, wing, "topic", &links).await
 }
 
+/// The places of the names of a hallway, with everything else that it says.
+fn hallway_places(id: &str, wing: &str, count: i64, rooms: &Value) -> [String; 2] {
+    let rest = json!([id, wing, count, rooms]);
+    [format!("hallways/a/{rest}"), format!("hallways/b/{rest}")]
+}
+
+/// The two names of a stored hallway.
+pub(crate) fn hallway_names(store: &Store, row: &Row) -> Result<[String; 2]> {
+    let rooms: Value = row.get("rooms");
+    let [a, b] = hallway_places(row.get("id"), row.get("wing"), row.get("count"), &rooms);
+    Ok([store.reveal(&a, row.get("entity_a"))?, store.reveal(&b, row.get("entity_b"))?])
+}
+
+/// Encrypts the hallways of `old` again for `new`.
+pub(crate) async fn reseal(old: &Store, new: &Store, tx: &Transaction<'_>) -> Result<()> {
+    let sql = "SELECT * FROM rustypalace.hallways WHERE palace = $1";
+    for row in tx.query(sql, &[&old.palace_key]).await? {
+        let (id, rooms): (String, Value) = (row.get("id"), row.get("rooms"));
+        let [a, b] = hallway_names(old, &row)?;
+        let places = hallway_places(&id, row.get("wing"), row.get("count"), &rooms);
+        let (a, b) = (new.hide(&places[0], &a)?, new.hide(&places[1], &b)?);
+        let sql = "UPDATE rustypalace.hallways SET entity_a = $3, entity_b = $4
+                   WHERE palace = $1 AND id = $2";
+        tx.execute(sql, &[&old.palace_key, &id, &a, &b]).await?;
+    }
+    Ok(())
+}
+
 /// The two names, the wing and the count of every hallway.
 async fn all_hallways(store: &Store) -> Result<Vec<([String; 2], String, i64)>> {
     if let Some(chroma) = &store.chroma {
@@ -436,10 +464,9 @@ async fn all_hallways(store: &Store) -> Result<Vec<([String; 2], String, i64)>> 
         };
         return Ok(all.iter().map(row).collect());
     }
-    let sql = "SELECT entity_a, entity_b, wing, count FROM rustypalace.hallways WHERE palace = $1";
+    let sql = "SELECT * FROM rustypalace.hallways WHERE palace = $1";
     let rows = store.conn().await?.query(sql, &[&store.palace_key]).await?;
-    let row =
-        |r: &Row| Ok(([store.reveal(r.get(0))?, store.reveal(r.get(1))?], r.get(2), r.get(3)));
+    let row = |r: &Row| Ok((hallway_names(store, r)?, r.get("wing"), r.get("count")));
     rows.iter().map(row).collect()
 }
 
@@ -623,9 +650,10 @@ pub async fn rebuild_hallways(store: &Store, wing: &str) -> Result<usize> {
     for ((a, b), (count, rooms)) in &found {
         let id = store.private(&format!("{wing}\0{a}\0{b}"));
         let id = sha256_hex(id.as_bytes())[..16].to_owned();
-        let (a, b) = (store.hide(a)?, store.hide(b)?);
-        tx.execute(&statement, &[&store.palace_key, &id, &wing, &a, &b, count, &json!(rooms)])
-            .await?;
+        let rooms = json!(rooms);
+        let [place_a, place_b] = hallway_places(&id, wing, *count, &rooms);
+        let (a, b) = (store.hide(&place_a, a)?, store.hide(&place_b, b)?);
+        tx.execute(&statement, &[&store.palace_key, &id, &wing, &a, &b, count, &rooms]).await?;
     }
     tx.commit().await?;
     Ok(found.len())
@@ -661,9 +689,10 @@ pub async fn list_hallways(
     let list: Vec<Value> = rows
         .iter()
         .map(|r| {
+            let [a, b] = hallway_names(store, r)?;
             Ok(json!({
                 "id": r.get::<_, String>(0), "wing": r.get::<_, String>(1),
-                "entity_a": store.reveal(r.get(2))?, "entity_b": store.reveal(r.get(3))?,
+                "entity_a": a, "entity_b": b,
                 "co_occurrence_count": r.get::<_, i64>(4), "rooms": r.get::<_, Value>(5),
             }))
         })

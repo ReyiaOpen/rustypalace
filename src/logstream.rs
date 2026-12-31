@@ -12,6 +12,7 @@ use tokio::time::Instant;
 use tokio_postgres::{Row, Transaction};
 
 use crate::filter::Params;
+use crate::ledger;
 use crate::local::{Local, Log, Selection, blocking};
 use crate::pg::CHANNEL;
 use crate::store::Store;
@@ -144,19 +145,114 @@ fn plain(value: &Value, depth: usize) -> Result<()> {
     Ok(())
 }
 
-fn event(store: &Store, row: &Row) -> Result<Value> {
+/// The places of the body and of the metadata of an event, with everything else that it says. Only
+/// its number in this database is left out, which no other machine knows.
+pub(crate) fn event_places(e: &Value) -> [String; 2] {
+    const REST: &[&str] = &[
+        "id",
+        "type",
+        "stream",
+        "room",
+        "topic",
+        "from_agent",
+        "to_agent",
+        "correlation_id",
+        "branch",
+        "base_commit",
+        "status",
+        "artifact_ids",
+        "created_at",
+        "origin_replica",
+        "origin_seq",
+        "hlc",
+    ];
+    let rest: Value = REST.iter().map(|k| e[*k].clone()).collect();
+    [format!("events/body/{rest}"), format!("events/metadata/{rest}")]
+}
+
+fn artifact_places(a: &Value) -> [String; 3] {
+    let rest: Value = ["id", "kind", "size_bytes", "created_by", "created_at", "origin_replica"]
+        .iter()
+        .map(|k| a[*k].clone())
+        .collect();
+    ["content", "sha256", "metadata"].map(|column| format!("artifacts/{column}/{rest}"))
+}
+
+/// Encrypts the messages and artifacts of `old` again for `new`. Returns how many messages.
+pub(crate) async fn reseal(old: &Store, new: &Store, tx: &Transaction<'_>) -> Result<usize> {
+    const PART: i64 = 500;
+    let (mut after, mut count) = (0_i64, 0);
+    loop {
+        let sql = "SELECT * FROM rustypalace.events WHERE palace = $1 AND seq > $2
+                   ORDER BY seq LIMIT $3";
+        let rows = tx.query(sql, &[&old.palace_key, &after, &PART]).await?;
+        let Some(last) = rows.last() else { break };
+        after = last.get("seq");
+        count += rows.len();
+        for row in &rows {
+            let e = event(old, row)?;
+            let [body, meta] = event_places(&e);
+            let body = new.hide(&body, e["body"].as_str().unwrap_or_default())?;
+            let meta = new.hide_value(&meta, &e["metadata"])?;
+            let sql = "UPDATE rustypalace.events SET body = $2, metadata = $3 WHERE seq = $1";
+            tx.execute(sql, &[&row.get::<_, i64>("seq"), &body, &meta]).await?;
+        }
+    }
+    let sql = "SELECT id FROM rustypalace.artifacts WHERE palace = $1";
+    for row in tx.query(sql, &[&old.palace_key]).await? {
+        // One at a time, because they can be large.
+        let id: String = row.get(0);
+        let sql = "SELECT * FROM rustypalace.artifacts WHERE palace = $1 AND id = $2";
+        let a = artifact(old, &tx.query_one(sql, &[&old.palace_key, &id]).await?)?;
+        let [content, hash, meta] = artifact_places(&a);
+        let text = |field: &str| a[field].as_str().unwrap_or_default();
+        let content = new.hide(&content, text("content"))?;
+        let hash = new.hide(&hash, text("sha256"))?;
+        let meta = new.hide_value(&meta, &a["metadata"])?;
+        let sql = "UPDATE rustypalace.artifacts SET content = $3, sha256 = $4, metadata = $5
+                   WHERE palace = $1 AND id = $2";
+        tx.execute(sql, &[&old.palace_key, &id, &content, &hash, &meta]).await?;
+    }
+    Ok(count)
+}
+
+/// What an artifact says besides its content.
+fn artifact_fields(r: &Row) -> Value {
+    json!({
+        "id": r.get::<_, String>("id"), "kind": r.get::<_, String>("kind"), "sha256": null,
+        "size_bytes": r.get::<_, i64>("size_bytes"), "content": null,
+        "created_by": r.get::<_, String>("created_by"),
+        "created_at": r.get::<_, String>("created_at"), "metadata": null,
+        "origin_replica": r.get::<_, Option<String>>("origin_replica"),
+    })
+}
+
+pub(crate) fn artifact(store: &Store, r: &Row) -> Result<Value> {
+    let mut a = artifact_fields(r);
+    let [content, hash, meta] = artifact_places(&a);
+    a["content"] = store.reveal(&content, r.get("content"))?.into();
+    a["sha256"] = store.reveal(&hash, r.get("sha256"))?.into();
+    a["metadata"] = store.reveal_value(&meta, r.get("metadata"))?;
+    Ok(a)
+}
+
+pub(crate) fn event(store: &Store, row: &Row) -> Result<Value> {
     let text = |name: &str| row.get::<_, Option<String>>(name);
-    Ok(json!({
+    let mut e = json!({
         "seq": row.get::<_, i64>("seq"), "id": text("id"), "type": text("type"),
         "stream": text("stream"), "room": text("room"), "topic": text("topic"),
         "from_agent": text("from_agent"), "to_agent": text("to_agent"),
         "correlation_id": text("correlation_id"), "branch": text("branch"),
-        "base_commit": text("base_commit"), "status": text("status"), "body": store.reveal(row.get("body"))?,
-        "created_at": text("created_at"), "metadata": store.reveal_value(row.get("metadata"))?,
+        "base_commit": text("base_commit"), "status": text("status"), "body": null,
+        "created_at": text("created_at"), "metadata": null,
         "artifact_ids": row.get::<_, Vec<String>>("artifact_ids"),
         "origin_replica": text("origin_replica"), "origin_seq": row.get::<_, Option<i64>>("origin_seq"),
         "hlc": text("hlc"),
-    }))
+    });
+    let [body, meta] = event_places(&e);
+    e["body"] = store.reveal(&body, row.get("body"))?.into();
+    e["metadata"] = store.reveal_value(&meta, row.get("metadata"))?;
+    Ok(e)
 }
 
 pub struct Logstream<'a> {
@@ -217,10 +313,10 @@ impl<'a> Logstream<'a> {
             });
             return self.change_local(|log| log.append(new)).context("not a palace in files")?;
         }
-        let (meta, hidden) = (self.store.hide_value(&meta)?, self.store.hide(&e.body)?);
         let palace = &self.store.palace_key;
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
+        let mut ledger = self.store.ledger(&tx).await?;
         // Appends commit in `seq` order. Without this lock a reader could see event 8, move its
         // cursor past it, and then miss event 7 when that commits.
         tx.execute(LOCK_LOG, &[palace]).await?;
@@ -231,18 +327,28 @@ impl<'a> Logstream<'a> {
         if let Some(row) = tx.query_opt(sql, &[palace, &artifacts]).await? {
             bail!("artifact_ids names an unknown artifact {:?}", row.get::<_, String>(0));
         }
+        let next = "SELECT nextval(pg_get_serial_sequence('rustypalace.events', 'seq'))";
+        let seq: i64 = tx.query_one(next, &[]).await?.get(0);
+        let (id, at) = (stamped_id("evt"), now_z());
+        let [body_place, meta_place] = event_places(&json!({
+            "id": id, "type": kind, "stream": stream, "room": room, "topic": topic,
+            "from_agent": from, "to_agent": to, "correlation_id": correlation, "branch": branch,
+            "base_commit": commit, "status": status, "artifact_ids": artifacts, "created_at": at,
+            "origin_replica": replica, "origin_seq": seq, "hlc": clock,
+        }));
+        let hidden = self.store.hide(&body_place, &e.body)?;
+        let meta = self.store.hide_value(&meta_place, &meta)?;
+        ledger.add(self.store, ledger::EVENTS, &id, &ledger::tag(&hidden, &meta));
         let row = tx
             .query_one(
                 "INSERT INTO rustypalace.events (palace, id, type, stream, room, topic, from_agent,
                      to_agent, correlation_id, branch, base_commit, status, body, metadata,
                      artifact_ids, created_at, origin_replica, hlc, seq, origin_seq)
-                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                     $17, $18, n, n
-                 FROM nextval(pg_get_serial_sequence('rustypalace.events', 'seq')) AS n
-                 RETURNING *",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                     $17, $18, $19, $19) RETURNING *",
                 &[
                     palace,
-                    &stamped_id("evt"),
+                    &id,
                     &kind,
                     &stream,
                     &room,
@@ -256,15 +362,18 @@ impl<'a> Logstream<'a> {
                     &hidden,
                     &meta,
                     &artifacts,
-                    &now_z(),
+                    &at,
                     &replica,
                     &clock,
+                    &seq,
                 ],
             )
             .await?;
         // PostgreSQL delivers this when the transaction commits.
         tx.execute("SELECT pg_notify($1, '')", &[&CHANNEL]).await?;
+        let settled = ledger.settle(self.store, &tx).await?;
         tx.commit().await?;
+        self.store.remember_tallies(settled);
         event(self.store, &row)
     }
 
@@ -422,8 +531,18 @@ impl<'a> Logstream<'a> {
         if let Some(done) = self.change_local(|log| log.drop_artifact(id)) {
             return done;
         }
-        let sql = "DELETE FROM rustypalace.artifacts WHERE palace = $1 AND id = $2";
-        self.store.conn().await?.execute(sql, &[&self.store.palace_key, &id]).await?;
+        let sql = format!(
+            "DELETE FROM rustypalace.artifacts WHERE palace = $1 AND id = $2 RETURNING id, {}",
+            ledger::ARTIFACT_TAG
+        );
+        let mut conn = self.store.conn().await?;
+        let tx = conn.transaction().await?;
+        let mut ledger = self.store.ledger(&tx).await?;
+        let gone = tx.query(&sql, &[&self.store.palace_key, &id]).await?;
+        ledger.take_rows(self.store, ledger::ARTIFACTS, &gone);
+        let settled = ledger.settle(self.store, &tx).await?;
+        tx.commit().await?;
+        self.store.remember_tallies(settled);
         Ok(())
     }
 
@@ -437,19 +556,32 @@ impl<'a> Logstream<'a> {
             "INSERT INTO rustypalace.artifacts (palace, id, kind, sha256, size_bytes, content,
                        created_by, created_at, metadata, origin_replica)
                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING";
+        let [content_place, hash_place, meta_place] = artifact_places(a);
+        let content = self.store.hide(&content_place, text("content"))?;
+        let meta = self.store.hide_value(&meta_place, &a["metadata"])?;
         let args: [&(dyn tokio_postgres::types::ToSql + Sync); 10] = [
             &self.store.palace_key,
             &text("id"),
             &text("kind"),
-            &self.store.hide(text("sha256"))?,
+            &self.store.hide(&hash_place, text("sha256"))?,
             &a["size_bytes"].as_i64(),
-            &self.store.hide(text("content"))?,
+            &content,
             &text("created_by"),
             &text("created_at"),
-            &self.store.hide_value(&a["metadata"])?,
+            &meta,
             &a["origin_replica"].as_str(),
         ];
-        Ok(self.store.conn().await?.execute(sql, &args).await? == 1)
+        let mut conn = self.store.conn().await?;
+        let tx = conn.transaction().await?;
+        let mut ledger = self.store.ledger(&tx).await?;
+        let new = tx.execute(sql, &args).await? == 1;
+        if new {
+            ledger.add(self.store, ledger::ARTIFACTS, text("id"), &ledger::tag(&content, &meta));
+        }
+        let settled = ledger.settle(self.store, &tx).await?;
+        tx.commit().await?;
+        self.store.remember_tallies(settled);
+        Ok(new)
     }
 
     pub async fn get_artifact(&self, id: &str) -> Result<Option<Value>> {
@@ -458,19 +590,20 @@ impl<'a> Logstream<'a> {
         }
         let sql = "SELECT * FROM rustypalace.artifacts WHERE palace = $1 AND id = $2";
         let row = self.store.conn().await?.query_opt(sql, &[&self.store.palace_key, &id]).await?;
-        row.map(|r| {
-            Ok(json!({
-                "id": id, "kind": r.get::<_, String>("kind"),
-                "sha256": self.store.reveal(r.get("sha256"))?,
-                "size_bytes": r.get::<_, i64>("size_bytes"),
-                "content": self.store.reveal(r.get("content"))?,
-                "created_by": r.get::<_, String>("created_by"),
-                "created_at": r.get::<_, String>("created_at"),
-                "metadata": self.store.reveal_value(r.get("metadata"))?,
-                "origin_replica": r.get::<_, Option<String>>("origin_replica"),
-            }))
-        })
-        .transpose()
+        row.map(|r| artifact(self.store, &r)).transpose()
+    }
+
+    /// The hash of an artifact, without reading the artifact.
+    pub async fn artifact_hash(&self, id: &str) -> Result<Option<String>> {
+        if let Some(found) = self.read_local(|log| log.artifact_hash(id)) {
+            return found;
+        }
+        let sql = "SELECT id, kind, size_bytes, created_by, created_at, origin_replica, sha256
+                   FROM rustypalace.artifacts WHERE palace = $1 AND id = $2";
+        let row = self.store.conn().await?.query_opt(sql, &[&self.store.palace_key, &id]).await?;
+        let Some(row) = row else { return Ok(None) };
+        let [_, place, _] = artifact_places(&artifact_fields(&row));
+        self.store.reveal(&place, row.get("sha256")).map(Some)
     }
 
     // ------------------------------------------------------------ several machines
@@ -577,9 +710,13 @@ impl<'a> Logstream<'a> {
         let seq = checked["origin_seq"].as_i64();
         let list = checked["artifact_ids"].as_array().into_iter().flatten();
         let artifacts: Vec<&str> = list.filter_map(Value::as_str).collect();
+        let [body_place, meta_place] = event_places(checked);
+        let body = self.store.hide(&body_place, field("body").unwrap_or_default())?;
+        let meta = self.store.hide_value(&meta_place, &checked["metadata"])?;
         let palace = &self.store.palace_key;
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
+        let mut ledger = self.store.ledger(&tx).await?;
         tx.execute(LOCK_LOG, &[palace]).await?;
         if Some(self.replica_in(&tx).await?.as_str()) == origin {
             return Ok(false);
@@ -599,9 +736,14 @@ impl<'a> Logstream<'a> {
             }
             for row in rows {
                 let id: String = row.get("id");
-                tracing::warn!("event {id:?} was not what {origin:?} wrote, and is replaced");
-                let sql = "DELETE FROM rustypalace.events WHERE palace = $1 AND id = $2";
-                tx.execute(sql, &[palace, &id]).await?;
+                warn_replaced(event(self.store, &row).ok(), checked);
+                let sql = format!(
+                    "DELETE FROM rustypalace.events WHERE palace = $1 AND id = $2
+                     RETURNING id, {}",
+                    ledger::EVENT_TAG
+                );
+                let gone = tx.query(&sql, &[palace, &id]).await?;
+                ledger.take_rows(self.store, ledger::EVENTS, &gone);
             }
         }
         let new = tx
@@ -624,8 +766,8 @@ impl<'a> Logstream<'a> {
                     &field("branch"),
                     &field("base_commit"),
                     &field("status"),
-                    &self.store.hide(field("body").unwrap_or_default())?,
-                    &self.store.hide_value(&checked["metadata"])?,
+                    &body,
+                    &meta,
                     &artifacts,
                     &field("created_at"),
                     &origin,
@@ -634,14 +776,33 @@ impl<'a> Logstream<'a> {
                 ],
             )
             .await?;
+        if new == 1 {
+            ledger.add(self.store, ledger::EVENTS, id, &ledger::tag(&body, &meta));
+        }
         tx.execute("SELECT pg_notify($1, '')", &[&CHANNEL]).await?;
+        let settled = ledger.settle(self.store, &tx).await?;
         tx.commit().await?;
+        self.store.remember_tallies(settled);
         Ok(new == 1)
     }
 
     /// Adds an artifact from another machine, after checking its hash. Returns whether it was new.
     pub async fn apply_artifact(&self, a: &Value) -> Result<bool> {
         self.store_artifact(&check_artifact(a)?).await
+    }
+}
+
+/// Says that a stored event is replaced by the word of its own machine, unless all that is new is
+/// the signature.
+pub fn warn_replaced(old: Option<Value>, new: &Value) {
+    let bare = |e: &Value| {
+        let mut e = e.clone();
+        crate::sign::strip(&mut e);
+        e
+    };
+    if old.is_none_or(|old| !same_event(&bare(&old), &bare(new))) {
+        let (id, origin) = (&new["id"], &new["origin_replica"]);
+        tracing::warn!("what was stored as event {id} is not what {origin} wrote, and is replaced");
     }
 }
 

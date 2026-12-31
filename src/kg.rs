@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Transaction;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
+use crate::ledger::{self, Ledger};
 use crate::local::{Facts, blocking};
 use crate::store::Store;
 use crate::text::{
@@ -110,8 +111,131 @@ impl<'a> Graph<'a> {
         Ok(())
     }
 
+    /// The place of an entity's name, or of its properties.
+    fn place(id: &str, column: &str) -> String {
+        format!("entities/{column}/{id}")
+    }
+
+    /// The name and the properties of a stored entity.
+    pub(crate) fn open_entity(&self, row: &Row) -> Result<(String, Value)> {
+        let (id, properties): (String, Value) = (row.get("id"), row.get("properties"));
+        let name = self.store.reveal(&Self::place(&id, "name"), row.get("name"))?;
+        // An entity that was only ever named in a fact has none.
+        let properties = match properties.as_object().is_some_and(Map::is_empty) {
+            true => properties,
+            false => self.store.reveal_value(&Self::place(&id, "properties"), properties)?,
+        };
+        Ok((name, properties))
+    }
+
+    /// Shows that a fact of an encrypted palace was written with its key. A fact holds no secret
+    /// but the names, so there is nothing encrypted in it that could show that.
+    fn proof(&self, row: &Row) -> Option<String> {
+        let seal = self.store.bound()?;
+        let text = |column: &str| row.get::<_, Option<String>>(column);
+        let columns = [
+            "id",
+            "subject",
+            "predicate",
+            "object",
+            "valid_from",
+            "valid_to",
+            "source_closet",
+            "source_file",
+            "source_drawer_id",
+        ];
+        let all = json!([columns.map(text), row.get::<_, f64>("confidence").to_bits()]);
+        Some(hex::encode(seal.proof("fact", &all.to_string())))
+    }
+
+    /// Checks that a stored fact is as it was written.
+    pub(crate) fn verify(&self, row: &Row) -> Result<()> {
+        let proof = self.proof(row);
+        ensure!(
+            proof.is_none() || proof == row.get::<_, Option<String>>("proof"),
+            "the fact {} was changed outside RustyPalace",
+            row.get::<_, String>("id")
+        );
+        Ok(())
+    }
+
+    /// Takes the facts that `which` names out of the tally before they change. Its first
+    /// parameter is the palace. Returns their ids.
+    async fn release(
+        &self,
+        tx: &Transaction<'_>,
+        ledger: &mut Ledger,
+        which: &str,
+        args: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<String>> {
+        if !ledger.is_kept() {
+            return Ok(vec![]);
+        }
+        let sql = format!("SELECT * FROM rustypalace.triples WHERE palace = $1 AND {which}");
+        let mut ids = Vec::new();
+        for row in tx.query(&sql, args).await? {
+            self.verify(&row)?;
+            let (id, proof): (String, String) = (row.get("id"), row.get("proof"));
+            ledger.take(self.store, ledger::FACTS, &id, &proof);
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Proves facts that are new or were released, and adds them to the tally.
+    async fn sign(&self, tx: &Transaction<'_>, ledger: &mut Ledger, ids: &[String]) -> Result<()> {
+        if !ledger.is_kept() || ids.is_empty() {
+            return Ok(());
+        }
+        let sql = "SELECT * FROM rustypalace.triples WHERE palace = $1 AND id = ANY($2)";
+        let (mut signed, mut proofs) = (vec![], vec![]);
+        for row in tx.query(sql, &[&self.palace(), &ids]).await? {
+            let (id, proof): (String, _) = (row.get("id"), self.proof(&row).unwrap_or_default());
+            ledger.add(self.store, ledger::FACTS, &id, &proof);
+            signed.push(id);
+            proofs.push(proof);
+        }
+        let sql = "UPDATE rustypalace.triples SET proof = r.p
+                   FROM unnest($2::text[], $3::text[]) AS r(i, p) WHERE palace = $1 AND id = r.i";
+        tx.execute(sql, &[&self.palace(), &signed, &proofs]).await?;
+        Ok(())
+    }
+
+    /// Commits a change of the facts.
+    async fn commit(&self, tx: Transaction<'_>, ledger: Ledger) -> Result<()> {
+        let settled = ledger.settle(self.store, &tx).await?;
+        tx.commit().await?;
+        self.store.remember_tallies(settled);
+        Ok(())
+    }
+
+    /// Encrypts names again for `new`, and proves the facts. Returns how many facts there are.
+    pub(crate) async fn reseal(&self, new: &Store, tx: &Transaction<'_>) -> Result<usize> {
+        const PART: usize = 1_000;
+        let sql = "SELECT * FROM rustypalace.entities WHERE palace = $1";
+        for row in tx.query(sql, &[&self.palace()]).await? {
+            let id: String = row.get("id");
+            let (name, properties) = self.open_entity(&row)?;
+            let name = new.hide(&Self::place(&id, "name"), &name)?;
+            let properties = new.hide_value(&Self::place(&id, "properties"), &properties)?;
+            let sql = "UPDATE rustypalace.entities SET name = $3, properties = $4
+                       WHERE palace = $1 AND id = $2";
+            tx.execute(sql, &[&self.palace(), &id, &name, &properties]).await?;
+        }
+        let sql = "SELECT id FROM rustypalace.triples WHERE palace = $1";
+        let rows = tx.query(sql, &[&self.palace()]).await?;
+        let ids: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+        // The caller counts all rows afterwards, so this ledger is not kept.
+        let mut ledger = Ledger::uncounted();
+        for part in ids.chunks(PART) {
+            Graph::new(new).sign(tx, &mut ledger, part).await?;
+        }
+        Ok(ids.len())
+    }
+
     async fn entity(&self, tx: &Transaction<'_>, name: &str) -> Result<String> {
-        let (id, name) = (self.id(name), self.store.hide(name)?);
+        let id = self.id(name);
+        let name = self.store.hide(&Self::place(&id, "name"), name)?;
         let sql = "INSERT INTO rustypalace.entities (palace, id, name) VALUES ($1, $2, $3)
                    ON CONFLICT DO NOTHING";
         tx.execute(sql, &[&self.palace(), &id, &name]).await?;
@@ -170,9 +294,14 @@ impl<'a> Graph<'a> {
         }
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
+        let mut ledger = self.store.ledger(&tx).await?;
         self.lock(&tx).await?;
         let (sub, obj) = (self.entity(&tx, subject).await?, self.entity(&tx, object).await?);
+        let mut changed = Vec::new();
         let existing = if to.is_none() {
+            let which = "subject = $2 AND predicate = $3 AND object = $4 AND valid_to IS NULL";
+            let args: [&(dyn ToSql + Sync); 4] = [&self.palace(), &sub, &predicate, &obj];
+            changed = self.release(&tx, &mut ledger, which, &args).await?;
             tx.query_opt(
                 "UPDATE rustypalace.triples SET valid_from = COALESCE(valid_from, $5),
                      source_closet = COALESCE(source_closet, $6),
@@ -216,20 +345,29 @@ impl<'a> Graph<'a> {
         };
         let id = match existing {
             Some(row) => row.get(0),
-            None => self.insert(&tx, &sub, &predicate, &obj, from, to, source).await?,
+            None => {
+                let id = self.insert(&tx, &sub, &predicate, &obj, from, to, source).await?;
+                changed.push(id.clone());
+                id
+            }
         };
-        tx.commit().await?;
+        self.sign(&tx, &mut ledger, &changed).await?;
+        self.commit(tx, ledger).await?;
         Ok(id)
     }
 
     async fn close(
         &self,
         tx: &Transaction<'_>,
+        ledger: &mut Ledger,
         subject: &str,
         predicate: &str,
         object: &str,
         ended: &str,
     ) -> Result<u64> {
+        let which = "subject = $2 AND predicate = $3 AND object = $4 AND valid_to IS NULL";
+        let args: [&(dyn ToSql + Sync); 4] = [&self.palace(), &subject, &predicate, &object];
+        let changed = self.release(tx, ledger, which, &args).await?;
         let rows = tx
             .query(
                 "UPDATE rustypalace.triples SET valid_to = $5
@@ -241,6 +379,7 @@ impl<'a> Graph<'a> {
         for row in &rows {
             check_order(row.get(0), Some(ended))?; // An error rolls the update back.
         }
+        self.sign(tx, ledger, &changed).await?;
         Ok(rows.len() as u64)
     }
 
@@ -249,6 +388,7 @@ impl<'a> Graph<'a> {
     pub async fn restore(&self, entities: &[Entity], triples: &[Triple]) -> Result<u64> {
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
+        let mut ledger = self.store.ledger(&tx).await?;
         self.lock(&tx).await?;
         let named = tx
             .prepare(
@@ -261,8 +401,10 @@ impl<'a> Graph<'a> {
         // Older versions of MemPalace made ids in another way, so each one is looked up.
         let mut ids: HashMap<&str, String> = HashMap::new();
         for e in entities {
-            let (id, name) = (self.id(&e.name), self.store.hide(&e.name)?);
-            let properties = self.store.hide_value(&e.properties)?;
+            let id = self.id(&e.name);
+            let name = self.store.hide(&Self::place(&id, "name"), &e.name)?;
+            let place = Self::place(&id, "properties");
+            let properties = self.store.hide_value(&place, &e.properties)?;
             let args: [&(dyn ToSql + Sync); 6] =
                 [&self.palace(), &id, &name, &e.kind, &properties, &e.created];
             tx.execute(&named, &args).await?;
@@ -276,7 +418,7 @@ impl<'a> Graph<'a> {
                  ON CONFLICT DO NOTHING",
             )
             .await?;
-        let mut added = 0;
+        let mut added = Vec::new();
         for t in triples {
             for end in [&t.subject, &t.object] {
                 if !ids.contains_key(end.as_str()) {
@@ -288,12 +430,13 @@ impl<'a> Graph<'a> {
             let time = |t: &Option<String>| {
                 sanitize_temporal(t.as_deref(), "time").unwrap_or_else(|_| t.clone())
             };
-            added += tx
+            let id = self.store.private(&t.id);
+            let new = tx
                 .execute(
                     &fact,
                     &[
                         &self.palace(),
-                        &self.store.private(&t.id),
+                        &id,
                         &ids[t.subject.as_str()],
                         &predicate_key(&t.predicate),
                         &ids[t.object.as_str()],
@@ -307,9 +450,15 @@ impl<'a> Graph<'a> {
                     ],
                 )
                 .await?;
+            if new > 0 {
+                added.push(id);
+            }
         }
-        tx.commit().await?;
-        Ok(added)
+        for part in added.chunks(1_000) {
+            self.sign(&tx, &mut ledger, part).await?;
+        }
+        self.commit(tx, ledger).await?;
+        Ok(added.len() as u64)
     }
 
     /// Ends an open fact. Returns how many facts matched.
@@ -319,9 +468,11 @@ impl<'a> Graph<'a> {
         }
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
+        let mut ledger = self.store.ledger(&tx).await?;
         self.lock(&tx).await?;
-        let n = self.close(&tx, &self.id(s), &predicate_key(p), &self.id(o), ended).await?;
-        tx.commit().await?;
+        let (s, o) = (self.id(s), self.id(o));
+        let n = self.close(&tx, &mut ledger, &s, &predicate_key(p), &o, ended).await?;
+        self.commit(tx, ledger).await?;
         Ok(n)
     }
 
@@ -344,9 +495,10 @@ impl<'a> Graph<'a> {
         }
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
+        let mut ledger = self.store.ledger(&tx).await?;
         self.lock(&tx).await?;
         let (sub, new) = (self.entity(&tx, subject).await?, self.entity(&tx, new).await?);
-        self.close(&tx, &sub, &predicate, &self.id(old), &at).await?;
+        self.close(&tx, &mut ledger, &sub, &predicate, &self.id(old), &at).await?;
         let open = tx
             .query_opt(
                 "SELECT id FROM rustypalace.triples WHERE palace = $1 AND subject = $2
@@ -358,19 +510,31 @@ impl<'a> Graph<'a> {
             Some(row) => row.get(0),
             None => {
                 let source = Provenance::default();
-                self.insert(&tx, &sub, &predicate, &new, Some(&at), None, &source).await?
+                let id = self.insert(&tx, &sub, &predicate, &new, Some(&at), None, &source).await?;
+                self.sign(&tx, &mut ledger, std::slice::from_ref(&id)).await?;
+                id
             }
         };
-        tx.commit().await?;
+        self.commit(tx, ledger).await?;
         Ok(id)
+    }
+
+    /// The names of the two ends of a stored fact, once it is clear that it is as it was written.
+    fn ends(&self, row: &Row) -> Result<[String; 2]> {
+        self.verify(row)?;
+        let name = |id: &str, name: &str| {
+            self.store.reveal(&Self::place(row.get(id), "name"), row.get(name))
+        };
+        Ok([name("subject", "subject_name")?, name("object", "object_name")?])
     }
 
     fn fact(&self, row: &Row) -> Result<Value> {
         let to: Option<String> = row.get("valid_to");
+        let [subject, object] = self.ends(row)?;
         Ok(json!({
-            "subject": self.store.reveal(row.get("subject_name"))?,
+            "subject": subject,
             "predicate": row.get::<_, String>("predicate"),
-            "object": self.store.reveal(row.get("object_name"))?,
+            "object": object,
             "valid_from": row.get::<_, Option<String>>("valid_from"),
             "current": to.is_none(),
             "valid_to": to,
@@ -426,7 +590,7 @@ impl<'a> Graph<'a> {
             let sql = "SELECT id, name FROM rustypalace.entities WHERE palace = $1";
             let mut found = Vec::new();
             for row in self.store.conn().await?.query(sql, &[&self.palace()]).await? {
-                let name = self.store.reveal(row.get(1))?;
+                let name = self.store.reveal(&Self::place(row.get(0), "name"), row.get(1))?;
                 let words = entity_id(&name);
                 if words != id && format!("_{words}_").contains(&format!("_{id}_")) {
                     found.push((words.chars().count(), row.get(0), name));
@@ -533,12 +697,8 @@ impl<'a> Graph<'a> {
         );
         let rows = self.store.conn().await?.query(&sql, &[&self.palace(), &vocabulary]).await?;
         let fact = |r: &Row| {
-            Ok(Fact {
-                id: r.get("id"),
-                subject: self.store.reveal(r.get("subject_name"))?,
-                predicate: r.get("predicate"),
-                object: self.store.reveal(r.get("object_name"))?,
-            })
+            let [subject, object] = self.ends(r)?;
+            Ok(Fact { id: r.get("id"), subject, predicate: r.get("predicate"), object })
         };
         rows.iter().map(fact).collect()
     }
@@ -558,7 +718,11 @@ impl<'a> Graph<'a> {
         }
         let mut conn = self.store.conn().await?;
         let tx = conn.transaction().await?;
+        let mut ledger = self.store.ledger(&tx).await?;
         self.lock(&tx).await?;
+        let args: [&(dyn ToSql + Sync); 2] = [&self.palace(), &id];
+        let which = "id = $2 AND valid_to IS NULL";
+        let mut changed = self.release(&tx, &mut ledger, which, &args).await?;
         let sql = "UPDATE rustypalace.triples SET valid_to = $3
                    WHERE palace = $1 AND id = $2 AND valid_to IS NULL
                    RETURNING subject, valid_from";
@@ -577,8 +741,16 @@ impl<'a> Graph<'a> {
                        DO UPDATE SET valid_to = NULL RETURNING id";
         let args: [&(dyn tokio_postgres::types::ToSql + Sync); 6] =
             [&self.palace(), &id, &new, &predicate, &object, &at];
-        let id = tx.query_one(sql, &args).await?.get(0);
-        tx.commit().await?;
+        let known = "SELECT id FROM rustypalace.triples WHERE palace = $1 AND subject = $2
+                         AND predicate = $3 AND object = $4 AND valid_to IS NULL";
+        let known = tx.query_opt(known, &[&self.palace(), &subject, &predicate, &object]).await?;
+        let id: String = tx.query_one(sql, &args).await?.get(0);
+        // A fact that said this already did not change.
+        if known.is_none() {
+            changed.push(id.clone());
+        }
+        self.sign(&tx, &mut ledger, &changed).await?;
+        self.commit(tx, ledger).await?;
         Ok(Some(id))
     }
 
