@@ -311,6 +311,21 @@ fn build(
     now: Option<&PathBuf>,
     fresh: &Path,
 ) -> Result<()> {
+    // The library only marks a vector as deleted, and never uses its place again. So the places of
+    // deleted drawers go to new ones: those of now, and then those of earlier.
+    let mut free: Vec<u32> = Vec::new();
+    for (id, _) in fates.iter().filter(|(_, fate)| fate.dropped && fate.vector.is_none()) {
+        notes.id_to_seq_id.remove(id);
+        if let Some(label) = notes.id_to_label.remove(id) {
+            notes.label_to_id.remove(&label);
+            free.push(label);
+        }
+    }
+    let new = |(id, fate): &(&String, &Fate)| {
+        fate.vector.is_some() && !notes.id_to_label.contains_key(*id)
+    };
+    let wanted = fates.iter().filter(new).count().saturating_sub(free.len());
+    let mut more = 0;
     let mut index = match now {
         Some(now) => {
             for file in std::fs::read_dir(now)? {
@@ -319,6 +334,7 @@ fn build(
                     std::fs::copy(file.path(), fresh.join(file.file_name()))?;
                 }
             }
+            free.extend(index::revive(fresh, dimension, wanted, &notes.label_to_id, &free)?);
             HnswIndex::load(HnswIndexLoadConfig {
                 distance_function: options.distance(),
                 dimensionality: dimension as i32,
@@ -328,27 +344,29 @@ fn build(
         }
         None => options.empty(dimension, fates.len(), fresh)?,
     };
-    for (id, _) in fates.iter().filter(|(_, fate)| fate.dropped) {
-        notes.id_to_seq_id.remove(id);
-        if let Some(label) = notes.id_to_label.remove(id) {
-            notes.label_to_id.remove(&label);
-            index.delete(label as usize)?;
-        }
-    }
+    // In a damaged index, some that the list has may not be in the files.
+    let listed = notes.id_to_label.len() + free.len();
+    more += listed.saturating_sub(index.len());
     let mut writes: Vec<(i64, u32)> = Vec::new();
     let mut order: Vec<(&String, &Fate)> = fates.iter().collect();
     order.sort_by_key(|(_, fate)| fate.last);
     for (id, fate) in order {
         let Some(vector) = fate.vector else { continue };
         let label = *notes.id_to_label.entry(id.clone()).or_insert_with(|| {
-            notes.total_elements_added += 1;
-            notes.total_elements_added
+            free.pop().unwrap_or_else(|| {
+                more += 1;
+                notes.total_elements_added += 1;
+                notes.total_elements_added
+            })
         });
         notes.label_to_id.insert(label, id.clone());
         notes.id_to_seq_id.insert(id.clone(), fate.last as u64);
         writes.push((vector, label));
     }
-    let needed = index.len_with_deleted() + writes.len();
+    for label in free {
+        index.delete(label as usize)?;
+    }
+    let needed = index.len_with_deleted() + more;
     if needed > index.capacity() {
         index.resize(needed.next_power_of_two())?;
     }
@@ -387,6 +405,7 @@ fn add(index: &HnswIndex, vectors: &[(usize, Vec<f32>)]) -> Result<()> {
 fn save(index: HnswIndex, dimension: usize, notes: &mut Notes, fresh: &Path) -> Result<()> {
     index.save()?;
     drop(index);
+    index::trim(fresh, dimension)?;
     notes.dimensionality = Some(dimension as i32);
     // Chroma does without these numbers, but not with one that is too high.
     notes.id_to_seq_id.retain(|_, number| *number <= HIGHEST as u64);

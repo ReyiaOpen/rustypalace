@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
@@ -764,6 +764,59 @@ pub fn holds_files(folder: &Path) -> bool {
 /// Fails when the files of an index cannot be used. Returns whether there are any.
 pub fn check(db: &Connection, parts: &Parts, folder: &Path) -> Result<bool> {
     Ok(open(db, parts, folder)?.is_some())
+}
+
+/// Cuts off the empty room at the end of the files that hnswlib has just written, which can be half
+/// of them. Chroma does not write it either.
+pub fn trim(folder: &Path, dimension: usize) -> Result<()> {
+    let open = |name: &str| File::options().write(true).open(folder.join(name));
+    let (data, lengths) = (open(DATA)?, open(LENGTHS)?);
+    let shape = Shape::read(folder, dimension, data.metadata()?.len())?;
+    data.set_len((shape.count * shape.size) as u64)?;
+    if lengths.metadata()?.len() > shape.count as u64 * 4 {
+        lengths.set_len(shape.count as u64 * 4)?;
+    }
+    Ok(())
+}
+
+/// Takes the mark off up to `wanted` deleted vectors, so that others can be written over them.
+/// Returns their labels. `names` are the labels in use, and `free` those that are free already.
+/// The files must be a copy that nobody has opened.
+pub fn revive(
+    folder: &Path,
+    dimension: usize,
+    wanted: usize,
+    names: &HashMap<u32, String>,
+    free: &[u32],
+) -> Result<Vec<u32>> {
+    let path = folder.join(DATA);
+    let mut data = File::options().read(true).write(true).open(&path)?;
+    let shape = Shape::read(folder, dimension, data.metadata()?.len())?;
+    let wanted = wanted.min(shape.count.saturating_sub(names.len() + free.len()));
+    let part = ((1 << 20) / shape.size).max(1);
+    let (mut bytes, mut labels) = (vec![0; part * shape.size], Vec::new());
+    for start in (0..shape.count).step_by(part) {
+        if labels.len() >= wanted {
+            break;
+        }
+        let at = (start * shape.size) as u64;
+        let bytes = &mut bytes[..part.min(shape.count - start) * shape.size];
+        read_at(&data, bytes, at)?;
+        let before = labels.len();
+        for element in bytes.chunks_exact_mut(shape.size) {
+            let label = &element[shape.label_at..shape.label_at + 8];
+            let label = u64::from_le_bytes(label.try_into().unwrap()) as u32;
+            if labels.len() < wanted && element[2] & 1 == 1 && !names.contains_key(&label) {
+                element[2] &= !1;
+                labels.push(label);
+            }
+        }
+        if labels.len() > before {
+            data.seek(SeekFrom::Start(at))?;
+            data.write_all(bytes)?;
+        }
+    }
+    Ok(labels)
 }
 
 /// The vectors of a damaged index that can still be read.
