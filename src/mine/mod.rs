@@ -160,7 +160,7 @@ impl Shared {
         let content = transcript::conversations(path, &file.text, &mut reading)?.join("\n\n");
         let mode = if self.general { "general" } else { "exchange" };
         let mut chunks: Vec<convo::Chunk> = if self.general {
-            let found = general::extract(&content, self.size).into_iter();
+            let found = general::extract(&content, self.size, reading.marked).into_iter();
             found.map(|(text, kind)| convo::Chunk::new(text, kind)).collect()
         } else {
             let found = convo::chunks(&content, self.size, self.min.unwrap_or(30)).into_iter();

@@ -40,6 +40,8 @@ pub struct Reading {
     /// Where each exchange starts, counted in characters that are not white space, and the
     /// latest time inside it. Empty when the format has no times.
     pub times: Vec<(usize, Option<String>)>,
+    /// Whether this program wrote the `>` in front of user turns, and so no other line has one.
+    pub marked: bool,
     /// Rewrites user turns. Off by default, because the palace keeps text as written.
     pub correct: Option<Arc<Speller>>,
 }
@@ -425,6 +427,13 @@ pub fn ink(text: &str) -> usize {
     text.chars().filter(|c| !c.is_whitespace()).count()
 }
 
+/// Puts a backslash before each `>` that starts a line. Only the start of a user turn may look like
+/// one: text that somebody quotes would otherwise be filed as the user's own words.
+fn escape(text: &str) -> String {
+    static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(\s*)>").unwrap());
+    QUOTE.replace_all(text, r"$1\>").into_owned()
+}
+
 fn render(turns: Vec<Turn>, r: &mut Reading) -> Option<String> {
     if turns.len() < 2 {
         return None;
@@ -439,14 +448,17 @@ fn render(turns: Vec<Turn>, r: &mut Reading) -> Option<String> {
         }
         answered = turn.role == Assistant;
         let mut text = turn.text;
-        if turn.role == User {
-            if let Some(speller) = r.correct.clone() {
-                let corrected = speller.correct(&text);
-                if corrected != text {
-                    r.note("spellcheck_user");
-                    text = corrected;
-                }
+        if turn.role == User
+            && let Some(speller) = r.correct.clone()
+        {
+            let corrected = speller.correct(&text);
+            if corrected != text {
+                r.note("spellcheck_user");
+                text = corrected;
             }
+        }
+        text = escape(&text);
+        if turn.role == User {
             text = format!("> {text}");
         }
         if turn.role == User || times.is_empty() {
@@ -458,6 +470,7 @@ fn render(turns: Vec<Turn>, r: &mut Reading) -> Option<String> {
         lines.push(text);
     }
     lines.push(String::new());
+    r.marked = true;
     if times.iter().any(|(_, t)| t.is_some()) {
         r.times = times;
     }
@@ -813,6 +826,7 @@ fn continue_dev(data: &Value, r: &mut Reading) -> Option<String> {
 /// A Slack channel has no user and assistant, so speakers take turns in those roles, and each
 /// message names who wrote it.
 fn slack(data: &Value, r: &mut Reading) -> Option<String> {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|\s)\[").unwrap());
     let (mut turns, mut roles) = (Vec::new(), HashMap::new());
     let mut last = Assistant;
     for item in data.as_array()?.iter().filter(|i| i["type"] == "message") {
@@ -829,7 +843,8 @@ fn slack(data: &Value, r: &mut Reading) -> Option<String> {
         if some(&item["files"]) || some(&item["attachments"]) {
             r.note("conversations.content_block_drop");
         }
-        let text = text_of(item, "text").trim();
+        // Nor may anything inside a message.
+        let text = NAME.replace_all(text_of(item, "text").trim(), r"$1\[");
         if text.is_empty() {
             continue;
         }

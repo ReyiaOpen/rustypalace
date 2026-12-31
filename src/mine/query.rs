@@ -138,6 +138,11 @@ impl Reader {
             let part = filled(&row, column);
             id.push(part.with_context(|| format!("a row has nothing in its id column {column}"))?);
         }
+        // The parts are told apart by `/`, so one inside a part is written in another way.
+        // Otherwise the rows ("a/b", "c") and ("a", "b/c") would be one.
+        if id.len() > 1 {
+            id = id.iter().map(|part| part.replace('%', "%25").replace('/', "%2F")).collect();
+        }
         let id = id.join("/");
         for field in &self.decrypt {
             if let Some(value) = filled(&row, &field.column) {

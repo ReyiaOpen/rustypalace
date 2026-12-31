@@ -1,7 +1,7 @@
 //! Reads the text of PDF, Word, PowerPoint, Excel, RTF and EPUB files, as Markdown where the
 //! file says what is a heading, a list or a table. The files themselves are never changed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -18,6 +18,17 @@ use crate::ocr::{Pages, Reader};
 const EXTENSIONS: &[&str] = &["pdf", "docx", "pptx", "xlsx", "rtf", "epub"];
 /// The most text to unpack from one part of a file. Small archives can unpack to anything.
 const MAX_PART: u64 = 200 << 20;
+/// The most text to unpack from all parts of a file, which may name one part many times.
+const MAX_PARTS: u64 = 1 << 30;
+/// How deep the elements of a document may be nested. The code below calls itself for each level,
+/// and a full stack ends the whole program. Real documents stay below 100.
+const MAX_DEPTH: usize = 256;
+/// Tags that an EPUB page may leave open. Reading it takes longer the more there are.
+const MAX_OPEN: usize = 10_000;
+/// The deepest level of a list that Word itself can make. They count from 0.
+const MAX_LEVEL: usize = 8;
+/// The most cells in the table made from a sheet, empty ones included.
+const MAX_CELLS: usize = 4_000_000;
 
 pub fn is_document(path: &Path) -> bool {
     let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -176,20 +187,26 @@ fn pdf(raw: &[u8], reader: GetReader) -> Result<Pdf> {
 
 // ---------------------------------------------------------------- zipped XML
 
-struct Package<'a>(zip::ZipArchive<Cursor<&'a [u8]>>);
+struct Package<'a> {
+    archive: zip::ZipArchive<Cursor<&'a [u8]>>,
+    /// How much more may be unpacked.
+    left: u64,
+}
 
 impl<'a> Package<'a> {
     fn open(raw: &'a [u8]) -> Result<Self> {
         // Word and PowerPoint files with a password are not zip archives.
         ensure!(!raw.starts_with(b"\xd0\xcf\x11\xe0"), "it is encrypted, or in an older format");
-        Ok(Self(zip::ZipArchive::new(Cursor::new(raw))?))
+        Ok(Self { archive: zip::ZipArchive::new(Cursor::new(raw))?, left: MAX_PARTS })
     }
 
     fn text(&mut self, name: &str) -> Result<String> {
-        let part = self.0.by_name(name).with_context(|| format!("{name} is missing"))?;
+        let part = self.archive.by_name(name).with_context(|| format!("{name} is missing"))?;
         let mut raw = Vec::new();
         part.take(MAX_PART + 1).read_to_end(&mut raw)?;
-        ensure!(raw.len() as u64 <= MAX_PART, "{name} is too large");
+        let size = raw.len() as u64;
+        ensure!(size <= MAX_PART, "{name} is too large");
+        self.left = self.left.checked_sub(size).context("it unpacks to too much text")?;
         Ok(source::decode(&raw).0)
     }
 
@@ -233,7 +250,38 @@ fn join(folder: &str, target: &str) -> String {
 fn parse(text: &str) -> Result<Document<'_>> {
     // EPUB pages often name a DTD. It is not read, and entities cannot refer to other files.
     let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    Ok(Document::parse_with_options(text, options)?)
+    let doc = Document::parse_with_options(text, options)?;
+    ensure!(depth(&doc) <= MAX_DEPTH, "its elements are nested too deeply");
+    Ok(doc)
+}
+
+/// How many elements are inside each other at most, found without recursion.
+fn depth(doc: &Document<'_>) -> usize {
+    let mut depths: HashMap<roxmltree::NodeId, usize> = HashMap::new();
+    // Parents come before their children.
+    for node in doc.descendants().filter(Node::is_element) {
+        let above = node.parent().and_then(|p| depths.get(&p.id())).copied().unwrap_or(0);
+        depths.insert(node.id(), above + 1);
+    }
+    depths.into_values().max().unwrap_or(0)
+}
+
+/// How many tags of a page are open at once at most, whether or not they are ever closed.
+fn open_tags(html: &str) -> usize {
+    static TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<(/?)([a-zA-Z][^\s/>]*)[^<>]*?(/?)>").unwrap());
+    const EMPTY: &[&str] =
+        &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "wbr"];
+    let (mut now, mut most) = (0usize, 0);
+    for tag in TAG.captures_iter(html) {
+        if &tag[1] == "/" {
+            now = now.saturating_sub(1);
+        } else if tag[3].is_empty() && !EMPTY.contains(&tag[2].to_ascii_lowercase().as_str()) {
+            now += 1;
+            most = most.max(now);
+        }
+    }
+    most
 }
 
 trait Local<'a, 'i> {
@@ -293,6 +341,7 @@ struct Word {
 fn numbering(properties: Option<Node<'_, '_>>) -> Option<(String, usize)> {
     let list = properties?.child("numPr")?;
     let level = list.child("ilvl").and_then(|n| n.attr("val")?.parse().ok()).unwrap_or(0);
+    let level = level.min(MAX_LEVEL);
     Some((list.child("numId")?.attr("val")?.to_owned(), level))
 }
 
@@ -703,7 +752,26 @@ fn xlsx(raw: &[u8]) -> Result<String> {
     // Opening it as a package first gives a clear message for a file with a password.
     Package::open(raw)?;
     let mut book: calamine::Xlsx<_> = calamine::open_workbook_from_rs(Cursor::new(raw))?;
-    let cell = |d: &Data| match d {
+    let mut out = Vec::new();
+    for name in book.sheet_names() {
+        let rows = match book.worksheet_cells_reader(&name) {
+            Ok(cells) => sheet(cells).with_context(|| format!("the sheet {name}"))?,
+            Err(_) => continue,
+        };
+        if !rows.is_empty() {
+            out.push(format!("## {name}\n{}", table(&rows)));
+        }
+    }
+    Ok(out.join("\n\n"))
+}
+
+/// The rows of a sheet that hold something. They are as wide as all of its used columns. Only
+/// cells that exist take memory until it is known how large the table gets, because two cells
+/// far apart are enough to claim billions between them.
+fn sheet<R: Read + std::io::Seek>(
+    mut cells: calamine::XlsxCellReader<'_, R>,
+) -> Result<Vec<Vec<String>>> {
+    let show = |d: &Data| match d {
         Data::Empty | Data::Error(_) => String::new(),
         Data::DateTime(at) if at.is_datetime() => match at.as_datetime() {
             Some(t) if t.time() == chrono::NaiveTime::MIN => t.date().to_string(),
@@ -712,19 +780,40 @@ fn xlsx(raw: &[u8]) -> Result<String> {
         },
         other => other.to_string(),
     };
-    let mut out = Vec::new();
-    for name in book.sheet_names() {
-        let Ok(range) = book.worksheet_range(&name) else { continue };
-        let rows: Vec<Vec<String>> = range
-            .rows()
-            .map(|r| r.iter().map(cell).collect())
-            .filter(|r: &Vec<String>| r.iter().any(|c| !c.trim().is_empty()))
-            .collect();
-        if !rows.is_empty() {
-            out.push(format!("## {name}\n{}", table(&rows)));
+    let mut rows: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
+    let (mut first, mut last) = (u32::MAX, 0);
+    loop {
+        let cell = match cells.next_cell() {
+            Ok(Some(cell)) => cell,
+            Ok(None) => break,
+            // A damaged sheet does not keep the others from being read.
+            Err(_) => return Ok(vec![]),
+        };
+        let (row, column) = cell.get_position();
+        let value = Data::from(cell.get_value().clone());
+        if value == Data::Empty {
+            continue;
+        }
+        (first, last) = (first.min(column), last.max(column));
+        let text = show(&value);
+        if !text.is_empty() {
+            rows.entry(row).or_default().push((column, text));
         }
     }
-    Ok(out.join("\n\n"))
+    rows.retain(|_, cells| cells.iter().any(|(_, text)| !text.trim().is_empty()));
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
+    let width = (last - first) as usize + 1;
+    ensure!(rows.len().saturating_mul(width) <= MAX_CELLS, "it has too many cells");
+    let fill = |cells: Vec<(u32, String)>| {
+        let mut row = vec![String::new(); width];
+        for (column, text) in cells {
+            row[(column - first) as usize] = text;
+        }
+        row
+    };
+    Ok(rows.into_values().map(fill).collect())
 }
 
 // ---------------------------------------------------------------- EPUB
@@ -766,12 +855,14 @@ fn epub(raw: &[u8]) -> Result<String> {
             ul_bullet_spacing: 1,
             ol_number_spacing: 1,
             pad_table_cells: false,
+            nesting_depth_limit: htmd::options::NestingDepthLimit::Error(MAX_DEPTH),
             ..Default::default()
         })
         .build();
     for page in doc.descendants().filter(|n| n.has_tag_name_local("itemref")) {
         let Some(href) = page.attr("idref").and_then(|id| items.get(id)) else { continue };
         let html = package.text(&join(folder, &unescape(href)))?;
+        ensure!(open_tags(&html) <= MAX_OPEN, "a page has too many open tags");
         // Marks that keep Markdown from reading a character as its own would only hinder search.
         out.push(ESCAPE.replace_all(converter.convert(&html)?.trim(), "$1").into_owned());
     }
@@ -983,6 +1074,102 @@ mod tests {
         assert!(off.text.is_empty() && off.unread.is_none());
         assert!(garbled("\u{fffd}\u{e001}a \u{fffd}\u{f8ff}") && !garbled("Søren (ø)\n2026"));
         assert!(!garbled(""));
+    }
+
+    fn zipped(parts: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, text) in parts {
+            archive.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            archive.write_all(text.as_bytes()).unwrap();
+        }
+        archive.finish().unwrap().into_inner()
+    }
+
+    fn word(body: &str) -> Vec<u8> {
+        let xml = format!(r#"<w:document xmlns:w="w"><w:body>{body}</w:body></w:document>"#);
+        zipped(&[("word/document.xml", &xml)])
+    }
+
+    #[test]
+    fn deep_nesting_is_refused_and_does_not_end_the_program() {
+        let nest = |tag: &str, n: usize, inner: &str| {
+            format!("{}{inner}{}", format!("<{tag}>").repeat(n), format!("</{tag}>").repeat(n))
+        };
+        let text = "<w:p><w:r><w:t>hello</w:t></w:r></w:p>";
+        assert_eq!(docx(&word(&nest("w:sdt", 100, text))).unwrap(), "hello");
+        let error = docx(&word(&nest("w:sdt", 50_000, text))).unwrap_err();
+        assert!(error.to_string().contains("nested too deeply"), "{error}");
+
+        let slide = nest("p:grpSp", 50_000, "");
+        let slide =
+            format!(r#"<p:sld xmlns:p="p"><p:cSld><p:spTree>{slide}</p:spTree></p:cSld></p:sld>"#);
+        let parts = [
+            ("ppt/presentation.xml", r#"<p xmlns:r="r"><sldId id="1" r:id="a"/></p>"#),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<R><Relationship Id="a" Type="x/slide" Target="s.xml"/></R>"#,
+            ),
+            ("ppt/s.xml", &slide),
+        ];
+        assert!(pptx(&zipped(&parts)).unwrap_err().to_string().contains("nested too deeply"));
+
+        let book = |page: &str| {
+            epub(&zipped(&[
+                ("META-INF/container.xml", r#"<c><rootfile full-path="b.opf"/></c>"#),
+                ("b.opf", r#"<p><item id="a" href="a.html"/><itemref idref="a"/></p>"#),
+                ("a.html", page),
+            ]))
+        };
+        assert_eq!(book(&nest("div", 100, "hello")).unwrap(), "hello");
+        assert!(book(&nest("div", 5_000, "hello")).is_err());
+        assert!(book(&"<div>".repeat(200_000)).is_err());
+        assert_eq!(open_tags("<p>a<br><img src='x'><i/><b>c</b></p><p>"), 2);
+    }
+
+    #[test]
+    fn numbers_in_a_document_do_not_claim_memory() {
+        let item = |level: &str| {
+            let list =
+                format!(r#"<w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="1"/></w:numPr>"#);
+            let item = format!("<w:p><w:pPr>{list}</w:pPr><w:r><w:t>x</w:t></w:r></w:p>");
+            docx(&word(&item)).unwrap()
+        };
+        assert_eq!(item("1"), "   * x");
+        assert_eq!(item("1000000000000"), format!("{}* x", "   ".repeat(8)));
+
+        let book = |rows: &str| {
+            let sheet =
+                format!(r#"<worksheet xmlns="{MAIN}"><sheetData>{rows}</sheetData></worksheet>"#);
+            const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+            const RELATED: &str =
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+            const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+            let link = |kind: &str, to: &str| {
+                format!(
+                    r#"<Relationships xmlns="{PACKAGE}"><Relationship Id="a" Type="{RELATED}/{kind}" Target="{to}"/></Relationships>"#
+                )
+            };
+            let main = format!(
+                r#"<workbook xmlns="{MAIN}" xmlns:r="{RELATED}"><sheets><sheet name="S" sheetId="1" r:id="a"/></sheets></workbook>"#
+            );
+            xlsx(&zipped(&[
+                ("_rels/.rels", &link("officeDocument", "xl/workbook.xml")),
+                ("xl/workbook.xml", &main),
+                ("xl/_rels/workbook.xml.rels", &link("worksheet", "s.xml")),
+                ("xl/s.xml", &sheet),
+            ]))
+        };
+        let row = |n: usize, cells: &[&str]| {
+            let cells = cells.iter().map(|c| format!(r#"<c r="{c}{n}"><v>{n}</v></c>"#));
+            format!(r#"<row r="{n}">{}</row>"#, cells.collect::<String>())
+        };
+        let small = book(&(row(2, &["B", "D"]) + &row(5, &["C"]))).unwrap();
+        assert_eq!(small, "## S\n| 2 |  | 2 |\n| --- | --- | --- |\n|  | 5 |  |");
+        // Two cells in the far corners are a small table.
+        assert!(book(&(row(1, &["A"]) + &row(1_048_576, &["XFD"]))).is_ok());
+        let wide = row(1, &["A", "XFD"]) + &(2..2000).map(|n| row(n, &["A"])).collect::<String>();
+        assert!(format!("{:#}", book(&wide).unwrap_err()).contains("too many cells"));
     }
 
     #[test]

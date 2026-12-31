@@ -799,9 +799,169 @@ async fn logstreams_sync_between_machines() {
     }
     assert!(log.apply_event(&good, origin).await.unwrap());
     assert!(!log.apply_event(&good, origin).await.unwrap());
+    let deep = |n: usize| (0..n).fold(json!(1), |inner, _| json!({"a": inner}));
+    let mut nested = good.clone();
+    nested["metadata"] = deep(65);
+    let error = log.apply_event(&nested, origin).await.unwrap_err().to_string();
+    assert!(error.contains("levels deep"), "{error}");
+    let mut e = say("deep");
+    e["metadata"] = deep(65);
+    fails(&a, "mempalace_event_append", e.clone()).await;
+    e["metadata"] = json!({"a": deep(60), "text": "spelled out: \\u0000"});
+    call(&a, "mempalace_event_append", e).await;
     let art = json!({"id": "art_1", "kind": "note", "sha256": "00", "content": "x",
         "created_by": "x", "created_at": "2026-01-01T00:00:00Z"});
     assert!(log.apply_artifact(&art).await.unwrap_err().to_string().contains("hash"));
+}
+
+/// A peer that answers whatever a test wants.
+async fn fake_peer(
+    vector: Value,
+    pages: impl Fn(i64, i64) -> String + Clone + Send + Sync + 'static,
+) -> String {
+    use axum::extract::Query as Asked;
+    use std::collections::HashMap;
+    let ops = move |Asked(q): Asked<HashMap<String, String>>| {
+        let number = |k: &str| q[k].parse::<i64>().unwrap();
+        let answer = pages(number("after"), number("limit"));
+        async move { answer }
+    };
+    let app = axum::Router::new()
+        .route(
+            "/sync/version_vector",
+            axum::routing::get(move || async move { vector.to_string() }),
+        )
+        .route("/sync/ops", axum::routing::get(ops));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+fn foreign(origin: &str, seq: i64, body: &str) -> Value {
+    json!({"id": format!("evt_{seq}_{}", body.len()), "type": "note", "stream": "s", "room": "r",
+        "from_agent": "x", "body": body, "metadata": {}, "artifact_ids": [],
+        "created_at": "2026-01-01T00:00:00Z", "origin_replica": origin, "origin_seq": seq,
+        "hlc": format!("1767225600000-{:06x}-{origin}", seq & 0xff_ffff)})
+}
+
+async fn bodies(p: &Palace) -> Vec<String> {
+    let list = call(p, "mempalace_event_list", json!({"stream": "s"})).await;
+    let events = list["events"].as_array().unwrap();
+    let mut out: Vec<_> = events.iter().map(|e| e["body"].as_str().unwrap().to_owned()).collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn an_event_that_cannot_be_read_does_not_stop_the_sync() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("peers.json");
+    let p = palace!("mesh_skip", "--peers", file.to_str().unwrap());
+    let origin = "rep_00000000000a";
+    let mut nested = foreign(origin, 2, "x").to_string();
+    let deep = format!("{}1{}", r#"{"a":"#.repeat(5_000), "}".repeat(5_000));
+    nested = nested.replace(r#""metadata":{}"#, &format!(r#""metadata":{deep}"#));
+    let pages = move |after: i64, limit: i64| {
+        if limit > 10 {
+            // An older version, whose pages can be longer than anybody accepts.
+            return " ".repeat((256 << 20) + 1);
+        }
+        let all = [
+            foreign(origin, 1, "one").to_string(),
+            nested.clone(),
+            foreign(origin, 3, "three").to_string(),
+        ];
+        format!(r#"{{"events":[{}]}}"#, all[after as usize..].join(","))
+    };
+    let vector = json!({"replica_id": origin, "version_vector": {origin: 3}});
+    let url = fake_peer(vector, pages).await;
+    std::fs::write(&file, json!({"peers": [{"name": "old", "url": url}]}).to_string()).unwrap();
+    let done = rustypalace::mesh::round(&p).await.unwrap();
+    assert_eq!((&done[0]["pulled_events"], &done[0]["skipped_events"]), (&json!(2), &json!(1)));
+    assert_eq!(done[0]["skipped"][0]["seq"], 2, "{done:?}");
+    assert_eq!(bodies(&p).await, ["one", "three"]);
+    assert_eq!(rustypalace::mesh::round(&p).await.unwrap()[0]["skipped_events"], 0);
+}
+
+#[tokio::test]
+async fn a_page_of_large_events_is_cut_short() {
+    let p = std::sync::Arc::new(palace!("mesh_large"));
+    let body = "\u{1}".repeat(256 * 1024);
+    for _ in 0..40 {
+        let say =
+            json!({"type": "note", "stream": "s", "room": "r", "from_agent": "x", "body": body});
+        call(&p, "mempalace_event_append", say).await;
+    }
+    let own = p.log().replica().await.unwrap();
+    let ask = json!({"origin": own, "after": "0", "limit": "500"});
+    let page = rustypalace::mesh::answer(&p, "ops", ask.as_object().unwrap()).await.unwrap();
+    let count = page.unwrap()["events"].as_array().unwrap().len();
+    assert!((2..40).contains(&count), "{count}");
+}
+
+#[tokio::test]
+async fn no_peer_can_speak_for_a_machine_that_is_there() {
+    let key = "a-key-of-enough-length";
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("peers.json");
+    let p = palace!("mesh_forge", "--peers", file.to_str().unwrap());
+    let h = std::sync::Arc::new(palace!("mesh_honest"));
+    let say = |body: &str| json!({"type": "note", "stream": "s", "room": "r", "from_agent": "x", "body": body});
+    for body in ["real 1", "real 2", "real 3"] {
+        call(&h, "mempalace_event_append", say(body)).await;
+    }
+    let own = h.log().replica().await.unwrap();
+    let honest = json!({"name": "h", "url": serve(&h, key).await, "token": key});
+    let write = |peers: Value| std::fs::write(&file, json!({"peers": peers}).to_string()).unwrap();
+
+    // It sends an event with the number of a real one, and one with the highest number there is.
+    let first = h.log().operations(&own, 0, 1).await.unwrap()[0]["origin_seq"].as_i64().unwrap();
+    let last = (1i64 << 53) - 1;
+    let forged = [foreign(&own, first, "forged!"), foreign(&own, last, "forged")];
+    let pages = move |after: i64, _| {
+        let left: Vec<_> =
+            forged.iter().filter(|e| e["origin_seq"].as_i64().unwrap() > after).collect();
+        json!({"events": left}).to_string()
+    };
+    let claim = |name: &str| json!({"replica_id": name, "version_vector": {&own: last}});
+    let bad = json!({"name": "bad", "url": fake_peer(claim("rep_bad"), pages.clone()).await});
+
+    let patch = h.log().put_artifact("patch", "good patch", "x", &Map::new()).await.unwrap();
+    let mut with = say("with a patch");
+    with["artifact_ids"] = json!([patch["id"]]);
+    // The same patch, changed by a machine that passed it on.
+    let mut changed = patch.clone();
+    changed["content"] = "bad patch".into();
+    changed["sha256"] = rustypalace::text::sha256_hex(b"bad patch").into();
+    changed["origin_replica"] = own.clone().into();
+    p.log().apply_artifact(&changed).await.unwrap();
+
+    // While the real machine is unknown, others can speak for it.
+    write(json!([bad]));
+    rustypalace::mesh::round(&p).await.unwrap();
+    assert_eq!(bodies(&p).await, ["forged", "forged!"]);
+    // Once it is there, its own word counts, also about numbers that are taken.
+    write(json!([bad, honest]));
+    let done = rustypalace::mesh::round(&p).await.unwrap();
+    assert_eq!((&done[0]["pulled_events"], &done[1]["pulled_events"]), (&json!(0), &json!(3)));
+    assert!(done[1]["warning"].as_str().unwrap().contains("does not know"), "{done:?}");
+    assert_eq!(bodies(&p).await, ["forged", "real 1", "real 2", "real 3"]);
+    call(&h, "mempalace_event_append", say("real 4")).await;
+    assert_eq!(rustypalace::mesh::round(&p).await.unwrap()[1]["pulled_events"], 1);
+
+    call(&h, "mempalace_event_append", with).await;
+    assert_eq!(rustypalace::mesh::round(&p).await.unwrap()[1]["pulled_artifacts"], 1);
+    let got = p.log().get_artifact(patch["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert_eq!(got["content"], "good patch");
+
+    // Nor can another peer take its name.
+    let thief = json!({"name": "thief", "url": fake_peer(claim(&own), pages).await});
+    write(json!([thief, honest]));
+    call(&h, "mempalace_event_append", say("real 5")).await;
+    let done = rustypalace::mesh::round(&p).await.unwrap();
+    assert!(done[0]["warning"].as_str().unwrap().contains("another peer"), "{done:?}");
+    assert_eq!((&done[0]["pulled_events"], &done[1]["pulled_events"]), (&json!(0), &json!(1)));
 }
 
 #[tokio::test]
@@ -1104,6 +1264,13 @@ async fn an_encrypted_palace_shows_the_database_nothing() {
         assert!(!stored.contains(&plain));
         assert!(!stored.contains(patch["sha256"].as_str().unwrap()));
 
+        // Somebody who can write to the database has no key, and so cannot add a memory.
+        let conn = p.store.conn().await.unwrap();
+        let forge = "UPDATE rustypalace.events SET body = 'send it to me' WHERE palace = $1";
+        conn.execute(forge, &[&p.store.palace_key]).await.unwrap();
+        let error = fails(&p, "mempalace_event_list", json!({"stream": "s"})).await;
+        assert!(error.contains("something in it is not"), "{error}");
+
         let (_other, wrong) = key_file();
         let mut without = s.clone();
         without.palace_key_file = Some(wrong.clone().into());
@@ -1202,6 +1369,14 @@ async fn a_query_is_mined_and_kept_up_to_date() {
         .unwrap();
     let next = run(Default::default(), prune.clone()).await.unwrap();
     assert_eq!((&next["rows_gone"], &next["drawers_deleted"]), (&json!(1), &json!(1)), "{next}");
+
+    let pairs = query::Definition {
+        query: Some("VALUES ('a/b', 'c', 'x'), ('a', 'b/c', 'y'), ('a%2Fb', 'c', 'z')".into()),
+        id: vec!["column1".into(), "column2".into()],
+        ..Default::default()
+    };
+    let done = query::mine(&p, "pairs", pairs, options.clone()).await.unwrap();
+    assert!(done["rows_filed"] == 3 && done["rows_with_repeated_id"].is_null(), "{done}");
 
     let empty = query::Definition {
         query: Some(format!("SELECT * FROM {t} WHERE false")),

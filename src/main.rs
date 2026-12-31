@@ -735,7 +735,7 @@ async fn start() -> Result<()> {
             let done = match peer {
                 Some(url) => {
                     let peer = mesh::Peer { name: url.clone(), url, token, token_file: None };
-                    vec![mesh::pull(&palace, &peer).await?]
+                    vec![mesh::pull_once(&palace, &peer).await?]
                 }
                 None => mesh::round(&palace).await?,
             };
