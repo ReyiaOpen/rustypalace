@@ -1,6 +1,6 @@
 //! The knowledge graph of a palace in files, in MemPalace's own database.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -13,7 +13,7 @@ use crate::import::sqlite;
 use crate::kg::{Fact, Provenance, check_order};
 use crate::text::{entity_id, now_iso, temporal_start, triple_id};
 
-const FILE: &str = "knowledge_graph.sqlite3";
+pub const FILE: &str = "knowledge_graph.sqlite3";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS entities (
@@ -68,13 +68,18 @@ fn holds(path: &Path) -> bool {
 }
 
 impl Local {
-    /// Opens the facts. `None` when there are none yet and `create` is off.
-    pub fn facts(&self, create: bool) -> Result<Option<Facts>> {
+    /// The file with the facts of this palace.
+    pub fn facts_file(&self) -> PathBuf {
         let own = self.folder.join(FILE);
         // Older versions of MemPalace kept the facts of the usual palace beside its folder.
         let older = self.state.join(FILE);
         let usual = self.folder == self.state.join("palace");
-        let path = if usual && holds(&older) && !holds(&own) { older } else { own };
+        if usual && holds(&older) && !holds(&own) { older } else { own }
+    }
+
+    /// Opens the facts. `None` when there are none yet and `create` is off.
+    pub fn facts(&self, create: bool) -> Result<Option<Facts>> {
+        let path = self.facts_file();
         if !create && !sqlite::is_database(&path) {
             return Ok(None);
         }

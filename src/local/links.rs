@@ -2,7 +2,7 @@
 //! palaces with the same parent folder share them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -33,7 +33,7 @@ fn used(record: &mut Map<String, Value>, at: &str) {
 }
 
 impl Local {
-    fn beside(&self, name: &str) -> PathBuf {
+    pub(super) fn beside(&self, name: &str) -> PathBuf {
         self.folder.with_file_name(name)
     }
 
@@ -98,25 +98,49 @@ impl Local {
     }
 
     fn old_hallways(&self) -> Result<Vec<Value>> {
-        let path = self.beside("hallways.json");
-        let Ok(bytes) = std::fs::read(&path) else { return Ok(vec![]) };
-        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let mut all: Value = serde_json::from_slice(bytes)
-            .with_context(|| format!("{} is damaged", path.display()))?;
-        let list = if all["hallways"].is_array() { all["hallways"].take() } else { all };
-        let Value::Array(list) = list else { bail!("{} is damaged", path.display()) };
-        Ok(list.into_iter().filter(Value::is_object).collect())
+        read_old(&self.beside("hallways.json"))
+    }
+}
+
+/// The hallways that an older version of MemPalace kept in one file.
+fn read_old(path: &Path) -> Result<Vec<Value>> {
+    let Ok(bytes) = std::fs::read(path) else { return Ok(vec![]) };
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let mut all: Value =
+        serde_json::from_slice(bytes).with_context(|| format!("{} is damaged", path.display()))?;
+    let list = if all["hallways"].is_array() { all["hallways"].take() } else { all };
+    let Value::Array(list) = list else { bail!("{} is damaged", path.display()) };
+    Ok(list.into_iter().filter(Value::is_object).collect())
+}
+
+fn read_records(path: &Path) -> Result<Vec<Value>> {
+    let db = crate::import::sqlite::open(path)?;
+    let mut find = db.prepare("SELECT record FROM hallways")?;
+    let texts = find.query_map([], |r| r.get::<_, String>(0))?;
+    let read = |text: rusqlite::Result<String>| anyhow::Ok(serde_json::from_str(&text?)?);
+    texts.map(read).collect()
+}
+
+impl Local {
+    /// Adds the hallways of a backup, from the file of this version of MemPalace or of an older one.
+    pub(super) fn add_hallways(&self, new: &Path, old: &Path) -> Result<()> {
+        let records = if new.is_file() { read_records(new)? } else { read_old(old)? };
+        if records.is_empty() {
+            return Ok(());
+        }
+        let _lock = FileLock::wait(&self.beside("hallways.json"), &self.state)?;
+        let mut db = self.hallways()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        records.iter().try_for_each(|record| put(&tx, record))?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The hallways of a wing or of all wings, the strongest first.
     pub fn list_hallways(&self, wing: Option<&str>) -> Result<Vec<Value>> {
         let path = self.beside("hallways.sqlite3");
         let mut out: Vec<Value> = if crate::import::sqlite::is_database(&path) {
-            let db = crate::import::sqlite::open(&path)?;
-            let mut find = db.prepare("SELECT record FROM hallways")?;
-            let texts = find.query_map([], |r| r.get::<_, String>(0))?;
-            let read = |text: rusqlite::Result<String>| anyhow::Ok(serde_json::from_str(&text?)?);
-            texts.map(read).collect::<Result<_>>()?
+            read_records(&path)?
         } else {
             self.old_hallways()?
         };

@@ -86,13 +86,13 @@ local model. Mining two changed files into this palace took just over 2 s.
 ## Limits
 
 - Chroma's files must have the format of Chroma 1.5, which MemPalace uses now. A palace that an older
-  version wrote is refused; open it once with a current MemPalace, or import it.
+  version wrote is refused. [Copy it into a new one](upkeep.md#damage-in-chroma), which takes seconds.
 - To change the model or to encrypt the contents, import the palace into PostgreSQL.
 - The `pg` commands and the options `--layout`, `--rls`, `--lexical` and `--pg-ca-file` do not apply.
 - Do not put the folder on a network drive or in a synced folder. Chroma's database, like any in
   SQLite, needs file locks that work.
-- Before the first use, copy the folder while nothing writes to it, as with any tool that is new to
-  your data.
+- Make a [backup](upkeep.md) before the first use, as with any tool that is new to your data:
+  `rustypalace backup`. `rustypalace check` tells whether the palace is in order.
 
 This was tested with MemPalace 3.13 and Chroma 1.5.9 on Linux: both programs mined, edited, deleted and
 searched in one palace, in turn and at the same moment, and Chroma's own reader then found every drawer

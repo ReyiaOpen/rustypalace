@@ -9,6 +9,7 @@ description = "A Rust port of the MemPalace memory system, built on PostgreSQL, 
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+bytes = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 deadpool-postgres = "0.15"
@@ -79,7 +80,7 @@ pgp = { version = "0.23.1", default-features = false }
 aws-lc-rs = "1.20.0"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "tracing", "load-dynamic", "cuda", "api-20"] }
 prost = "0.14"
-rusqlite = { version = "0.44", features = ["bundled", "functions"] }
+rusqlite = { version = "0.44", features = ["backup", "bundled", "functions"] }
 # Chroma's own vector index, at the commit that also saves changed vectors.
 hnswlib = { git = "https://github.com/chroma-core/hnswlib.git", rev = "3748ae95c922c6065f38f7048cc9a8c06f969203" }
 serde-pickle = "1.2"

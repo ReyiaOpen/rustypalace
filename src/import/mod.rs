@@ -1,5 +1,5 @@
-//! Moves a palace of Python MemPalace into PostgreSQL, whatever it is stored in. Nothing is mined
-//! again: drawers keep their ids, metadata and times, and their vectors when the model is the same.
+//! Moves a palace of Python MemPalace into PostgreSQL, whatever it is stored in, or into a new one
+//! in Chroma. Nothing is mined again: drawers keep their ids, metadata and times, and their vectors when the model is the same.
 //! The old palace is only read.
 
 mod files;
@@ -444,6 +444,11 @@ impl Palace {
                 source.folder.display()
             );
         }
+        ensure!(
+            self.store.chroma.is_none()
+                || source.folder != Path::new(&self.store.settings.palace_path()),
+            "a palace in Chroma is used as it is. To copy it, name another folder with --palace"
+        );
         let _lock = match dry_run {
             true => None,
             false => Some(self.store.mining_lock().await?.ok_or(Busy)?),
