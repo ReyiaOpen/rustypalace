@@ -1,7 +1,10 @@
 //! Palaces in the files of Python MemPalace: drawers in Chroma, and facts, links and messages in
 //! databases of their own beside it. MemPalace can go on using such a palace.
 
+mod backup;
+mod check;
 mod chroma;
+pub mod disk;
 mod facts;
 mod filter;
 mod index;
@@ -9,20 +12,25 @@ pub mod links;
 pub mod lock;
 mod log;
 mod names;
+mod repair;
 mod revisions;
+mod salvage;
 mod sync;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
+pub use check::{Fix, Health, Problem, integrity, read_only};
+pub use chroma::FILE as DATABASE;
 pub use chroma::{Collection, Retag};
 pub use facts::Facts;
-use index::Index;
+use index::{Index, Stamp};
 use lock::{FileLock, Turn};
 pub use log::{Log, Selection};
 
@@ -63,6 +71,14 @@ pub struct Local {
     /// Chroma's vector index of each collection, once a search has needed it.
     indexes: Mutex<HashMap<String, Arc<RwLock<Option<Index>>>>>,
     counts: chroma::Counts,
+    /// How many bytes must stay free on the disk.
+    pub min_free: u64,
+    /// Damaged vector indexes that nothing can be added to, as they were when that showed.
+    refused: Mutex<HashMap<String, Stamp>>,
+    /// Set while a repair fills the vector indexes again, so that it can begin a new one.
+    repairing: AtomicBool,
+    /// What the log has told of already.
+    told: Mutex<HashSet<String>>,
 }
 
 impl Local {
@@ -73,6 +89,10 @@ impl Local {
             state,
             indexes: Mutex::default(),
             counts: Mutex::default(),
+            min_free: 0,
+            refused: Mutex::default(),
+            repairing: AtomicBool::new(false),
+            told: Mutex::default(),
         }
     }
 
@@ -84,6 +104,20 @@ impl Local {
     pub fn forget(&self) {
         self.indexes.lock().unwrap().clear();
         self.counts.lock().unwrap().clear();
+    }
+
+    /// Logs a warning, unless it was logged before.
+    fn warn(&self, text: String) {
+        // The same thing said with other numbers is not new.
+        let gist = text.chars().filter(|c| !c.is_ascii_digit()).collect();
+        if self.told.lock().unwrap().insert(gist) {
+            tracing::warn!("{text}");
+        }
+    }
+
+    /// Fails when the disk is nearly full. Deleting is always allowed.
+    fn check_disk(&self) -> Result<()> {
+        disk::check(&self.folder, 0, self.min_free, "new drawers")
     }
 
     /// Waits for the turn to write this palace.

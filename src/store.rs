@@ -436,7 +436,9 @@ impl Store {
             if settings.rls || settings.layout != Layout::PerPalace {
                 bail!("a palace in Chroma has no table layouts and no row-level security");
             }
-            let local = Arc::new(Local::new(Path::new(&settings.palace_path())));
+            let mut local = Local::new(Path::new(&settings.palace_path()));
+            local.min_free = settings.min_free_bytes();
+            let local = Arc::new(local);
             let chroma = local::Collection::new(local, &settings.collection);
             return Ok(Self::with(settings.clone(), key, None, Some(chroma)));
         }
@@ -729,6 +731,18 @@ impl Store {
         let mut tx = conn.transaction().await?;
         let lock = lock_id(&self.table);
         tx.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&LOCK_CLASS, &lock]).await?;
+        self.make_table(&mut tx, dimension, self.seal.is_some()).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Makes the table of a palace that does not share one.
+    pub(crate) async fn make_table(
+        &self,
+        tx: &mut Transaction<'_>,
+        dimension: usize,
+        sealed: bool,
+    ) -> Result<()> {
         if let Some(schema) = &self.schema {
             tx.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {}", quote_ident(schema)))
                 .await?;
@@ -742,7 +756,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS {wings} ON {table} ((metadata->>'wing'), id);",
             wings = quote_ident(&self.index_name("wing")),
             table = self.table,
-            sealed = if self.seal.is_some() { ", sealed_embedding bytea" } else { "" },
+            sealed = if sealed { ", sealed_embedding bytea" } else { "" },
         ))
         .await?;
         // Asked in this way because another program may have made it a moment ago, and
@@ -751,9 +765,8 @@ impl Store {
             "SELECT xmin = pg_current_xact_id()::xid FROM pg_class WHERE oid = to_regclass($1)";
         let is_new: bool = tx.query_one(sql, &[&self.table]).await?.get(0);
         if is_new && self.holds_drawers {
-            self.count_from_the_start(&mut tx).await?;
+            self.count_from_the_start(tx).await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -2179,6 +2192,29 @@ impl Store {
         conn.execute("SELECT pg_advisory_unlock($1, $2)", &[&LOCK_CLASS, &lock]).await?;
         *self.indexes.lock().unwrap() = None;
         result
+    }
+
+    /// Finishes an index whose build was stopped.
+    pub async fn build_again(&self, name: &str) -> Result<()> {
+        let (conn, _) = self.index_lock().await?;
+        let index = match &self.schema {
+            Some(s) => format!("{}.{}", quote_ident(s), quote_ident(name)),
+            None => quote_ident(name),
+        };
+        // What such a build leaves behind beside the index that it was to replace.
+        let leftover = name.contains("_ccnew") || name.contains("_ccold");
+        let sql = match leftover {
+            true => format!("DROP INDEX CONCURRENTLY IF EXISTS {index}"),
+            false => format!("REINDEX INDEX CONCURRENTLY {index}"),
+        };
+        conn.batch_execute(&sql).await?;
+        *self.indexes.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// What is wrong with the vector index of a palace in Chroma, if search misses drawers.
+    pub fn index_problem(&self) -> Result<Option<String>> {
+        self.chroma.as_ref().map_or(Ok(None), |chroma| blocking(|| chroma.index_problem()))
     }
 
     /// Builds a vector index without blocking writes. Returns its name.

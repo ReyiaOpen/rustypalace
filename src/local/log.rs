@@ -12,7 +12,7 @@ use crate::import::sqlite;
 use crate::logstream::{next_clock, same_event, warn_replaced};
 use crate::text::parse_instant;
 
-const FILE: &str = "logstream.sqlite3";
+pub const FILE: &str = "logstream.sqlite3";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY, type TEXT NOT NULL, stream TEXT NOT NULL, room TEXT NOT NULL, topic TEXT,

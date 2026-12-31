@@ -1,35 +1,40 @@
 //! Brings Chroma's vector index up to date. MemPalace turns vector search off when too many writes
 //! wait for it, so this must not lag behind. The work is done in a copy, which then takes the
 //! place of the old index at once: a program that stops halfway leaves the old one as it was.
+//!
+//! An index that is damaged or gone is not simply begun again with the newest drawers. Those that
+//! were in it would stay out of every search, and nothing would show that. `repair` makes such an
+//! index anew.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use hnswlib::{HnswDistanceFunction, HnswIndex, HnswIndexInitConfig, HnswIndexLoadConfig};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
-use super::Local;
 use super::chroma::{Kind, Parts, applied, find, set_applied};
-use super::index::{NOTES, Notes, floats, is_written, space};
+use super::index::{self, NOTES, Notes, Rest, floats, space, stamp};
 use super::lock::Turn;
+use super::{Local, disk};
 
 /// Milliseconds between the signs that tell MemPalace of an update.
 const PAUSES: [u64; 7] = [50, 70, 90, 110, 130, 170, 230];
 
 /// How Chroma was told to keep the index of a collection.
-struct Options {
+pub struct Options {
     space: String,
-    neighbours: usize,
+    pub neighbours: usize,
     construction: usize,
     /// How many writes may wait.
     threshold: i64,
 }
 
 impl Options {
-    fn read(db: &Connection, parts: &Parts) -> Result<Self> {
+    pub fn read(db: &Connection, parts: &Parts) -> Result<Self> {
         let sql = "SELECT schema_str FROM collections WHERE id = ?1";
         let schema: Option<String> = db.query_row(sql, [&parts.collection], |r| r.get(0))?;
         let schema: Value = serde_json::from_str(schema.as_deref().unwrap_or("null"))?;
@@ -47,6 +52,30 @@ impl Options {
             construction: number("ef_construction", "construction_ef", 100)? as usize,
             threshold: number("sync_threshold", "sync_threshold", 1_000)?,
         })
+    }
+}
+
+impl Options {
+    fn distance(&self) -> HnswDistanceFunction {
+        match self.space.as_str() {
+            "cosine" => HnswDistanceFunction::Cosine,
+            "ip" => HnswDistanceFunction::InnerProduct,
+            _ => HnswDistanceFunction::Euclidean,
+        }
+    }
+
+    /// A new index in the folder `fresh`, with room for `count` vectors.
+    fn empty(&self, dimension: usize, count: usize, fresh: &Path) -> Result<HnswIndex> {
+        Ok(HnswIndex::init(HnswIndexInitConfig {
+            distance_function: self.distance(),
+            dimensionality: dimension as i32,
+            max_elements: count.max(100).next_power_of_two(),
+            m: self.neighbours,
+            ef_construction: self.construction,
+            ef_search: 100,
+            random_seed: 0,
+            persist_path: Some(fresh.to_owned()),
+        })?)
     }
 }
 
@@ -70,6 +99,10 @@ pub fn tend(local: &Local, name: &str, turn: &Turn) -> Result<()> {
     if to - from < options.threshold {
         return Ok(());
     }
+    let folder = local.folder.join(&parts.vectors);
+    if local.refused.lock().unwrap().get(&parts.vectors) == Some(&stamp(&folder)) {
+        return Ok(()); // It is still as damaged as it was.
+    }
     let sql = "SELECT count(*) FROM embeddings_queue WHERE topic = ?1 AND seq_id > ?2";
     let waiting: i64 = db.query_row(sql, (parts.topic(), from), |r| r.get(0))?;
     // While this program goes on writing, each update of a large index would copy all of it.
@@ -90,8 +123,51 @@ pub fn tend(local: &Local, name: &str, turn: &Turn) -> Result<()> {
     update(local, &parts, &options, to)
 }
 
-fn update(local: &Local, parts: &Parts, options: &Options, to: i64) -> Result<()> {
-    let (mut db, _) = local.chroma()?.context("the palace is gone")?;
+/// Puts all waiting writes into the index, however few they are.
+pub fn finish(local: &Local, name: &str, turn: &Turn) -> Result<()> {
+    let Some((db, lists)) = local.chroma()? else { return Ok(()) };
+    let Some(parts) = find(&db, name, lists)? else { return Ok(()) };
+    let (options, to) = (Options::read(&db, &parts)?, applied(&db, &parts.table)?);
+    drop(db);
+    let _writing = turn.write()?;
+    update(local, &parts, &options, to)
+}
+
+/// Whether the index can be added to. Where it is damaged or gone, that is only so when no drawer
+/// was in it, because all that there are wait in the queue.
+fn can_grow(
+    local: &Local,
+    db: &Connection,
+    parts: &Parts,
+    folder: &Path,
+    listed: Result<()>,
+    fates: &HashMap<String, Fate>,
+) -> Result<bool> {
+    let why = match index::check(db, parts, folder).and_then(|any| listed.map(|()| any)) {
+        Ok(true) => return Ok(true),
+        Ok(false) => "is gone".to_owned(),
+        Err(e) => format!("cannot be read ({e:#})"),
+    };
+    if local.repairing.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let mut find = db.prepare("SELECT embedding_id FROM embeddings WHERE segment_id = ?1")?;
+    let mut rows = find.query([&parts.table])?;
+    let mut lost = 0;
+    while let Some(row) = rows.next()? {
+        let fate = fates.get(row.get_ref(0)?.as_str()?);
+        lost += usize::from(fate.is_none_or(|fate| fate.vector.is_none()));
+    }
+    ensure!(
+        lost == 0,
+        "Chroma's vector index {why}, and {lost} drawers were in it. New drawers wait until \
+         `rustypalace repair` has made it again"
+    );
+    Ok(false)
+}
+
+pub fn update(local: &Local, parts: &Parts, options: &Options, to: i64) -> Result<()> {
+    let (db, _) = local.chroma()?.context("the palace is gone")?;
     let folder = local.folder.join(&parts.vectors);
     let work = local.folder.join(".mempalace");
     let old = work.join(format!("index-{}.old", parts.vectors));
@@ -102,8 +178,11 @@ fn update(local: &Local, parts: &Parts, options: &Options, to: i64) -> Result<()
     if from >= to {
         return Ok(()); // Another task of this process did it while this one waited.
     }
-    let had = is_written(&folder);
-    let mut notes = if had { Notes::read(&folder)? } else { Notes::default() };
+    let (mut notes, listed) = match Notes::read(&folder) {
+        Ok(notes) => (notes, Ok(())),
+        Err(_) if !folder.join(NOTES).exists() => (Notes::default(), Ok(())),
+        Err(e) => (Notes::default(), Err(e)),
+    };
 
     let mut fates: HashMap<String, Fate> = HashMap::new();
     {
@@ -133,7 +212,16 @@ fn update(local: &Local, parts: &Parts, options: &Options, to: i64) -> Result<()
             fate.last = number;
         }
     }
+    let had = can_grow(local, &db, parts, &folder, listed, &fates).inspect_err(|_| {
+        local.refused.lock().unwrap().insert(parts.vectors.clone(), stamp(&folder));
+    })?;
+    if !had {
+        // Nothing is known of the vectors that were there.
+        notes = Notes::default();
+        fates.values_mut().for_each(|fate| (fate.known, fate.dropped) = (false, false));
+    }
     fates.retain(|_, fate| fate.vector.is_some() || fate.dropped);
+    room_for_copy(local, &folder)?;
 
     if !fates.is_empty() {
         let dimension = parts.dimension.context("the collection has no dimension")?;
@@ -153,7 +241,18 @@ fn update(local: &Local, parts: &Parts, options: &Options, to: i64) -> Result<()
         done?;
         let _ = std::fs::remove_dir_all(&old);
     }
+    settle(local, db, parts, to)
+}
 
+/// Fails when a second copy of an index would fill the disk.
+fn room_for_copy(local: &Local, folder: &Path) -> Result<()> {
+    let sizes = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let size = sizes.filter_map(|file| Some(file.metadata().ok()?.len())).sum();
+    disk::check(&local.folder, size, local.min_free, "a copy of the vector index")
+}
+
+/// Notes that the index holds all writes up to `to`, and tells MemPalace of it.
+fn settle(local: &Local, mut db: Connection, parts: &Parts, to: i64) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     set_applied(&tx, &parts.vectors, to)?;
     let sql = "SELECT json_extract(config_json_str, '$.automatically_purge')
@@ -205,11 +304,6 @@ fn build(
     now: Option<&PathBuf>,
     fresh: &Path,
 ) -> Result<()> {
-    let distance_function = match options.space.as_str() {
-        "cosine" => HnswDistanceFunction::Cosine,
-        "ip" => HnswDistanceFunction::InnerProduct,
-        _ => HnswDistanceFunction::Euclidean,
-    };
     let mut index = match now {
         Some(now) => {
             for file in std::fs::read_dir(now)? {
@@ -219,22 +313,13 @@ fn build(
                 }
             }
             HnswIndex::load(HnswIndexLoadConfig {
-                distance_function,
+                distance_function: options.distance(),
                 dimensionality: dimension as i32,
                 persist_path: fresh.to_owned(),
                 ef_search: 100,
             })?
         }
-        None => HnswIndex::init(HnswIndexInitConfig {
-            distance_function,
-            dimensionality: dimension as i32,
-            max_elements: fates.len().max(100).next_power_of_two(),
-            m: options.neighbours,
-            ef_construction: options.construction,
-            ef_search: 100,
-            random_seed: 0,
-            persist_path: Some(fresh.to_owned()),
-        })?,
+        None => options.empty(dimension, fates.len(), fresh)?,
     };
     for (id, _) in fates.iter().filter(|(_, fate)| fate.dropped) {
         notes.id_to_seq_id.remove(id);
@@ -260,7 +345,6 @@ fn build(
     if needed > index.capacity() {
         index.resize(needed.next_power_of_two())?;
     }
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut find = db.prepare("SELECT vector FROM embeddings_queue WHERE seq_id = ?1")?;
     for part in writes.chunks(2_000) {
         let mut vectors = Vec::with_capacity(part.len());
@@ -269,21 +353,31 @@ fn build(
             ensure!(vector.len() == dimension, "a vector in the queue has another size");
             vectors.push((*label as usize, vector));
         }
-        let add = |vectors: &[(usize, Vec<f32>)]| -> Result<()> {
-            for (label, vector) in vectors {
-                index.add(*label, vector)?;
-            }
-            Ok(())
-        };
-        // The first few make the graph that the others connect to.
-        let alone = if index.len_with_deleted() == 0 { vectors.len().min(100) } else { 0 };
-        add(&vectors[..alone])?;
-        std::thread::scope(|scope| {
-            let parts = vectors[alone..].chunks(vectors.len().div_ceil(workers));
-            let jobs: Vec<_> = parts.map(|part| scope.spawn(|| add(part))).collect();
-            jobs.into_iter().try_for_each(|job| job.join().expect("an index thread"))
-        })?;
+        add(&index, &vectors)?;
     }
+    save(index, dimension, notes, fresh)
+}
+
+/// Adds vectors by their labels, with all processors.
+fn add(index: &HnswIndex, vectors: &[(usize, Vec<f32>)]) -> Result<()> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let some = |vectors: &[(usize, Vec<f32>)]| -> Result<()> {
+        for (label, vector) in vectors {
+            index.add(*label, vector)?;
+        }
+        Ok(())
+    };
+    // The first few make the graph that the others connect to.
+    let alone = if index.len_with_deleted() == 0 { vectors.len().min(100) } else { 0 };
+    some(&vectors[..alone])?;
+    std::thread::scope(|scope| {
+        let parts = vectors[alone..].chunks(vectors.len().div_ceil(workers).max(1));
+        let jobs: Vec<_> = parts.map(|part| scope.spawn(|| some(part))).collect();
+        jobs.into_iter().try_for_each(|job| job.join().expect("an index thread"))
+    })
+}
+
+fn save(index: HnswIndex, dimension: usize, notes: &mut Notes, fresh: &Path) -> Result<()> {
     index.save()?;
     drop(index);
     notes.dimensionality = Some(dimension as i32);
@@ -296,8 +390,84 @@ fn build(
     Ok(())
 }
 
+/// Where a vector is that goes into an index which is made again.
+#[derive(Clone, Copy)]
+pub enum Source {
+    /// The number of a write in the queue.
+    Queue(i64),
+    /// A place in the old files.
+    Files(u32),
+}
+
+/// Makes an index of `vectors` and puts it in the place of the one that there is. It then holds
+/// all writes up to `to`. The caller has the turn to write.
+pub fn rebuild(
+    local: &Local,
+    db: Connection,
+    parts: &Parts,
+    options: &Options,
+    vectors: &[(String, Source)],
+    rest: Option<&Rest>,
+    to: i64,
+) -> Result<()> {
+    let folder = local.folder.join(&parts.vectors);
+    let work = local.folder.join(".mempalace");
+    let named = |end: &str| work.join(format!("index-{}.{end}", parts.vectors));
+    let (fresh, old) = (named("new"), named("old"));
+    for leftover in [&fresh, &old] {
+        if leftover.exists() {
+            std::fs::remove_dir_all(leftover)?;
+        }
+    }
+    room_for_copy(local, &folder)?;
+    let done = || -> Result<()> {
+        let dimension = parts.dimension.context("the collection has no dimension")?;
+        std::fs::create_dir_all(&fresh)?;
+        let index = options.empty(dimension, vectors.len(), &fresh)?;
+        let mut notes = Notes::default();
+        let mut find = db.prepare("SELECT vector FROM embeddings_queue WHERE seq_id = ?1")?;
+        for part in vectors.chunks(2_000) {
+            let mut found = Vec::with_capacity(part.len());
+            for (id, source) in part {
+                let vector = match (source, rest) {
+                    (Source::Queue(number), _) => {
+                        find.query_row([number], |r| Ok(floats(r.get_ref(0)?.as_blob()?)))?
+                    }
+                    (Source::Files(place), Some(rest)) => rest.vector(*place)?,
+                    (Source::Files(_), None) => bail!("the old index is not open"),
+                };
+                ensure!(vector.len() == dimension, "a vector in the queue has another size");
+                notes.total_elements_added += 1;
+                let label = notes.total_elements_added;
+                notes.id_to_label.insert(id.clone(), label);
+                notes.label_to_id.insert(label, id.clone());
+                notes.id_to_seq_id.insert(id.clone(), to as u64);
+                found.push((label as usize, vector));
+            }
+            add(&index, &found)?;
+        }
+        save(index, dimension, &mut notes, &fresh)
+    };
+    let done = match vectors.is_empty() {
+        // Without vectors there is no index. The damaged one only stands in the way.
+        true if folder.exists() => {
+            Ok(std::fs::create_dir_all(&work).and_then(|()| std::fs::rename(&folder, &old))?)
+        }
+        true => Ok(()),
+        false => done().and_then(|()| exchange(&fresh, &folder, &old)),
+    };
+    if done.is_err() {
+        let _ = std::fs::remove_dir_all(&fresh);
+    }
+    done?;
+    settle(local, db, parts, to)?;
+    let _ = std::fs::remove_dir_all(&old);
+    local.refused.lock().unwrap().remove(&parts.vectors);
+    Ok(())
+}
+
 /// Puts the folder `fresh` in the place of `folder`, and the one that was there in `old`.
-fn exchange(fresh: &Path, folder: &Path, old: &Path) -> Result<()> {
+pub fn exchange(fresh: &Path, folder: &Path, old: &Path) -> Result<()> {
     if !folder.exists() {
         return Ok(std::fs::rename(fresh, folder)?);
     }

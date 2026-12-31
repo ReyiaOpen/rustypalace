@@ -21,7 +21,7 @@ use crate::store::{Change, Closest, Drawer, NewDrawer, Query, Rows, SUMMARIES};
 use crate::text::{self, sha256_hex};
 
 pub const FILE: &str = "chroma.sqlite3";
-const DOCUMENT: &str = "chroma:document";
+pub const DOCUMENT: &str = "chroma:document";
 /// Chroma cannot store a drawer without metadata, so MemPalace writes this instead.
 const EMPTY: &str = "_repaired_empty_meta";
 /// Rows that mark a mined file. Not memories.
@@ -121,7 +121,7 @@ impl Local {
 
     fn tend(&self, name: &str, turn: &Turn) {
         if let Err(e) = sync::tend(self, name, turn) {
-            tracing::warn!("Chroma's vector index was not brought up to date: {e:#}");
+            self.warn(format!("Chroma's vector index was not brought up to date: {e:#}"));
         }
     }
 
@@ -204,7 +204,7 @@ fn is_plain(date: &[u8]) -> bool {
 }
 
 /// Refuses a database that this program does not know. Returns whether it has a table for lists.
-fn check_version(db: &Connection) -> Result<bool> {
+pub fn check_version(db: &Connection) -> Result<bool> {
     let versions = || -> rusqlite::Result<HashMap<String, i64>> {
         let mut find = db.prepare("SELECT dir, max(version) FROM migrations GROUP BY dir")?;
         find.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
@@ -218,8 +218,9 @@ fn check_version(db: &Connection) -> Result<bool> {
     );
     ensure!(
         all == 10 && metadata >= 5 && queue == 2,
-        "an older version of Chroma made this palace. Open it once with the current version of \
-         MemPalace (`mempalace status`), or bring it to PostgreSQL with `rustypalace import`"
+        "an older version of Chroma made this palace. Copy it to a new one with `rustypalace \
+         import FOLDER --storage chroma --palace NEW_FOLDER`, or bring it to PostgreSQL with \
+         `rustypalace import FOLDER`"
     );
     Ok(metadata >= 6)
 }
@@ -475,7 +476,7 @@ fn columns(value: &Value) -> Columns<'_> {
 
 /// Carries out the writes that a program queued and Chroma has not carried out in its tables yet.
 /// They have to come before new ones, and before reads.
-fn catch_up(db: &Connection, parts: &Parts) -> Result<()> {
+pub fn catch_up(db: &Connection, parts: &Parts) -> Result<()> {
     let done = applied(db, &parts.table)?;
     let mut find = db.prepare_cached(
         "SELECT seq_id, operation, id, metadata FROM embeddings_queue
@@ -664,6 +665,10 @@ impl Collection {
         Self { local, name: name.to_owned() }
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn sibling(&self, name: &str) -> Self {
         Self::new(self.local.clone(), name)
     }
@@ -698,6 +703,9 @@ impl Collection {
     ) -> Result<()> {
         if rows.is_empty() && !self.exists()? {
             return Ok(());
+        }
+        if !rows.is_empty() {
+            self.local.check_disk()?;
         }
         self.local.keep_revisions(&change.journal)?;
         let last: HashMap<&str, usize> =
@@ -746,8 +754,28 @@ impl Collection {
         Ok(())
     }
 
+    /// Gives vectors to drawers that have none. Their texts and metadata stay as they are.
+    pub fn add_vectors(&self, vectors: &[(String, Vec<f32>)]) -> Result<()> {
+        self.local.check_disk()?;
+        let ((), turn) = self.local.write(|tx, lists| {
+            let Some(mut writer) = Writer::open(tx, &self.name, lists)? else { return Ok(()) };
+            for (id, vector) in vectors {
+                let fits = writer.parts.dimension == Some(vector.len());
+                ensure!(fits, "the model makes vectors of another size than this palace holds");
+                // The drawer may have been deleted in the meantime.
+                if writer.keys(id)?.is_some() {
+                    writer.put(Kind::Upsert, id, Some(vector), None)?;
+                }
+            }
+            writer.finish()
+        })?;
+        self.tend(&turn);
+        Ok(())
+    }
+
     /// Changes metadata only, keeping text and vectors.
     pub fn set_metadata(&self, drawers: &[Drawer]) -> Result<()> {
+        self.local.check_disk()?;
         let ((), turn) = self.local.write(|tx, lists| {
             let Some(mut writer) = Writer::open(tx, &self.name, lists)? else { return Ok(()) };
             let ids: Vec<String> = drawers.iter().map(|d| d.id.clone()).collect();
@@ -785,6 +813,7 @@ impl Collection {
         changes: &[Retag<'_>],
         also: impl FnOnce(&[u64]) -> Result<()>,
     ) -> Result<Vec<u64>> {
+        self.local.check_disk()?;
         let (counts, turn) = self.local.write(|tx, lists| {
             let mut counts = Vec::new();
             for change in changes {
@@ -1302,14 +1331,24 @@ impl Collection {
         {
             let held = slot.read().unwrap_or_else(|e| e.into_inner());
             if let Some(index) = &*held
-                && index.is_current(&r.db, &r.parts)?
+                && index.is_current(&r.db, &r.parts, &self.local.folder)?
             {
                 return work(index);
             }
         }
         let mut held = slot.write().unwrap_or_else(|e| e.into_inner());
         Index::refresh(&mut held, &r.db, &r.parts, &self.local.folder)?;
-        work(held.as_ref().context("the vector index is not open")?)
+        let index = held.as_ref().context("the vector index is not open")?;
+        if let Some(problem) = index.problem() {
+            self.local.warn(format!("{}: {problem}", self.name));
+        }
+        work(index)
+    }
+
+    /// What is wrong with the vector index, when search misses drawers because of it.
+    pub fn index_problem(&self) -> Result<Option<String>> {
+        let Some(r) = self.read()? else { return Ok(None) };
+        self.with_index(&r, |index| Ok(index.problem()))
     }
 
     pub fn nearest(
