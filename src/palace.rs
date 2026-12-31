@@ -16,6 +16,7 @@ use crate::embed::Embedder;
 use crate::graph::{self, End};
 use crate::kg::{Graph, Provenance};
 use crate::logstream::{EventFilter, Logstream, NewEvent, shorten};
+use crate::mcp;
 use crate::mine::filing::NORMALIZE_VERSION;
 use crate::mine::project::{Target, pack};
 use crate::mine::{self, Options};
@@ -50,7 +51,44 @@ Example: 2026-03-31 | PROJ: billing | ANA moved ledger to pgvector *relieved* | 
 pub const PAGE: i64 = 1000;
 /// Most drawers that one call files.
 const BATCH: usize = 1000;
+/// Most drawers of one file that one call replaces.
+const REPLACED: usize = 10_000;
 const MAX_ID: usize = 512;
+
+/// How many of the drawers that a program gave were new or had new text, had only new metadata,
+/// or were stored as they are.
+#[derive(Default)]
+struct Put {
+    embedded: usize,
+    relabelled: usize,
+    unchanged: usize,
+}
+
+impl std::ops::AddAssign for Put {
+    fn add_assign(&mut self, other: Self) {
+        self.embedded += other.embedded;
+        self.relabelled += other.relabelled;
+        self.unchanged += other.unchanged;
+    }
+}
+
+fn drawers_of(a: &Args, most: usize) -> Result<&[Value]> {
+    let items = a.0.get("drawers").and_then(Value::as_array).context("drawers must be a list")?;
+    ensure!(items.len() <= most, "one call takes up to {most} drawers, not {}", items.len());
+    Ok(items)
+}
+
+/// Whether a name of a field has a null byte, which PostgreSQL cannot store. Values are escaped.
+fn has_null_key(fields: &Map<String, Value>) -> bool {
+    fn inside(value: &Value) -> bool {
+        match value {
+            Value::Object(o) => has_null_key(o),
+            Value::Array(a) => a.iter().any(inside),
+            _ => false,
+        }
+    }
+    fields.iter().any(|(k, v)| k.contains('\0') || inside(v))
+}
 
 /// Tool arguments, already checked against the tool's schema.
 pub struct Args(pub Map<String, Value>);
@@ -258,7 +296,7 @@ impl Palace {
     }
 
     /// How many calls that write are running or waiting.
-    pub fn queue_depth(&self) -> usize {
+    pub fn write_queue_depth(&self) -> usize {
         self.writing.load(Ordering::Relaxed)
     }
 
@@ -700,14 +738,81 @@ impl Palace {
     /// Files drawers under the ids that the caller gives them, replacing those that are there.
     /// Either all are filed or none.
     async fn batch_upsert(&self, a: &Args) -> Result<Value> {
-        let items =
-            a.0.get("drawers").and_then(Value::as_array).context("drawers must be a list")?;
-        ensure!(items.len() <= BATCH, "one call takes up to {BATCH} drawers, not {}", items.len());
+        let items = drawers_of(a, BATCH)?;
+        let (rows, failed) = self.given_drawers(items, None);
+        let count = rows.len();
+        let ids = rows.iter().map(|r| r.id.clone()).collect();
+        let put = self.put(rows, &ids, vec![]).await?;
+        Ok(json!({
+            // A caller that looks no further must not take this for all of them.
+            "success": failed.is_empty(), "count": count, "embedded": put.embedded,
+            "relabelled": put.relabelled, "unchanged": put.unchanged, "failed": failed,
+        }))
+    }
+
+    /// Makes the drawers of a file those that are given. What did not change is not written, so
+    /// that it leaves nothing behind for PostgreSQL to clean up.
+    async fn replace_source(&self, a: &Args) -> Result<Value> {
+        let source = a.str("source_file")?;
+        let items = drawers_of(a, REPLACED)?;
+        ensure!(!items.is_empty(), "drawers is empty; mempalace_delete_by_source deletes a file");
+        let (mut rows, failed) = self.given_drawers(items, Some(source));
+        let count = rows.len();
+        let given: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+        // A bad drawer can be the new version of one that is stored, which has to stay then.
+        let bad: Option<HashSet<&str>> = failed.iter().map(|f| f["drawer_id"].as_str()).collect();
+        let bad = bad.filter(|_| count > 0);
+        let mut gone = Vec::new();
+        if let Some(bad) = &bad {
+            let query = Query::filter(json!({"source_file": source}));
+            for old in self.store.list(&query, None, 0, false).await? {
+                let whole = old.metadata.get("parent_drawer_id").and_then(Value::as_str);
+                let stays = bad.contains(&*old.id) || whole.is_some_and(|id| bad.contains(id));
+                if !stays && !given.contains(&old.id) {
+                    gone.push(old.id);
+                }
+            }
+        }
+        // The old ones go last. If this ends early, there are too many drawers and not too few.
+        let mut put = Put::default();
+        while rows.len() > BATCH {
+            let rest = rows.split_off(BATCH);
+            put += self.put(std::mem::replace(&mut rows, rest), &given, vec![]).await?;
+        }
+        put += self.put(rows, &given, gone.clone()).await?;
+        if put.embedded + gone.len() > 0 {
+            self.store.drop_revisions(&gone).await?;
+            self.drop_closets(&[source.to_owned()]).await?;
+        }
+        let mut out = json!({
+            "success": failed.is_empty(), "source_file": source, "count": count,
+            "embedded": put.embedded, "relabelled": put.relabelled, "unchanged": put.unchanged,
+            "deleted": gone.len(), "failed": failed,
+        });
+        if bad.is_none() {
+            out["note"] = "no old drawer was deleted, because it is not known which of them the \
+                           bad ones replace"
+                .into();
+        }
+        Ok(out)
+    }
+
+    /// Reads the drawers that a program gives, and says what is wrong with the bad ones. In a call
+    /// for one file, `source` is that file.
+    fn given_drawers(&self, items: &[Value], source: Option<&str>) -> (Vec<NewDrawer>, Vec<Value>) {
         let (now, mut rows) = (now_iso(), Vec::<NewDrawer>::new());
         let mut at: HashMap<String, usize> = HashMap::new();
+        let mut failed = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            let row = self.given_drawer(&Args(object(item.clone())), &now);
-            let row = row.with_context(|| format!("drawers[{i}]"))?;
+            let row = match self.given_drawer(item, source, &now) {
+                Ok(row) => row,
+                Err(error) => {
+                    let id = item.get("drawer_id");
+                    failed
+                        .push(json!({"index": i, "drawer_id": id, "error": format!("{error:#}")}));
+                    continue;
+                }
+            };
             // Of two with one id, the later one counts.
             if let Some(place) = at.get(&row.id) {
                 rows[*place] = row;
@@ -716,16 +821,31 @@ impl Palace {
                 rows.push(row);
             }
         }
+        if let Some(first) = failed.first() {
+            tracing::warn!("skipped {} of {} drawers, such as {first}", failed.len(), items.len());
+        }
+        (rows, failed)
+    }
+
+    /// Files drawers under their ids and deletes those in `gone`. `given` has the ids of all that
+    /// the caller files, which can be more than `rows`.
+    async fn put(
+        &self,
+        rows: Vec<NewDrawer>,
+        given: &HashSet<String>,
+        gone: Vec<String>,
+    ) -> Result<Put> {
         let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
         let known: HashMap<String, Drawer> =
             self.store.get(&ids).await?.into_iter().map(|d| (d.id.clone(), d)).collect();
-        let mut change = Change::default();
+        let mut change = Change { delete: gone, ..Change::default() };
         // An entry that was split up is replaced as a whole.
         let split = Query::filter(json!({"parent_drawer_id": {"$in": ids}}));
         let split = self.store.list(&split, None, 0, false).await?;
-        change.delete = split.into_iter().map(|d| d.id).filter(|id| !at.contains_key(id)).collect();
-        let (total, mut same) = (rows.len(), 0);
-        let mut new = Vec::new();
+        change.delete.extend(split.into_iter().map(|d| d.id).filter(|id| !given.contains(id)));
+        change.delete.sort_unstable();
+        change.delete.dedup();
+        let (mut unchanged, mut new) = (0, Vec::new());
         for mut row in rows {
             let Some(old) = known.get(&row.id).filter(|old| old.document == row.document) else {
                 new.push(row);
@@ -741,21 +861,28 @@ impl Palace {
                 meta
             };
             match plain(&old.metadata) == plain(&row.metadata) {
-                true => same += 1,
+                true => unchanged += 1,
                 false => change.restamp.push((row.id, row.metadata)),
             }
         }
-        let (embedded, relabelled) = (new.len(), change.restamp.len());
-        if embedded + relabelled + change.delete.len() > 0 {
+        let put = Put { embedded: new.len(), relabelled: change.restamp.len(), unchanged };
+        if put.embedded + put.relabelled + change.delete.len() > 0 {
             self.file(new, change).await?;
         }
-        Ok(json!({
-            "success": true, "count": total, "embedded": embedded, "relabelled": relabelled,
-            "unchanged": same,
-        }))
+        Ok(put)
     }
 
-    fn given_drawer(&self, a: &Args, now: &str) -> Result<NewDrawer> {
+    fn given_drawer(&self, given: &Value, source: Option<&str>, now: &str) -> Result<NewDrawer> {
+        let mut given = given.clone();
+        if let Some(fields) = given.as_object_mut() {
+            fields.retain(|_, v| !v.is_null());
+        }
+        mcp::check_drawer(&given)?;
+        let a = &Args(object(given));
+        let own = a.opt("source_file");
+        if let (Some(source), Some(own)) = (source, own) {
+            ensure!(own == source, "source_file is not that of the call");
+        }
         let (wing, room) = (sanitize_wing(a.str("wing")?)?, sanitize_name(a.str("room")?, "room")?);
         let content = a.str("content")?;
         sanitize_content(content)?;
@@ -766,9 +893,10 @@ impl Palace {
         ensure!(!id.contains('\0'), "drawer_id contains null bytes");
         ensure!(id.chars().count() <= MAX_ID, "drawer_id is longer than {MAX_ID} characters");
         let mut metadata = a.object("extra_metadata");
+        ensure!(!has_null_key(&metadata), "a name in extra_metadata contains null bytes");
         metadata.entry("filed_at").or_insert(now.into());
         metadata.extend(object(json!({
-            "wing": wing, "room": room, "source_file": a.opt("source_file").unwrap_or(""),
+            "wing": wing, "room": room, "source_file": source.or(own).unwrap_or(""),
             "added_by": a.agent("mcp"), "last_modified": now,
         })));
         Ok(NewDrawer { id, document: content.to_owned(), metadata })
@@ -1179,6 +1307,9 @@ impl Palace {
                     "total_drawers": rooms.values().sum::<i64>(), "wings": wings, "rooms": rooms,
                     "protocol": PROTOCOL, "aaak_dialect": AAAK, "backend": "pgvector",
                 });
+                if let Some(dead) = store.dead_rows().await? {
+                    out["dead_rows"] = dead.into();
+                }
                 let mut warnings = store.check_tallies(None).await?;
                 warnings.extend(store.index_problem()?);
                 if !warnings.is_empty() {
@@ -1327,6 +1458,7 @@ impl Palace {
             }
             "mempalace_list_drawers" => self.list_drawers(&a).await?,
             "mempalace_batch_upsert" => self.batch_upsert(&a).await?,
+            "mempalace_replace_source" => self.replace_source(&a).await?,
             "mempalace_get_by_source" => self.get_by_source(&a).await?,
             "mempalace_update_drawer" => self.update_drawer(&a).await?,
             "mempalace_delete_drawer" => self.delete_drawer(a.str("drawer_id")?).await?,

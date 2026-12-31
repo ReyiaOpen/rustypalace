@@ -80,7 +80,15 @@ impl Store {
                      badly. Run `rustypalace pg analyze`"
                 ));
             }
-            if dead > 10_000 && dead > rows / 4 {
+            // PostgreSQL cleans a vector index drawer by drawer, and starts at a fifth of the rows.
+            let vectors =
+                indexes.iter().any(|(_, sql, valid)| *valid && sql.contains("USING hnsw"));
+            if vectors && dead > 10_000 && dead > rows / 10 {
+                health.notes.push(format!(
+                    "{dead} old rows of {name} are still in its vector index, and PostgreSQL takes \
+                     long to remove them. `rustypalace pg reindex` is quicker"
+                ));
+            } else if dead > 10_000 && dead > rows / 4 {
                 health.notes.push(format!(
                     "{dead} old rows of {name} still take up room. PostgreSQL removes them by \
                      itself, unless autovacuum is off"

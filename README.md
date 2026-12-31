@@ -342,15 +342,16 @@ put it behind a proxy that adds TLS. HTTP callers cannot make it read its own fi
 MCP revisions 2024-11-05 to 2026-07-28 work, both with and without the `initialize` handshake.
 A client needs no session either, so a restart of the server disconnects nobody.
 
-`/health`, or `/healthz`, needs no key and answers `{"status": "ok", "queue_depth": 0}`, or with status
-503 if the storage cannot be reached. `queue_depth` is the number of calls that write and have not
+`/health`, or `/healthz`, needs no key and answers `{"status": "ok", "write_queue_depth": 0}`, or with status
+503 if the storage cannot be reached. `write_queue_depth` is the number of calls that write and have not
 ended, so a miner can slow down while it is high.
 
 ### For programs that mine
 
 | Tool | What it does |
 | --- | --- |
-| `mempalace_batch_upsert` | Files up to 1,000 drawers under your own ids: `{"drawers": [{"drawer_id", "wing", "room", "content", "source_file", "added_by", "extra_metadata"}]}`. A drawer with the same id is replaced. Text that did not change is not embedded again. All are filed or none. |
+| `mempalace_batch_upsert` | Files up to 1,000 drawers under your own ids: `{"drawers": [{"drawer_id", "wing", "room", "content", "source_file", "added_by", "extra_metadata"}]}`. A drawer with the same id is replaced. Text that did not change is not embedded again. A bad drawer is skipped and listed in `failed` as `{"index", "drawer_id", "error"}`, and `success` is then false. |
+| `mempalace_replace_source` | Makes the drawers of one file those you give: `{"source_file", "drawers": [...]}`, up to 10,000, in the same form. Unchanged ones are not written, changed ones are updated, and the file's other drawers are deleted. If a drawer is bad, its old version stays. |
 | `mempalace_get_by_source` | Every drawer of one `source_file`: `{"drawers": [{"id", "content", "metadata"}], "count"}`. |
 | `mempalace_delete_by_source` | Deletes only with `dry_run: false`. Without `dry_run` it deletes nothing and answers `success: false`. |
 | `mempalace_list_drawers` | Up to 1,000 drawers a page. A larger `limit` is an error. |
@@ -405,6 +406,7 @@ unencrypted database can sign in its name.
 | `pg index --kind` | `hnsw` or `ivfflat`. With no index, search compares every row, which is exact and fine for small palaces. |
 | `pg index --precision` | `full`, `half` (16-bit floats) or `binary` (one bit per dimension, re-ranked with the full vectors). |
 | `pg index --m`, `--ef-construction` | How thorough an `hnsw` index is (32 and 200). Lower values build faster and miss more. |
+| `pg reindex` | Builds the vector indexes anew and cleans up deleted rows, without blocking writes. [When to run it](docs/scale.md#adding-and-deleting-many-drawers). |
 | `pg wing-index` | Builds the index that pages through a large wing. Palaces that RustyPalace creates have it already. |
 | `--lexical` | `fts` (full text), `trgm` (substrings), or `auto`, which picks trigrams for Chinese and Japanese. |
 | `--fusion` | `weighted` or `rrf` (reciprocal rank fusion). |

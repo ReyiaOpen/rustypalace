@@ -107,7 +107,8 @@ index builds that were stopped, and encrypted rows that were changed from outsid
 those indexes again, without keeping others from the table. An index that is still being built is no
 problem, and `repair` leaves it alone. `check` also notes when an index would help,
 or when `rustypalace pg analyze` would: it counts the rows again, so that PostgreSQL plans searches well.
-Autovacuum does this too, but later.
+Autovacuum does this too, but later. After many drawers were deleted or changed, it suggests
+[`rustypalace pg reindex`](scale.md#adding-and-deleting-many-drawers).
 
 ## Export
 

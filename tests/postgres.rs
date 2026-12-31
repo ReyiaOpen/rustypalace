@@ -1895,12 +1895,45 @@ async fn programs_file_and_read_batches() {
         .await;
     assert_eq!(call(&p, "mempalace_get_by_source", source.clone()).await["count"], 2);
 
-    // One bad drawer keeps the whole batch out, and says which one it is.
-    let mut bad = item("mine-4", "x", json!({}));
-    bad["wing"] = "../x".into();
-    let bad = json!({"drawers": [item("mine-3", "good", json!({})), bad]});
-    let error = fails(&p, "mempalace_batch_upsert", bad).await;
-    assert!(error.contains("drawers[1]"), "{error}");
+    // Bad drawers are skipped, whatever is wrong with them, and the answer says which they are.
+    let with = |field: &str, value: Value| {
+        let mut bad = item("bad", "x", json!({}));
+        bad[field] = value;
+        bad
+    };
+    let good = item("mine-1", "good", json!({"nul": "a\0b"}));
+    let mut nulls = item("mine-2", &long, json!({}));
+    nulls["added_by"] = Value::Null;
+    let mixed = vec![
+        with("wing", "../x".into()),
+        good,
+        with("content", " ".into()),
+        with("content", "a\0b".into()),
+        with("drawer_id", 7.into()),
+        with("drawer_id", "x".repeat(513).into()),
+        with("extra_metadata", json!({"a": [{"b\0": 1}]})),
+        with("typo", "x".into()),
+        "no drawer".into(),
+        nulls,
+    ];
+    let run = |drawers: Vec<Value>| {
+        let args = json!({"drawers": drawers}).as_object().cloned().unwrap();
+        let access = Access { write: true, files: false };
+        mcp::run(&p, "mempalace_batch_upsert", args, access)
+    };
+    let done = run(mixed).await.unwrap();
+    assert_eq!((&done["success"], &done["count"]), (&json!(false), &json!(2)), "{done}");
+    let failed = done["failed"].as_array().unwrap();
+    let at: Vec<u64> = failed.iter().map(|f| f["index"].as_u64().unwrap()).collect();
+    assert_eq!(at, [0, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(failed[0]["drawer_id"], "bad");
+    assert!(failed[0]["error"].as_str().unwrap().contains("wing"), "{done}");
+    let found = call(&p, "mempalace_get_by_source", source.clone()).await;
+    assert_eq!((&found["count"], &found["drawers"][0]["content"]), (&json!(2), &json!("good")));
+    let done = run(vec![with("room", "".into())]).await.unwrap();
+    assert_eq!((&done["success"], &done["count"]), (&json!(false), &json!(0)));
+    let done = run(vec![item("mine-1", "good", json!({}))]).await.unwrap();
+    assert_eq!((&done["success"], &done["failed"]), (&json!(true), &json!([])));
     let many: Vec<Value> = (0..1001).map(|i| item(&i.to_string(), "x", json!({}))).collect();
     fails(&p, "mempalace_batch_upsert", json!({"drawers": many})).await;
     assert_eq!(call(&p, "mempalace_get_by_source", source.clone()).await["count"], 2);
@@ -2069,5 +2102,136 @@ async fn first_writers_are_all_counted() {
         futures_util::future::join_all((0..8).map(write)).await;
         let p = Palace::open(&s).await.unwrap();
         assert_eq!(p.store.taxonomy().await.unwrap()["w"]["r"], 8);
+    }
+}
+
+#[tokio::test]
+async fn the_drawers_of_a_file_are_replaced_in_one_call() {
+    let p = palace!("replace");
+    let item = |id: &str, text: &str| {
+        json!({"drawer_id": id, "wing": "Repo:X", "room": "code", "content": text,
+               "added_by": "miner", "extra_metadata": {"commit": "abc"}})
+    };
+    let replace = |drawers: Value| {
+        let args = json!({"source_file": "/src/a", "drawers": drawers});
+        call(&p, "mempalace_replace_source", args)
+    };
+    let stored = async |source: &str| {
+        let args = json!({"source_file": source});
+        let found = call(&p, "mempalace_get_by_source", args).await;
+        let texts = found["drawers"].as_array().unwrap().iter();
+        texts.map(|d| d["content"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    let numbers = |v: &Value| {
+        ["count", "embedded", "relabelled", "unchanged", "deleted"].map(|k| v[k].as_u64().unwrap())
+    };
+    let mut other = item("other", "of another file");
+    other["source_file"] = "/src/b".into();
+    call(&p, "mempalace_batch_upsert", json!({"drawers": [other.clone()]})).await;
+
+    let first = json!([item("1", "one"), item("2", "two"), item("3", "three")]);
+    assert_eq!(numbers(&replace(first.clone()).await), [3, 3, 0, 0, 0]);
+    let before = p.store.get(&["1".into()]).await.unwrap().remove(0);
+    let again = replace(first).await;
+    assert_eq!((numbers(&again), &again["success"]), ([3, 0, 0, 3, 0], &json!(true)));
+    // What did not change is not written.
+    assert_eq!(p.store.get(&["1".into()]).await.unwrap()[0].metadata, before.metadata);
+
+    let mut moved = item("1", "one");
+    moved["room"] = "docs".into();
+    let changed = replace(json!([moved, item("2", "two, changed"), item("4", "four")])).await;
+    assert_eq!(numbers(&changed), [3, 2, 1, 0, 1]);
+    assert_eq!(stored("/src/a").await, ["one", "two, changed", "four"]);
+    assert_eq!(stored("/src/b").await, ["of another file"]);
+
+    // The old version of a bad drawer stays, also when it was split up.
+    let long = "a long text without a break. ".repeat(100);
+    call(&p, "mempalace_update_drawer", json!({"drawer_id": "2", "content": long})).await;
+    let parts = stored("/src/a").await.len() - 2;
+    assert!(parts > 1);
+    let args = |drawers: Value| {
+        let args = json!({"source_file": "/src/a", "drawers": drawers});
+        args.as_object().cloned().unwrap()
+    };
+    let access = Access { write: true, files: false };
+    let run = |drawers| mcp::run(&p, "mempalace_replace_source", args(drawers), access);
+    let done = run(json!([item("1", "one"), item("2", " ")])).await.unwrap();
+    assert_eq!((&done["success"], &done["deleted"]), (&json!(false), &json!(1)), "{done}");
+    assert_eq!(done["failed"][0]["drawer_id"], "2");
+    assert_eq!(stored("/src/a").await.len(), 1 + parts);
+    // Nothing is deleted if it is not known what the bad drawer was, or if all are bad.
+    let mut unknown = item("5", "five");
+    unknown["drawer_id"] = 5.into();
+    for (drawers, count) in [(json!([item("6", "six"), unknown]), 1), (json!([item("7", "")]), 0)] {
+        let done = run(drawers).await.unwrap();
+        assert_eq!((&done["count"], &done["deleted"]), (&json!(count), &json!(0)));
+        assert!(done["note"].is_string() && done["success"] == false, "{done}");
+    }
+    assert_eq!(stored("/src/a").await.len(), 2 + parts);
+    // A drawer cannot belong to another file, and an empty list is not taken for a delete.
+    let done = run(json!([item("1", "one"), other])).await.unwrap();
+    assert!(done["failed"][0]["error"].as_str().unwrap().contains("source_file"), "{done}");
+    assert_eq!(stored("/src/b").await, ["of another file"]);
+    assert!(run(json!([])).await.unwrap_err().to_string().contains("delete_by_source"));
+
+    // More drawers than one batch has.
+    let many: Vec<Value> =
+        (0..2300).map(|i| item(&format!("n{i}"), &format!("text {i}"))).collect();
+    let done = replace(json!(many)).await;
+    assert_eq!((&done["count"], &done["embedded"]), (&json!(2300), &json!(2300)));
+    assert_eq!(stored("/src/a").await.len(), 2300);
+    assert_eq!(replace(json!(many)).await["unchanged"], 2300);
+}
+
+#[tokio::test]
+async fn vector_indexes_are_built_anew() {
+    needs_postgres!();
+    for layout in ["per-palace", "shared", "schema"] {
+        let Some(s) = settings("reindex", &["--layout", layout]) else { return };
+        let p = Palace::open(&s).await.unwrap();
+        assert!(p.store.reindex().await.is_err());
+        let rows = (0..60).map(|i| {
+            drawer(&format!("d{i:02}"), &format!("text {i}"), json!({"wing": "w", "room": "r"}))
+        });
+        p.file(rows.collect(), Change::default()).await.unwrap();
+        assert!(p.store.reindex().await.unwrap_err().to_string().contains("pg index"));
+        let options = IndexOptions {
+            kind: IndexKind::Hnsw,
+            precision: Precision::Full,
+            m: 8,
+            ef_construction: 32,
+            lists: None,
+        };
+        let name = p.store.create_vector_index(&options).await.unwrap();
+        let gone: Vec<String> = (0..30).map(|i| format!("d{i:02}")).collect();
+        p.store.delete(&gone).await.unwrap();
+        // PostgreSQL notes the dead rows at the latest when the connections close.
+        drop(p);
+        let p = Palace::open(&s).await.unwrap();
+        for _ in 0..100 {
+            if p.store.dead_rows().await.unwrap().unwrap_or(0) >= 30 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let status = call(&p, "mempalace_status", json!({})).await;
+        assert!(status["dead_rows"].as_i64().unwrap() >= 30, "{layout}: {status}");
+        let mut done = p.store.reindex().await.unwrap();
+        assert_eq!(done["rebuilt"], json!([name]), "{done}");
+        // The transactions of other tests can keep the old rows for a moment.
+        for _ in 0..100 {
+            if layout == "shared" || done["dead_rows"] == 0 {
+                break;
+            }
+            assert!(done["note"].as_str().unwrap().contains("open transaction"), "{done}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            done = p.store.reindex().await.unwrap();
+        }
+        assert!(layout == "shared" || done["dead_rows"] == 0, "{done}");
+        let indexes = p.store.vector_indexes().await.unwrap();
+        assert!(indexes.len() == 1 && indexes[0].valid && indexes[0].name == name);
+        assert_eq!(p.store.count(&Query::default()).await.unwrap(), 30);
+        let found = call(&p, "mempalace_search", json!({"query": "text 40", "limit": 5})).await;
+        assert_eq!(found["results"].as_array().unwrap().len(), 5);
     }
 }

@@ -162,7 +162,7 @@ async fn http_checks_keys() {
     for path in ["health", "healthz"] {
         let health: Value =
             http.get(format!("{url}/{path}")).send().await.unwrap().json().await.unwrap();
-        assert_eq!(health, json!({"status": "ok", "queue_depth": 0}));
+        assert_eq!(health, json!({"status": "ok", "write_queue_depth": 0}));
     }
 
     let post = |tool: &str, key: &str| {

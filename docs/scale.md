@@ -53,9 +53,16 @@ candidates by their full vectors. It took 36 minutes to build with `maintenance_
   `pg index` does not block writing.
 - **Deleting is quick.** 20,000 calls of `mempalace_delete_by_source`, four at a time, took 27 seconds.
   After a quarter of the drawers was deleted, searches still found 99% of the 10 closest.
-- **After deleting a large share, build the index anew** with `REINDEX INDEX CONCURRENTLY`. PostgreSQL's
-  own cleaning (`VACUUM`) repairs the old one drawer by drawer. After five minutes it had not finished,
-  and was stopped.
+- **Replace files instead of deleting and filing them again.** `mempalace_replace_source` does not
+  write drawers that did not change, so they leave nothing to clean up. That works only if their
+  metadata stays the same too, so do not put the time of the run into `extra_metadata`.
+- **After deleting or changing a large share, run `rustypalace pg reindex`.** It builds the index anew
+  and then has PostgreSQL clean up the table (`VACUUM`), without blocking writes. It needs room on the disk
+  for a second index. `VACUUM` alone repairs the old index drawer by drawer. With 200,000 drawers of which
+  10% were deleted, `pg reindex` took one minute, and `VACUUM` alone had not finished after 200 seconds.
+- **`dead_rows` in `mempalace_status` says when.** It is PostgreSQL's estimate of the rows still to be
+  cleaned up. Unless you change `autovacuum_vacuum_scale_factor`, PostgreSQL starts the slow cleaning by
+  itself when they are 20% of the table, so run `pg reindex` before that, at a quiet time.
 - The counts were the same as the number of drawers in the table after each of these steps.
 
 ## How it was measured

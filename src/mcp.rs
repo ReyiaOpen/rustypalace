@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
@@ -58,6 +58,9 @@ fn list(description: &str, items: Value) -> Value {
     json!({"type": "array", "description": description, "items": items})
 }
 
+const BATCH: &str = "mempalace_batch_upsert";
+const REPLACE: &str = "mempalace_replace_source";
+
 const STATUSES: &[&str] =
     &["open", "claimed", "ready", "applied", "blocked", "failed", "superseded"];
 
@@ -77,6 +80,16 @@ fn spec(
 
 pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
     let author = "Who is filing this";
+    let drawer = json!({
+        "type": "object", "required": ["wing", "room", "content"], "additionalProperties": false,
+        "properties": {
+            "drawer_id": text("Your id for it. Made from the text if left out"),
+            "wing": text("Wing, kept as you write it"), "room": text("Room"),
+            "content": text("The exact text"),
+            "source_file": text("Where the text came from"), "added_by": text(author),
+            "extra_metadata": json!({"type": "object", "description": "Extra fields"}),
+        },
+    });
     let when = "ISO date or datetime. UTC unless it has an offset";
     let event_filters = || {
         json!({
@@ -373,22 +386,22 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             }),
         ),
         spec(
-            "mempalace_batch_upsert",
+            BATCH,
             Write,
-            "File up to 1000 drawers under your own ids, for programs that mine. A drawer with the same id is replaced, and unchanged text is not embedded again. All are filed or none.",
+            "File up to 1000 drawers under your own ids, for programs that mine. A drawer with the same id is replaced, and unchanged text is not embedded again. A bad drawer is skipped and listed in failed, and success is then false.",
             &["drawers"],
             json!({
-                "drawers": list("Drawers to file. Each is kept as one drawer, however long", json!({
-                    "type": "object", "required": ["wing", "room", "content"],
-                    "additionalProperties": false,
-                    "properties": {
-                        "drawer_id": text("Your id for it. Made from the text if left out"),
-                        "wing": text("Wing, kept as you write it"), "room": text("Room"),
-                        "content": text("The exact text"),
-                        "source_file": text("Where the text came from"), "added_by": text(author),
-                        "extra_metadata": json!({"type": "object", "description": "Extra fields"}),
-                    },
-                })),
+                "drawers": list("Drawers to file. Each is kept as one drawer, however long", drawer.clone()),
+            }),
+        ),
+        spec(
+            REPLACE,
+            Delete,
+            "Make the drawers of one file those you give, up to 10000. Unchanged ones are kept as they are, changed ones are updated, and the file's other drawers are deleted. A bad drawer is skipped and listed in failed, success is then false, and its old version stays.",
+            &["source_file", "drawers"],
+            json!({
+                "source_file": text("The file's full stored path"),
+                "drawers": list("All drawers of the file. Each is kept as one drawer, however long", drawer),
             }),
         ),
         spec(
@@ -675,11 +688,25 @@ fn check(schema: &Value, value: &Value, path: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_call(tool: &ToolSpec, args: &Map<String, Value>) -> Result<()> {
+    let mut schema = Value::Object(tool.schema.clone());
+    if [BATCH, REPLACE].contains(&tool.name) {
+        // They check each drawer by itself, so that a bad one does not keep out the others.
+        schema["properties"]["drawers"]["items"] = Value::Null;
+    }
+    check(&schema, &Value::Object(args.clone()), "arguments")
+}
+
+/// Checks one drawer of a batch.
+pub fn check_drawer(drawer: &Value) -> Result<()> {
+    let batch = find(BATCH).context("there is no such tool")?;
+    check(&batch.schema["properties"]["drawers"]["items"], drawer, "a drawer")
+}
+
 /// What is wrong with a tool's arguments, if anything. Tools that do not exist are not checked.
 pub fn explain(name: &str, mut args: Map<String, Value>) -> Option<String> {
     args.retain(|_, v| !v.is_null());
-    let schema = Value::Object(find(name)?.schema.clone());
-    check(&schema, &Value::Object(args), "arguments").err().map(|e| format!("{e:#}"))
+    check_call(find(name)?, &args).err().map(|e| format!("{e:#}"))
 }
 
 /// Checks access and arguments, then runs a tool.
@@ -695,7 +722,7 @@ pub async fn run(
     }
     // Some clients send null for arguments they leave out.
     let args: Map<String, Value> = args.into_iter().filter(|(_, v)| !v.is_null()).collect();
-    check(&Value::Object(tool.schema.clone()), &Value::Object(args.clone()), "arguments")?;
+    check_call(tool, &args)?;
     let _writing = tool.writes().then(|| palace.writing());
     palace.call(name, args, access).await
 }
