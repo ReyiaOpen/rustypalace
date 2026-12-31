@@ -145,6 +145,26 @@ async fn http_checks_keys() {
     assert!(connect("wrong-key-0123456789").await.is_err());
 
     let http = reqwest::Client::new();
+    // Clients that never shake hands, and name neither a version nor a session.
+    for (method, params) in [
+        ("tools/list", json!({})),
+        ("tools/call", json!({"name": "mempalace_status", "arguments": {}})),
+    ] {
+        let ask = json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params});
+        let answer = http.post(format!("{url}/mcp")).bearer_auth(READ).json(&ask).send().await;
+        let answer = answer.unwrap();
+        let status = answer.status();
+        let text = answer.text().await.unwrap();
+        assert_eq!(status, 200, "{method}: {text}");
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        assert!(answer["result"].is_object(), "{method}: {answer}");
+    }
+    for path in ["health", "healthz"] {
+        let health: Value =
+            http.get(format!("{url}/{path}")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health, json!({"status": "ok", "queue_depth": 0}));
+    }
+
     let post = |tool: &str, key: &str| {
         http.post(format!("{url}/api/tools/{tool}")).bearer_auth(key).json(&json!({}))
     };

@@ -33,6 +33,20 @@ pub fn now_z() -> String {
 // ---------------------------------------------------------------- validation
 
 pub fn sanitize_name(value: &str, field: &str) -> Result<String> {
+    static SAFE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\w](?:[\w .'\-]*[\w.'\-])?$").unwrap());
+    check_name(value, field, &SAFE)
+}
+
+/// The name of a wing to file in, kept as it is written. Wings may also use `:` and `~`, which
+/// wikis have in the names of their spaces.
+pub fn sanitize_wing(value: &str) -> Result<String> {
+    static SAFE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\w~](?:[\w .'\-:~]*[\w.'\-:~])?$").unwrap());
+    check_name(value, "wing", &SAFE)
+}
+
+fn check_name(value: &str, field: &str, safe: &Regex) -> Result<String> {
     let value = value.trim();
     if value.is_empty() {
         bail!("{field} must be a non-empty string");
@@ -43,9 +57,7 @@ pub fn sanitize_name(value: &str, field: &str) -> Result<String> {
     if value.contains("..") || value.contains(['/', '\\']) {
         bail!("{field} contains invalid path characters");
     }
-    static SAFE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[\w](?:[\w .'\-]*[\w.'\-])?$").unwrap());
-    if !SAFE.is_match(value) {
+    if !safe.is_match(value) {
         bail!("{field} contains invalid characters");
     }
     Ok(value.to_owned())
@@ -62,8 +74,20 @@ pub fn wing_slug(name: &str) -> String {
     slug.trim_matches(['_', '.', '\'']).to_owned()
 }
 
+/// What the spellings of one wing have in common: names with the same key differ only in case and
+/// in which separators they use. A `~` counts, because it tells a person's space from another one.
+pub fn wing_key(name: &str) -> String {
+    let parts: Vec<String> = name.trim().split('~').map(wing_slug).collect();
+    match parts.iter().all(String::is_empty) {
+        // A name of signs alone is only like itself.
+        true => name.trim().to_owned(),
+        false => parts.join("~"),
+    }
+}
+
+/// The form that mining gives to the names of folders and to the wings it is told.
 pub fn canonical_wing(value: &str) -> Result<String> {
-    let name = sanitize_name(value, "wing")?;
+    let name = sanitize_wing(value)?;
     let slug = wing_slug(&name);
     if slug.is_empty() {
         bail!("wing has no letters or digits");
@@ -376,6 +400,20 @@ mod tests {
         assert!(sanitize_name("a/b", "room").is_err());
         assert!(sanitize_name("", "room").is_err());
         assert_eq!(canonical_wing("My Project-X").unwrap(), "my_project_x");
+    }
+
+    #[test]
+    fn wings_keep_their_names() {
+        for name in ["PaperPlanes", "garden-notes", "wiki:Team Notes", "wiki:~ann", "a.B"] {
+            assert_eq!(sanitize_wing(name).unwrap(), name);
+        }
+        for name in ["", "a/b", "a..b", "a\nb", "a\0", "<b>"] {
+            assert!(sanitize_wing(name).is_err(), "{name:?}");
+        }
+        assert_eq!(wing_key("Garden-Notes"), wing_key("garden_notes"));
+        assert_eq!(wing_key("wiki:Ann"), wing_key("Wiki_ann"));
+        assert_ne!(wing_key("wiki:~ann"), wing_key("wiki:ann"));
+        assert_ne!(wing_key("~~"), wing_key(""));
     }
 
     #[test]

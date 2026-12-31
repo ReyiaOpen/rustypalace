@@ -900,6 +900,9 @@ impl Reader {
                 sql += &format!(" AND instant({}) {op} {at}", field("filed_at", p));
             }
         }
+        if let Some(after) = &query.after {
+            sql += &format!(" AND e.embedding_id > {}", p.push(after.clone()));
+        }
         Ok(sql)
     }
 
@@ -1256,6 +1259,20 @@ impl Collection {
              ORDER BY shuffled({seed} || e.embedding_id), e.embedding_id LIMIT {count}"
         );
         r.drawers(&sql, &p)
+    }
+
+    /// The names of all wings, each found with one step through the index on texts.
+    pub fn wings(&self) -> Result<Vec<String>> {
+        let Some(r) = self.read()? else { return Ok(vec![]) };
+        let next = "SELECT min(string_value) FROM embedding_metadata
+                    WHERE key = 'wing' AND string_value IS NOT NULL";
+        let sql = format!(
+            "WITH RECURSIVE names(n) AS (
+                 {next} UNION ALL SELECT ({next} AND string_value > n) FROM names WHERE n IS NOT NULL)
+             SELECT n FROM names WHERE n IS NOT NULL"
+        );
+        let mut find = r.db.prepare(&sql)?;
+        Ok(find.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn count(&self, query: &Query) -> Result<i64> {

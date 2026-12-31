@@ -718,8 +718,8 @@ pub async fn sync(
     let mut filter = Map::new();
     filter.insert("source_file".into(), json!({"$gt": ""}));
     filter.insert("ingest_mode".into(), json!({"$nin": ["convos", "registry", "sweep"]}));
-    if let Some(wing) = wing {
-        filter.insert("wing".into(), wing_slug(wing).into());
+    if let Some(wing) = palace.store.wing(wing).await? {
+        filter.insert("wing".into(), wing.filter());
     }
     let filter = Value::Object(filter);
     let sources = palace.store.group(&["source_file"], Some(filter.clone())).await?;

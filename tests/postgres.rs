@@ -82,7 +82,7 @@ async fn drawers_work_in_every_layout() {
         let add = json!({"wing": "My App", "room": "db", "content": "we chose postgres"});
         let first = call(&p, "mempalace_add_drawer", add.clone()).await;
         let id = first["drawer_id"].as_str().unwrap().to_owned();
-        assert_eq!(first["wing"], "my_app");
+        assert_eq!(first["wing"], "My App");
         assert_eq!(call(&p, "mempalace_add_drawer", add).await["reason"], "already_exists");
 
         let long = "naïve 記憶 text\n".repeat(200);
@@ -1786,4 +1786,255 @@ async fn a_signed_event_is_believed_from_anybody() {
     let list = call(&p, "mempalace_event_list", json!({"stream": "s"})).await;
     let events = list["events"].as_array().unwrap();
     assert!(events.len() == 2 && events.iter().all(|e| e["unverified"].is_null()), "{list}");
+}
+
+#[tokio::test]
+async fn a_wing_keeps_its_name_and_is_found_by_every_spelling() {
+    for layout in ["per-palace", "shared"] {
+        let p = palace!("wings", "--layout", layout);
+        let add = |wing: &str, text: &str| json!({"wing": wing, "room": "r", "content": text});
+        for (wing, text) in [
+            ("PaperPlanes", "zorb one"),
+            ("Harbor", "zorb two"),
+            ("harbor", "zorb three"),
+            ("Kite-Lib.Core", "zorb four"),
+            ("wiki:~ann", "zorb five"),
+            ("wiki:ann", "zorb six"),
+        ] {
+            let added = call(&p, "mempalace_add_drawer", add(wing, text)).await;
+            assert_eq!(added["wing"], wing);
+        }
+        for (filter, found) in [
+            ("PaperPlanes", 1),
+            ("paperplanes", 1),
+            ("HARBOR", 2),
+            ("kite_lib.core", 1),
+            ("wiki:~Ann", 1),
+            ("Wiki Ann", 1),
+            ("wiki", 0),
+        ] {
+            let args = json!({"query": "zorb", "wing": filter, "candidate_strategy": "union"});
+            let hits = call(&p, "mempalace_search", args).await;
+            assert_eq!(hits["results"].as_array().unwrap().len(), found, "{filter}: {hits}");
+            assert_eq!(hits["note"].is_string(), found == 0, "{hits}");
+            let listed = call(&p, "mempalace_list_drawers", json!({"wing": filter})).await;
+            assert_eq!(listed["total"], found, "{filter}");
+            let rooms = call(&p, "mempalace_list_rooms", json!({"wing": filter})).await;
+            assert_eq!(rooms["rooms"]["r"].as_u64().unwrap_or(0), found as u64, "{filter}");
+        }
+        let link = json!({"source_wing": "paper-planes", "source_room": "r",
+                          "target_wing": "wiki:~ann", "target_room": "r"});
+        fails(&p, "mempalace_create_tunnel", link.clone()).await;
+        let mut link = link;
+        link["source_wing"] = "PAPERPLANES".into();
+        let made = call(&p, "mempalace_create_tunnel", link).await;
+        assert_eq!(made["source"]["wing"], "PaperPlanes");
+        let there = json!({"wing": "paperplanes", "room": "r"});
+        let linked = call(&p, "mempalace_follow_tunnels", there).await;
+        assert_eq!(linked[0]["connected_wing"], "wiki:~ann");
+        fails(&p, "mempalace_add_drawer", add("a/b", "x")).await;
+        let error = p.store.one_wing("HARBOR").await.unwrap_err().to_string();
+        assert!(error.contains("Harbor, harbor"), "{error}");
+        assert_eq!(p.store.one_wing("harbor").await.unwrap(), "harbor");
+    }
+}
+
+#[tokio::test]
+async fn a_text_filed_under_the_plain_name_is_not_filed_again() {
+    let p = palace!("plain");
+    let add = |wing: &str| json!({"wing": wing, "room": "r", "content": "one text"});
+    let old = call(&p, "mempalace_add_drawer", add("my_app")).await;
+    let new = call(&p, "mempalace_add_drawer", add("My-App")).await;
+    assert_eq!((&new["reason"], &new["drawer_id"]), (&json!("already_exists"), &old["drawer_id"]));
+}
+
+#[tokio::test]
+async fn programs_file_and_read_batches() {
+    let p = palace!("batch");
+    let item = |id: &str, text: &str, extra: Value| {
+        json!({"drawer_id": id, "wing": "Repo:X", "room": "code", "content": text,
+               "source_file": "/src/a", "added_by": "miner", "extra_metadata": extra})
+    };
+    let long = "a long text without a break. ".repeat(100);
+    let batch = json!({"drawers": [
+        item("mine-1", "old", json!({})),
+        item("mine-2", &long, json!({"commit": "abc", "chunk_index": 1})),
+        item("mine-1", "first", json!({"wing": "forged", "line": 3})),
+    ]});
+    let done = call(&p, "mempalace_batch_upsert", batch.clone()).await;
+    assert_eq!((&done["success"], &done["count"]), (&json!(true), &json!(2)));
+    let source = json!({"source_file": "/src/a"});
+    let found = call(&p, "mempalace_get_by_source", source.clone()).await;
+    assert_eq!(found["count"], 2);
+    assert_eq!(
+        (&found["drawers"][0]["id"], &found["drawers"][0]["content"]),
+        (&json!("mine-1"), &json!("first"))
+    );
+    assert_eq!(found["drawers"][0]["metadata"]["wing"], "Repo:X");
+    assert_eq!(found["drawers"][0]["metadata"]["line"], 3);
+    assert_eq!(found["drawers"][1]["content"], long);
+
+    // The same again changes nothing, and new labels do not need a new vector.
+    let again = call(&p, "mempalace_batch_upsert", batch).await;
+    assert_eq!((&again["unchanged"], &again["embedded"]), (&json!(2), &json!(0)));
+    let change = json!({"drawers": [item("mine-1", "first", json!({"line": 4})),
+                                    item("mine-2", "shorter", json!({}))]});
+    let changed = call(&p, "mempalace_batch_upsert", change).await;
+    assert_eq!((&changed["relabelled"], &changed["embedded"]), (&json!(1), &json!(1)));
+    let filed = found["drawers"][0]["metadata"]["filed_at"].clone();
+    let found = call(&p, "mempalace_get_by_source", source.clone()).await;
+    assert_eq!(found["drawers"][0]["metadata"]["line"], 4);
+    assert_eq!(found["drawers"][0]["metadata"]["filed_at"], filed);
+    assert_eq!(found["drawers"][1]["content"], "shorter");
+
+    // An edit can split a drawer up. Mining it again puts one drawer in the place of the parts.
+    let edit = json!({"drawer_id": "mine-2", "content": long});
+    call(&p, "mempalace_update_drawer", edit).await;
+    assert!(call(&p, "mempalace_get_by_source", source.clone()).await["count"].as_u64() > Some(2));
+    call(&p, "mempalace_batch_upsert", json!({"drawers": [item("mine-2", &long, json!({}))]}))
+        .await;
+    assert_eq!(call(&p, "mempalace_get_by_source", source.clone()).await["count"], 2);
+
+    // One bad drawer keeps the whole batch out, and says which one it is.
+    let mut bad = item("mine-4", "x", json!({}));
+    bad["wing"] = "../x".into();
+    let bad = json!({"drawers": [item("mine-3", "good", json!({})), bad]});
+    let error = fails(&p, "mempalace_batch_upsert", bad).await;
+    assert!(error.contains("drawers[1]"), "{error}");
+    let many: Vec<Value> = (0..1001).map(|i| item(&i.to_string(), "x", json!({}))).collect();
+    fails(&p, "mempalace_batch_upsert", json!({"drawers": many})).await;
+    assert_eq!(call(&p, "mempalace_get_by_source", source.clone()).await["count"], 2);
+
+    // Only a caller that asked for a dry run is told that one succeeded.
+    let dry = call(&p, "mempalace_delete_by_source", source.clone()).await;
+    assert_eq!((&dry["success"], &dry["deleted"]), (&json!(false), &json!(0)));
+    let args = json!({"source_file": "/src/a", "dry_run": true});
+    let dry = call(&p, "mempalace_delete_by_source", args).await;
+    assert_eq!((&dry["success"], &dry["matched"]), (&json!(true), &json!(2)));
+    let args = json!({"source_file": "/src/a", "dry_run": false});
+    let gone = call(&p, "mempalace_delete_by_source", args).await;
+    assert_eq!((&gone["success"], &gone["deleted"]), (&json!(true), &json!(2)));
+    assert_eq!(call(&p, "mempalace_get_by_source", source).await["count"], 0);
+}
+
+#[tokio::test]
+async fn a_large_wing_is_walked_page_by_page() {
+    let p = palace!("pages");
+    let rows = (0..25).map(|i| {
+        json!({"drawer_id": format!("d{i:02}"), "wing": if i % 5 == 0 { "b" } else { "a" },
+               "room": "r", "content": format!("text {i}")})
+    });
+    let rows: Vec<Value> = rows.collect();
+    call(&p, "mempalace_batch_upsert", json!({"drawers": rows})).await;
+    let long = json!({"wing": "a", "room": "r", "content": "long ".repeat(500)});
+    call(&p, "mempalace_add_drawer", long).await;
+    let (mut after, mut seen) = (json!(""), Vec::new());
+    while !after.is_null() {
+        let args = json!({"wing": "a", "limit": 7, "after": after, "include_content": true});
+        let page = call(&p, "mempalace_list_drawers", args).await;
+        assert!(page.get("total").is_none());
+        for d in page["drawers"].as_array().unwrap() {
+            seen.push(d["drawer_id"].as_str().unwrap().to_owned());
+            assert!(
+                d["content"].as_str().unwrap().len() < 20 || d["content"] == "long ".repeat(500)
+            );
+        }
+        after = page["next_after"].clone();
+    }
+    let whole = seen.len();
+    seen.dedup();
+    assert_eq!((whole, seen.len()), (21, 21));
+    let most = call(&p, "mempalace_list_drawers", json!({"limit": 1000})).await;
+    assert_eq!((&most["count"], &most["total"]), (&json!(26), &json!(26)));
+    for bad in [
+        json!({"limit": 1001}),
+        json!({"limit": 0}),
+        json!({"after": "d01", "offset": 1}),
+        json!({"after": "d01", "sort": "recent"}),
+    ] {
+        fails(&p, "mempalace_list_drawers", bad).await;
+    }
+}
+
+#[tokio::test]
+async fn the_kept_counts_stay_true() {
+    needs_postgres!();
+    let layouts: [&[&str]; 4] =
+        [&[], &["--layout", "shared"], &["--layout", "schema"], &["--namespace", "it's"]];
+    for extra in layouts {
+        let Some(s) = settings("counts", extra) else { return };
+        let p = Arc::new(Palace::open(&s).await.unwrap());
+        let filed = |i: usize, n: usize| {
+            let rows: Vec<Value> = (0..n)
+                .map(|k| {
+                    json!({"drawer_id": format!("{i}-{k}"), "wing": format!("w{}", k % 3),
+                           "room": format!("r{}", i % 2), "content": format!("text {i} {k}")})
+                })
+                .collect();
+            json!({"drawers": rows})
+        };
+        call(&p, "mempalace_batch_upsert", filed(0, 30)).await;
+        let table = match extra {
+            ["--layout", "shared"] => "rustypalace.records".to_owned(),
+            _ => p.store.describe().await.unwrap()["table"].as_str().unwrap().to_owned(),
+        };
+        let conn = p.store.conn().await.unwrap();
+        // Writers go on while the counting starts, as in a palace from an earlier version.
+        if extra.is_empty() {
+            for event in ["insert", "update", "delete", "truncate"] {
+                let sql = format!("DROP TRIGGER rustypalace_count_{event} ON {table}");
+                conn.batch_execute(&sql).await.unwrap();
+            }
+        }
+        let writers = (1..9).map(|i| {
+            let (p, rows) = (p.clone(), filed(i, 30));
+            tokio::spawn(async move {
+                call(&p, "mempalace_batch_upsert", rows).await;
+                for k in 0..5 {
+                    let id = json!({"drawer_id": format!("{i}-{k}")});
+                    call(&p, "mempalace_delete_drawer", id).await;
+                }
+                let moved = json!({"drawer_id": format!("{i}-7"), "wing": "Moved"});
+                call(&p, "mempalace_update_drawer", moved).await;
+            })
+        });
+        let writers: Vec<_> = writers.collect();
+        for _ in 0..5 {
+            p.store.taxonomy().await.unwrap();
+        }
+        for w in writers {
+            w.await.unwrap();
+        }
+        let truth = |p: Arc<Palace>| async move {
+            let mut out: std::collections::BTreeMap<String, std::collections::BTreeMap<_, _>> =
+                Default::default();
+            for (k, n) in p.store.group(&["wing", "room"], None).await.unwrap() {
+                out.entry(k[0].clone()).or_default().insert(k[1].clone(), n);
+            }
+            out
+        };
+        assert_eq!(p.store.taxonomy().await.unwrap(), truth(p.clone()).await, "{extra:?}");
+        let status = call(&p, "mempalace_status", json!({})).await;
+        assert_eq!((&status["total_drawers"], &status["wings"]["Moved"]), (&json!(230), &json!(8)));
+
+        // Another program changes the table, and does not know about the counts.
+        let sql = format!("DELETE FROM {table} WHERE metadata->>'wing' = 'w1' AND id LIKE '3-%'");
+        assert!(conn.execute(&sql, &[]).await.unwrap() > 0);
+        let counted = p.store.taxonomy().await.unwrap();
+        assert_eq!(counted, truth(p.clone()).await, "{extra:?}");
+        let notes = "SELECT count(*) FROM rustypalace.counted WHERE palace = $1 AND ready";
+        let row = conn.query_one(notes, &[&p.store.palace_key]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), 1, "{extra:?}");
+        if extra.is_empty() {
+            // A table that is made anew is counted anew.
+            conn.batch_execute(&format!("DROP TABLE {table}")).await.unwrap();
+            p.store.reconnect();
+            assert!(p.store.taxonomy().await.unwrap().is_empty());
+            call(&p, "mempalace_batch_upsert", filed(0, 6)).await;
+            assert_eq!(p.store.taxonomy().await.unwrap(), truth(p.clone()).await);
+            let sql = format!("TRUNCATE {table}");
+            p.store.conn().await.unwrap().batch_execute(&sql).await.unwrap();
+            assert!(p.store.taxonomy().await.unwrap().is_empty());
+        }
+    }
 }
