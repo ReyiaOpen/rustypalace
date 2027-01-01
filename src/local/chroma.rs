@@ -1520,9 +1520,12 @@ impl Collection {
     /// read the database, because nobody can write while it does.
     fn open_index(&self, db: &Connection, parts: &Parts) -> Result<()> {
         let slot = self.local.index(&self.name);
-        let is_open = || {
+        // Nothing is read from the database while the slot is held, as that can wait for a writer
+        // who waits for a search that wants the slot.
+        let is_open = || -> Result<bool> {
+            let written = applied(db, &parts.vectors)?;
             let held = slot.read().unwrap_or_else(|e| e.into_inner());
-            Index::is_open(&held, db, parts, &self.local.folder)
+            Ok(held.as_ref().is_some_and(|i| i.is_open(written, parts, &self.local.folder)))
         };
         if is_open()? {
             return Ok(());
@@ -1822,8 +1825,8 @@ impl Collection {
     }
 
     pub fn average(&self, ids: &[String]) -> Result<Option<Vec<f32>>> {
-        let Some(r) = self.read_index()? else { return Ok(None) };
         let known = self.known(ids)?;
+        let Some(r) = self.read_index()? else { return Ok(None) };
         self.with_index(&r, |index| {
             let (mut sum, mut n): (Vec<f32>, usize) = (vec![], 0);
             for id in ids.iter().filter(|id| known.contains(*id)) {

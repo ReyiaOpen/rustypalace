@@ -507,19 +507,12 @@ impl Index {
             && self.stamp == stamp(&palace.join(&parts.vectors)))
     }
 
-    /// Whether `slot` has the files that are in the palace now.
-    pub fn is_open(
-        slot: &Option<Self>,
-        db: &Connection,
-        parts: &Parts,
-        palace: &Path,
-    ) -> Result<bool> {
-        let written = applied(db, &parts.vectors)?;
-        Ok(slot.as_ref().is_some_and(|i| {
-            i.segment == parts.vectors
-                && i.written == written
-                && i.stamp == stamp(&palace.join(&parts.vectors))
-        }))
+    /// Whether these are the files that are in the palace now, which hold the writes up to
+    /// `written`.
+    pub fn is_open(&self, written: i64, parts: &Parts, palace: &Path) -> bool {
+        self.segment == parts.vectors
+            && self.written == written
+            && self.stamp == stamp(&palace.join(&parts.vectors))
     }
 
     /// Opens the files, which takes long for a large index. Nobody can write meanwhile if `db` has
@@ -568,9 +561,9 @@ impl Index {
         parts: &Parts,
         palace: &Path,
     ) -> Result<()> {
-        let last = Self::last(db, parts)?;
-        let usable = slot.as_ref().is_some_and(|i| i.read <= last);
-        if !usable || !Self::is_open(slot, db, parts, palace)? {
+        let (written, last) = (applied(db, &parts.vectors)?, Self::last(db, parts)?);
+        let usable = |i: &Self| i.read <= last && i.is_open(written, parts, palace);
+        if !slot.as_ref().is_some_and(usable) {
             *slot = Some(Self::open(db, parts, palace)?);
         }
         let index = slot.as_mut().context("the index was just opened")?;

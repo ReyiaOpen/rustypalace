@@ -179,8 +179,11 @@ pub async fn repair(settings: &Settings, options: &Repair) -> Result<Value> {
     let store = Store::new(settings)?;
     let before = check(settings).await?;
     let nothing = before["success"] == true && !(options.rebuild && store.chroma.is_some());
-    if nothing && options.yes {
-        finish_indexes(&store)?;
+    if nothing && options.yes && finish_indexes(&store)? {
+        let mut out = check(settings).await?;
+        out["changed"] = true.into();
+        out["note"] = "the vector index was brought up to date".into();
+        return Ok(out);
     }
     if nothing || !options.yes {
         let mut out = before;
@@ -210,17 +213,19 @@ pub async fn repair(settings: &Settings, options: &Repair) -> Result<Value> {
     Ok(out)
 }
 
-/// Updates the vector indexes of Chroma for which many writes wait.
-fn finish_indexes(store: &Store) -> Result<()> {
-    let Some(chroma) = &store.chroma else { return Ok(()) };
+/// Updates the vector indexes of Chroma for which many writes wait. Returns whether there were any.
+fn finish_indexes(store: &Store) -> Result<bool> {
+    let Some(chroma) = &store.chroma else { return Ok(false) };
+    let mut any = false;
     for name in blocking(|| chroma.local.collections())? {
         if let Some(collection) = &store.sibling(&name).chroma
             && blocking(|| collection.index_lags())?
         {
             blocking(|| collection.finish_index())?;
+            any = true;
         }
     }
-    Ok(())
+    Ok(any)
 }
 
 async fn repair_files(
