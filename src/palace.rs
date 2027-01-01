@@ -315,6 +315,18 @@ impl Palace {
         self.embedder.get_or_try_init(load).await
     }
 
+    pub fn on_gpu(&self) -> bool {
+        self.embedder.get().is_some_and(|embedder| embedder.on_gpu())
+    }
+
+    /// What makes the vectors, if anything was embedded yet.
+    pub fn embedding(&self) -> Value {
+        match self.embedder.get() {
+            Some(embedder) => embedder.describe(),
+            None => json!({"engine": "not loaded yet"}),
+        }
+    }
+
     pub(crate) async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
         let embedder = self.embedder().await?;
         let vector = embedder.embed_first(text.to_owned()).await?;
@@ -1368,6 +1380,7 @@ impl Palace {
                     "total_drawers": rooms.values().sum::<i64>(), "wings": wings, "rooms": rooms,
                     "protocol": PROTOCOL, "aaak_dialect": AAAK,
                     "backend": if store.chroma.is_some() { "chroma" } else { "pgvector" },
+                    "embedding": self.embedding(),
                 });
                 if let Some(dead) = store.dead_rows().await? {
                     out["dead_rows"] = dead.into();

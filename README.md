@@ -95,7 +95,7 @@ Python MemPalace.
 ```sh
 nvidia-smi                          # shows the driver version
 rustypalace engine install cuda     # driver 580 or later, and a GTX 16, RTX 20 or later GPU
-rustypalace engine install cuda12   # or this: driver 525 or later, and a GTX 10 or later GPU
+rustypalace engine install cuda12   # or this: driver 525 or later, and a GTX 10, Quadro P or later GPU
 rustypalace engine check            # runs EmbeddingGemma on the CPU and the GPU, and compares them
 ```
 
@@ -107,6 +107,13 @@ prints the speed of each, how similar their vectors are, and what is wrong if th
   `--device cuda` fails instead, and `--device cpu` leaves the GPU alone.
 - Before a GPU is used it has to turn a known text into the right vector. Text it has no memory for is
   done in smaller parts, and at last on the CPU.
+- A search goes ahead of what is mined. Batches grow and shrink with the speed and the memory of the GPU,
+  and aim to take less than 0.3 seconds, because a search waits for the one that runs.
+- To see what is in use, look at `embedding` in the report of `mine`, in `mempalace_status` and in
+  `/statusz`. It names the engine, counts the texts, and says why a GPU is not used. `nvidia-smi` lists
+  `rustypalace` while it uses the GPU.
+- `engine install` is per user. Run it as the user that the server runs as, or give the server
+  `--onnxruntime` with the folder that `engine install` names.
 - The packages come from PyPI, where Microsoft and NVIDIA publish them, and each is checked against a
   hash in this program. `--onnxruntime PATH` uses a library of your own.
 - The CUDA builds have not run on a real GPU yet. They were tested up to the point where they ask the

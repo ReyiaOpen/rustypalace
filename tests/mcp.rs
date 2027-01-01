@@ -322,6 +322,7 @@ async fn a_certificate_makes_it_https() {
     let status: Value = status.json().await.unwrap();
     assert_eq!((&status["ok"], &status["server"]["scheme"]), (&json!(true), &json!("https")));
     assert_eq!(status["requests"]["by_status"]["401"], 1);
+    assert!(status["embedding"]["engine"].is_string());
     let last = &status["clients"]["active"][0];
     assert_eq!((&last["peer"], &last["user_agent"]), (&json!("127.0.0.1"), &json!("tester")));
     assert_eq!((&last["last_path"], &last["last_status"]), (&json!("/statusz"), &json!(401)));

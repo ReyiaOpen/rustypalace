@@ -553,6 +553,9 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
         "files_failed": report.failed, "drawers_filed": report.drawers, "rooms": report.rooms,
         "skipped": report.skipped, "more_skipped": more,
     });
+    if report.files > 0 && !o.dry_run {
+        out["embedding"] = palace.embedding();
+    }
     if report.wings.keys().any(|w| *w != wing) {
         out["wings"] = json!(report.wings);
     }
