@@ -164,7 +164,7 @@ impl Local {
         let empty = database.metadata().map_or(0, |m| m.len()) == 0;
         ensure!(!empty, "there is no palace in {}", self.folder.display());
         let turn = self.turn()?;
-        let _writing = turn.write()?;
+        let _writing = turn.write_all()?;
         let (inside, beside) = (to.join(PALACE), to.join(BESIDE));
         private(&inside)?;
         private(&beside)?;
@@ -314,7 +314,7 @@ impl Local {
     pub fn restore_from(&self, backup: &Path) -> Result<()> {
         let (inside, beside) = (backup.join(PALACE), backup.join(BESIDE));
         let turn = self.turn()?;
-        let writing = turn.write()?;
+        let writing = turn.write_all()?;
         let work = self.folder.join(".mempalace");
         let segments = {
             let source = read_only(&inside.join(FILE))?;

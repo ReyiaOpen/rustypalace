@@ -21,7 +21,7 @@ mod sync;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -73,6 +73,8 @@ pub struct Local {
     state: PathBuf,
     /// Chroma's vector index of each collection, once a search has needed it.
     indexes: Mutex<HashMap<String, Arc<RwLock<Option<Index>>>>>,
+    /// Held while one of them is opened.
+    opening: Mutex<()>,
     counts: chroma::Counts,
     /// The database with the counts of drawers by wing and room.
     kept_counts: Mutex<Option<rusqlite::Connection>>,
@@ -82,6 +84,8 @@ pub struct Local {
     refused: Mutex<HashMap<String, Stamp>>,
     /// Set while a repair fills the vector indexes again, so that it can begin a new one.
     repairing: AtomicBool,
+    /// Whether this program keeps running, so that a vector index can be updated on the side.
+    stays: AtomicBool,
     /// What the log has told of already.
     told: Mutex<HashSet<String>>,
 }
@@ -93,13 +97,20 @@ impl Local {
             folder: folder.to_owned(),
             state,
             indexes: Mutex::default(),
+            opening: Mutex::default(),
             counts: Mutex::default(),
             kept_counts: Mutex::default(),
             min_free: 0,
             refused: Mutex::default(),
             repairing: AtomicBool::new(false),
+            stays: AtomicBool::new(false),
             told: Mutex::default(),
         }
+    }
+
+    /// Says that this program keeps running. Writes then no longer wait for the vector index.
+    pub fn stay(&self) {
+        self.stays.store(true, Ordering::Relaxed);
     }
 
     fn index(&self, collection: &str) -> Arc<RwLock<Option<Index>>> {

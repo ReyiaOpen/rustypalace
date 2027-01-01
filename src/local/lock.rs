@@ -23,6 +23,8 @@ pub struct Turn {
     folder: PathBuf,
     /// Held during each write, because several tasks of this process share one turn.
     writing: Mutex<()>,
+    /// Held while the files of a vector index are changed or copied. Taken before `writing`.
+    index: Mutex<()>,
     /// Whether something here that takes long, such as mining, is under way.
     pub long: Mutex<bool>,
 }
@@ -136,6 +138,7 @@ impl Turn {
                         _files: files,
                         folder: folder.clone(),
                         writing: Mutex::default(),
+                        index: Mutex::default(),
                         long: Mutex::default(),
                     });
                     turns.insert(folder, Arc::downgrade(&turn));
@@ -163,6 +166,22 @@ impl Turn {
         }
         replace(&started, hex::encode(rand::random::<[u8; 16]>()).as_bytes())?;
         Ok(Writing { state, _guard: guard })
+    }
+
+    /// Lets this task alone change the vector indexes. Others may write drawers meanwhile. `None`
+    /// when another task does so already.
+    pub fn try_index(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.index.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Begins a write that also changes or copies the files of the vector indexes.
+    pub fn write_all(&self) -> Result<(Writing<'_>, MutexGuard<'_, ()>)> {
+        let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        Ok((self.write()?, index))
     }
 }
 

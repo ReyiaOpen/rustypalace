@@ -264,7 +264,7 @@ impl Local {
         work: impl FnOnce(&Connection, &Connection) -> Result<T>,
     ) -> Result<(Vec<String>, T)> {
         let turn = self.turn()?;
-        let _writing = turn.write()?;
+        let _writing = turn.write_all()?;
         let folder = self.folder.join(".mempalace");
         std::fs::create_dir_all(&folder)?;
         let fresh = folder.join(format!("salvage-{:08x}.sqlite3", rand::random::<u32>()));

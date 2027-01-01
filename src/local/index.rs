@@ -507,6 +507,53 @@ impl Index {
             && self.stamp == stamp(&palace.join(&parts.vectors)))
     }
 
+    /// Whether these are the files that are in the palace now, which hold the writes up to
+    /// `written`.
+    pub fn is_open(&self, written: i64, parts: &Parts, palace: &Path) -> bool {
+        self.segment == parts.vectors
+            && self.written == written
+            && self.stamp == stamp(&palace.join(&parts.vectors))
+    }
+
+    /// Opens the files, which takes long for a large index. Nobody can write meanwhile if `db` has
+    /// a transaction, so it should have none. Searches `refresh` what this returns.
+    pub fn open(db: &Connection, parts: &Parts, palace: &Path) -> Result<Self> {
+        let written = applied(db, &parts.vectors)?;
+        let folder = palace.join(&parts.vectors);
+        let mut now = stamp(&folder);
+        let mut opened = open(db, parts, &folder);
+        let mut writing = false;
+        for _ in 0..TRIES {
+            writing = opened.is_err() && written_since(&folder, MOMENT);
+            if !writing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(PAUSE));
+            now = stamp(&folder);
+            opened = open(db, parts, &folder);
+        }
+        let (files, broken) = match opened {
+            Ok(files) => (files, None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
+        if let Some(files) = &files {
+            files.names.label(""); // Puts the ids in order, for the first search.
+        }
+        Ok(Self {
+            segment: parts.vectors.clone(),
+            written,
+            read: written,
+            files,
+            fresh: HashMap::new(),
+            replaced: HashSet::new(),
+            stamp: now,
+            writing: writing && broken.is_some(),
+            broken,
+            rows: 0,
+            missing: 1, // Not known yet.
+        })
+    }
+
     /// Reads what changed since the last search, or everything if the files were written again.
     pub fn refresh(
         slot: &mut Option<Self>,
@@ -515,46 +562,15 @@ impl Index {
         palace: &Path,
     ) -> Result<()> {
         let (written, last) = (applied(db, &parts.vectors)?, Self::last(db, parts)?);
-        let folder = palace.join(&parts.vectors);
-        let mut now = stamp(&folder);
-        let usable = slot.as_ref().is_some_and(|i| {
-            i.segment == parts.vectors && i.written == written && i.read <= last && i.stamp == now
-        });
-        if !usable {
-            let mut opened = open(db, parts, &folder);
-            let mut writing = false;
-            for _ in 0..TRIES {
-                writing = opened.is_err() && written_since(&folder, MOMENT);
-                if !writing {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(PAUSE));
-                now = stamp(&folder);
-                opened = open(db, parts, &folder);
-            }
-            let (files, broken) = match opened {
-                Ok(files) => (files, None),
-                Err(e) => (None, Some(format!("{e:#}"))),
-            };
-            *slot = Some(Self {
-                segment: parts.vectors.clone(),
-                written,
-                read: written,
-                files,
-                fresh: HashMap::new(),
-                replaced: HashSet::new(),
-                stamp: now,
-                writing: writing && broken.is_some(),
-                broken,
-                rows: 0,
-                missing: 0,
-            });
+        let usable = |i: &Self| i.read <= last && i.is_open(written, parts, palace);
+        if !slot.as_ref().is_some_and(usable) {
+            *slot = Some(Self::open(db, parts, palace)?);
         }
         let index = slot.as_mut().context("the index was just opened")?;
         index.catch_up(db, parts, last)?;
         index.read = last;
         // New drawers come with their vectors, so none are missed later that were not before.
-        if !usable || index.missing > 0 {
+        if index.missing > 0 {
             let sql = "SELECT count(*) FROM embeddings WHERE segment_id = ?1";
             let rows: i64 = db.query_row(sql, [&parts.table], |r| r.get(0))?;
             index.rows = rows as usize;
@@ -795,6 +811,13 @@ pub fn holds_files(folder: &Path) -> bool {
 /// Fails when the files of an index cannot be used. Returns whether there are any.
 pub fn check(db: &Connection, parts: &Parts, folder: &Path) -> Result<bool> {
     Ok(open(db, parts, folder)?.is_some())
+}
+
+/// How many vectors the files hold, deleted ones included.
+pub fn elements(folder: &Path) -> usize {
+    let mut header = [0; 28];
+    let read = file(folder, HEADER).and_then(|mut file| Ok(file.read_exact(&mut header)?));
+    read.map_or(0, |()| u64::from_le_bytes(header[20..].try_into().unwrap()) as usize)
 }
 
 /// Cuts off the empty room at the end of the files that hnswlib has just written, which can be half

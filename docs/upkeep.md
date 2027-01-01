@@ -76,6 +76,9 @@ by their words as long as that lasts, and does not start new files over the old 
 - If you stop it halfway, run it again. It goes on with what is left.
 - Embedding is the slow part, at about the speed of mining. All else takes seconds: on 4 CPU cores, an
   index of 7,500 drawers with a damaged header was back in 3 s.
+- If nothing is wrong, `repair --yes` updates Chroma's vector index when 1,000 writes or more wait for it.
+  Do that before MemPalace uses a large palace again, because it turns search by meaning off when too many
+  wait.
 - `--rebuild` makes the vector indexes again even when they look right. Chroma keeps the vectors of
   deleted drawers in its files and in memory. New drawers that RustyPalace files take their places, so
   the index does not grow while drawers come and go. MemPalace does not do that. `check` says when there

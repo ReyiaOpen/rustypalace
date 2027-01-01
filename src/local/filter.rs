@@ -9,8 +9,9 @@ use serde_json::Value;
 pub enum Plan {
     /// First finds all rows with the value. For lists and counts.
     Find,
-    /// The same, but goes through the drawers by id. For a page of a list with many.
-    Page,
+    /// Finds the rows with the texts of the filter, and looks at each of their drawers for the
+    /// rest. For a filter with `leads`, next to which the rest can hold for millions.
+    Lead,
     /// Looks at one drawer at a time. For checking a few drawers.
     Check,
 }
@@ -38,7 +39,7 @@ impl Params {
 fn holds(plan: Plan, conditions: &[String]) -> String {
     match plan {
         // Chroma has an index for each kind of value but this one.
-        Plan::Find | Plan::Page if !conditions.iter().any(|c| c.contains("bool_value")) => {
+        Plan::Find | Plan::Lead if !conditions.iter().any(|c| c.contains("bool_value")) => {
             let rows: Vec<String> = conditions
                 .iter()
                 .map(|c| format!("SELECT m.id FROM embedding_metadata m WHERE {c}"))
@@ -97,6 +98,14 @@ fn operator(
     plan: Plan,
     params: &mut Params,
 ) -> Result<String> {
+    let texts = match value {
+        Value::Array(list) => list.iter().all(Value::is_string),
+        one => one.is_string(),
+    };
+    let plan = match plan {
+        Plan::Lead if !(texts && ["$eq", "$in"].contains(&op)) => Plan::Check,
+        plan => plan,
+    };
     let one = std::slice::from_ref(value);
     let listed = || value.as_array().ok_or_else(|| anyhow::anyhow!("$in and $nin take a list"));
     Ok(match op {
@@ -149,9 +158,12 @@ fn operator(
     })
 }
 
+/// Names of metadata with texts.
+pub type Lead<'a> = Vec<(&'a str, &'a str)>;
+
 /// The names and texts of which a drawer under `filter` has at least one, such as its file or its
 /// wing. One list for each condition that has to hold, as far as it can be told this way.
-pub fn leads(filter: &Value) -> Vec<Vec<(&str, &str)>> {
+pub fn leads(filter: &Value) -> Vec<Lead<'_>> {
     let mut out = Vec::new();
     for (key, value) in filter.as_object().into_iter().flatten() {
         let items = || value.as_array().into_iter().flatten();
