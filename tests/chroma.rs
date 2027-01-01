@@ -283,6 +283,108 @@ async fn the_kept_counts_stay_true() {
     assert_eq!(truth(&p).await, before);
 }
 
+/// A server updates the index on the side, while others write and search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_go_on_while_the_index_is_updated() {
+    let (_old, folder) = unpack();
+    let s = settings(&folder, &["--embedder", "hash"]);
+    let p = Arc::new(Palace::open(&s).await.unwrap());
+    p.store.chroma.as_ref().unwrap().local.stay();
+    let vector = |i: usize, k: usize| -> Vec<f32> {
+        let mut rng = rand::rngs::StdRng::seed_from_u64((i * 1_000 + k) as u64);
+        (0..384).map(|_| rng.random_range(-1.0..1.0)).collect()
+    };
+    let writers = (0..6).map(|i| {
+        let p = p.clone();
+        tokio::spawn(async move {
+            for k in 0..40 {
+                let id = format!("n{i}-{k}");
+                let rows = [drawer(&id, &id, json!({"wing": "new"}))];
+                let model = rustypalace::embed::HASH_NAME;
+                p.store.upsert(model, &rows, vec![vector(i, k)], Change::default()).await.unwrap();
+                if k % 4 == 0 {
+                    p.store.delete(&[format!("n{i}-{}", k / 2)]).await.unwrap();
+                }
+                let found = p.store.nearest(&vector(i, k), 1, &Query::default()).await.unwrap();
+                assert!(found[0].id == id || k == 0, "{id}: {}", found[0].id);
+            }
+        })
+    });
+    for writer in writers.collect::<Vec<_>>() {
+        writer.await.unwrap();
+    }
+    // Waits for an update that is still under way.
+    let chroma = p.store.chroma.as_ref().unwrap();
+    chroma.finish_index().unwrap();
+    let about = p.store.describe().await.unwrap();
+    let index = &about["vector_index"];
+    assert_eq!(index["writes_waiting"], 0, "{about}");
+    let count = p.store.count(&Query::default()).await.unwrap();
+    assert_eq!(index["vectors"], count, "{about}");
+    // From the files alone.
+    let p = Palace::open(&s).await.unwrap();
+    for (i, k) in [(0, 39), (3, 21), (5, 33)] {
+        let found = p.store.nearest(&vector(i, k), 1, &Query::default()).await.unwrap();
+        assert_eq!(found[0].id, format!("n{i}-{k}"));
+    }
+}
+
+/// Lists and counts take other ways through a wing with many drawers than through a small one.
+#[tokio::test]
+async fn pages_of_a_large_wing() {
+    let (_old, folder) = unpack();
+    let p = Palace::open(&settings(&folder, &["--embedder", "hash"])).await.unwrap();
+    let mut all = Vec::new();
+    for i in 0..7_000_usize {
+        let (wing, room) = (if i % 20 == 0 { "small" } else { "large" }, format!("r{}", i % 3));
+        let id = match i % 50 {
+            7 => format!("own-{i}"), // Not every id begins with the wing.
+            _ => format!("drawer_{wing}_{room}_{:04}", i * 7_919 % 7_000),
+        };
+        let mut meta = json!({"wing": wing, "room": room, "chunk_index": i % 4});
+        if i % 5 == 0 {
+            meta["parent_drawer_id"] = format!("p{i}").into();
+        }
+        all.push(drawer(&id, "x", meta));
+    }
+    let mut vector = vec![0.0; 384];
+    vector[0] = 1.0;
+    for rows in all.chunks(1_000) {
+        let model = rustypalace::embed::HASH_NAME;
+        let vectors = vec![vector.clone(); rows.len()];
+        p.store.upsert(model, rows, vectors, Change::default()).await.unwrap();
+    }
+    all.sort_by(|a, b| a.id.cmp(&b.id));
+    let entry = json!({"$or": [{"parent_drawer_id": {"$exists": false}}, {"chunk_index": 0}]});
+    for (wing, room) in
+        [("large", None), ("small", None), ("large", Some("r1")), ("small", Some("r2"))]
+    {
+        let is_entry = |d: &NewDrawer| {
+            !d.metadata.contains_key("parent_drawer_id") || d.metadata["chunk_index"] == 0
+        };
+        let covered = |d: &&NewDrawer| {
+            d.metadata["wing"] == wing
+                && room.is_none_or(|room| d.metadata["room"] == room)
+                && is_entry(d)
+        };
+        let want: Vec<&str> = all.iter().filter(covered).map(|d| d.id.as_str()).collect();
+        let mut scope = json!({"wing": wing});
+        if let Some(room) = room {
+            scope["room"] = room.into();
+        }
+        let mut query = Query::filter(json!({"$and": [entry, scope]}));
+        assert_eq!(p.store.count(&query).await.unwrap() as usize, want.len());
+        for offset in [0, 50, want.len() - 30] {
+            let page = p.store.list(&query, Some(50), offset as i64, false).await.unwrap();
+            let page: Vec<&str> = page.iter().map(|d| d.id.as_str()).collect();
+            assert_eq!(page, want[offset..want.len().min(offset + 50)], "{wing} {room:?} {offset}");
+        }
+        query.after = Some(want[99].to_owned());
+        let page = p.store.list(&query, Some(5), 0, false).await.unwrap();
+        assert_eq!(page.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), want[100..105]);
+    }
+}
+
 #[tokio::test]
 async fn one_program_mines_at_a_time() {
     let folder = tempfile::tempdir().unwrap();

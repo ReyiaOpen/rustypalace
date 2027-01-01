@@ -4,6 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use super::filter::{Params, Plan, leads, to_sql};
+use super::filter::{Lead, Params, Plan, leads, to_sql};
 use super::index::{Index, floats};
 use super::{Local, counts, lock::Turn, sync};
 use crate::cache::Cache;
@@ -125,14 +126,26 @@ impl Local {
         Ok(Some((db, lists)))
     }
 
-    fn tend(&self, name: &str, turn: &Turn) {
-        if let Err(e) = sync::tend(self, name, turn) {
+    fn tend(self: &Arc<Self>, name: &str, turn: &Arc<Turn>) {
+        match sync::is_due(self, name, turn) {
+            Ok(false) => {}
+            Ok(true) if self.stays.load(Ordering::Relaxed) => {
+                let (local, name, turn) = (self.clone(), name.to_owned(), turn.clone());
+                std::thread::spawn(move || local.warn_of(sync::tend(&local, &name, &turn)));
+            }
+            Ok(true) => self.warn_of(sync::tend(self, name, turn)),
+            Err(e) => self.warn_of(Err(e)),
+        }
+    }
+
+    fn warn_of(&self, done: Result<()>) {
+        if let Err(e) = done {
             self.warn(format!("Chroma's vector index was not brought up to date: {e:#}"));
         }
     }
 
     /// Brings all vector indexes up to date for which enough writes wait.
-    pub(super) fn tend_all(&self, turn: &Turn) {
+    pub(super) fn tend_all(self: &Arc<Self>, turn: &Arc<Turn>) {
         let names = || -> Result<Vec<String>> {
             let Some((db, _)) = self.chroma()? else { return Ok(Vec::new()) };
             let mut find = db.prepare("SELECT name FROM collections ORDER BY name")?;
@@ -744,7 +757,7 @@ impl Collection {
     }
 
     /// Brings the vector index up to date when enough writes wait for it.
-    fn tend(&self, turn: &Turn) {
+    fn tend(&self, turn: &Arc<Turn>) {
         self.local.tend(&self.name, turn);
     }
 
@@ -986,17 +999,30 @@ impl Reader {
     /// The conditions for the memories that a query covers.
     fn covers(&self, query: &Query, plan: Plan, p: &mut Params) -> Result<String> {
         let segment = p.push(self.parts.table.clone());
+        let several = query.filter.as_ref().map_or(0, |f| leads(f).len());
+        let plan = if plan == Plan::Find && several > 0 { Plan::Lead } else { plan };
         let mut sql = match plan {
-            Plan::Find if query.filter.as_ref().is_some_and(|f| !leads(f).is_empty()) => {
-                format!("{} AND NOT {}", found_in(&segment), bookkeeping(&segment))
-            }
-            Plan::Find | Plan::Page => {
+            Plan::Lead => format!("{} AND NOT {}", found_in(&segment), bookkeeping(&segment)),
+            Plan::Find => {
                 format!("e.segment_id = {segment} AND NOT {}", bookkeeping(&segment))
             }
             Plan::Check => format!("e.segment_id = {segment} AND NOT {BOOKKEEPING}"),
         };
+        let mut rest = plan;
+        if several > 1
+            && plan == Plan::Lead
+            && let Some((lead, _)) = self.lead(query)?
+        {
+            // The others can hold for millions, as a room can that many wings have.
+            let lead = p.push(serde_json::to_string(&lead)?);
+            sql += &format!(
+                " AND e.id IN (SELECT m.id FROM json_each({lead}) v CROSS JOIN embedding_metadata m
+                     WHERE m.key = v.value ->> 0 AND m.string_value = v.value ->> 1)"
+            );
+            rest = Plan::Check;
+        }
         if let Some(filter) = &query.filter {
-            sql += &format!(" AND {}", to_sql(filter, plan, p)?);
+            sql += &format!(" AND {}", to_sql(filter, rest, p)?);
         }
         for (bound, op) in [(query.since, ">="), (query.before, "<")] {
             if let Some(at) = bound {
@@ -1010,18 +1036,40 @@ impl Reader {
         Ok(sql)
     }
 
-    /// Whether a filter covers so few drawers that to sort them takes no time.
-    fn is_narrow(&self, query: &Query) -> Result<bool> {
+    /// The names of which every drawer under the filter of a query has one, and whether they have
+    /// so few that to sort them takes no time. The narrowest if there are several, such as a wing
+    /// and a room.
+    fn lead<'a>(&self, query: &'a Query) -> Result<Option<(Lead<'a>, bool)>> {
         let mut find = self.db.prepare(
             "SELECT count(*) < ?2 FROM (SELECT 1 FROM json_each(?1) v CROSS JOIN embedding_metadata m
                  WHERE m.key = v.value ->> 0 AND m.string_value = v.value ->> 1 LIMIT ?2)",
         )?;
-        for any in query.filter.iter().flat_map(leads) {
+        let mut all = query.filter.iter().flat_map(leads);
+        let first = all.next();
+        for any in first.iter().cloned().chain(all) {
             if find.query_row((serde_json::to_string(&any)?, FEW as i64 / 10), |r| r.get(0))? {
-                return Ok(true);
+                return Ok(Some((any, true)));
             }
         }
-        Ok(false)
+        Ok(first.map(|first| (first, false)))
+    }
+
+    /// Looks for a page of a list among the next drawers by id. The ids of most drawers begin with
+    /// their wing and room, so a page that follows another one is there. May find too few.
+    fn walk(&self, query: &Query, limit: i64, offset: i64) -> Result<Vec<Drawer>> {
+        let mut p = Params::default();
+        let filter = self.covers(query, Plan::Check, &mut p)?;
+        let after = p.push(query.after.clone().unwrap_or_default());
+        let (limit, offset) = (p.push(limit), p.push(offset));
+        let sql = format!(
+            "SELECT e.id, e.embedding_id FROM (
+                 SELECT id, segment_id, embedding_id FROM embeddings
+                 WHERE segment_id = '{}' AND embedding_id > {after}
+                 ORDER BY embedding_id LIMIT 20000) e
+             WHERE {filter} ORDER BY e.embedding_id LIMIT {limit} OFFSET {offset}",
+            self.parts.table
+        );
+        self.drawers(&sql, &p)
     }
 
     /// The wings and rooms of the memories under `filter`, by id.
@@ -1248,6 +1296,15 @@ pub fn field(key: &str, p: &mut Params) -> String {
 impl Collection {
     /// Opens the collection for reading. `None` when nothing was ever filed there.
     pub fn read(&self) -> Result<Option<Reader>> {
+        self.begin(false)
+    }
+
+    /// The same, for work that needs the vector index.
+    fn read_index(&self) -> Result<Option<Reader>> {
+        self.begin(true)
+    }
+
+    fn begin(&self, with_index: bool) -> Result<Option<Reader>> {
         let Some((mut db, lists)) = self.local.chroma()? else { return Ok(None) };
         let Some(parts) = find(&db, &self.name, lists)? else { return Ok(None) };
         let waiting = "SELECT EXISTS (SELECT 1 FROM embeddings_queue
@@ -1258,8 +1315,13 @@ impl Collection {
             catch_up(&tx, &parts)?;
             self.local.commit(tx)?;
         }
-        // Everything that is read sees the database as it is now.
-        db.execute_batch("BEGIN")?;
+        if with_index {
+            self.open_index(&db, &parts)?;
+        }
+        // Everything that is read sees the database as it is now. SQLite waits for writers at the
+        // first read, so that is done here. A reader that waited later, when it has the vector
+        // index, would keep others from it for which the writer waits.
+        db.execute_batch("BEGIN; SELECT 1 FROM max_seq_id LIMIT 1;")?;
         Ok(Some(Reader { db, parts }))
     }
 
@@ -1310,7 +1372,7 @@ impl Collection {
     /// Some texts with their vectors.
     pub fn examples(&self, count: i64) -> Result<Vec<(String, Vec<f32>)>> {
         let drawers = self.sample(&Query::default(), count, 0)?;
-        let Some(r) = self.read()?.filter(|_| !drawers.is_empty()) else { return Ok(vec![]) };
+        let Some(r) = self.read_index()?.filter(|_| !drawers.is_empty()) else { return Ok(vec![]) };
         self.with_index(&r, |index| {
             let mut out = Vec::new();
             for d in drawers {
@@ -1384,9 +1446,17 @@ impl Collection {
             );
             return r.drawers(&sql, &p);
         }
+        if !recent
+            && let Some(limit) = limit
+            && !r.lead(query)?.is_some_and(|(_, narrow)| narrow)
+        {
+            let found = r.walk(query, limit, offset)?;
+            if found.len() as i64 == limit {
+                return Ok(found);
+            }
+        }
         let mut p = Params::default();
-        let page = limit.is_some() && !recent && !r.is_narrow(query)?;
-        let filter = r.covers(query, if page { Plan::Page } else { Plan::Find }, &mut p)?;
+        let filter = r.covers(query, Plan::Find, &mut p)?;
         let order = match recent {
             true => format!("instant({}) DESC NULLS LAST, ", field("filed_at", &mut p)),
             false => String::new(),
@@ -1446,6 +1516,25 @@ impl Collection {
 
     // ------------------------------------------------------------ search
 
+    /// Opens the files of the vector index if they are not. This is done before a search begins to
+    /// read the database, because nobody can write while it does.
+    fn open_index(&self, db: &Connection, parts: &Parts) -> Result<()> {
+        let slot = self.local.index(&self.name);
+        let is_open = || {
+            let held = slot.read().unwrap_or_else(|e| e.into_inner());
+            Index::is_open(&held, db, parts, &self.local.folder)
+        };
+        if is_open()? {
+            return Ok(());
+        }
+        let _one = self.local.opening.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_open()? {
+            let index = Index::open(db, parts, &self.local.folder)?;
+            *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(index);
+        }
+        Ok(())
+    }
+
     /// Runs `work` with the vector index of this collection, after reading what is new.
     fn with_index<T>(&self, r: &Reader, work: impl FnOnce(&Index) -> Result<T>) -> Result<T> {
         let slot = self.local.index(&self.name);
@@ -1468,7 +1557,7 @@ impl Collection {
 
     /// What is wrong with the vector index, when search misses drawers because of it.
     pub fn index_problem(&self) -> Result<Option<String>> {
-        let Some(r) = self.read()? else { return Ok(None) };
+        let Some(r) = self.read_index()? else { return Ok(None) };
         self.with_index(&r, |index| Ok(index.problem()))
     }
 
@@ -1479,7 +1568,7 @@ impl Collection {
         query: &Query,
         width: usize,
     ) -> Result<Vec<Drawer>> {
-        let Some(r) = self.read()?.filter(|_| limit > 0) else { return Ok(vec![]) };
+        let Some(r) = self.read_index()?.filter(|_| limit > 0) else { return Ok(vec![]) };
         let few = match query.is_filtered() {
             true => {
                 let mut p = Params::default();
@@ -1524,7 +1613,7 @@ impl Collection {
         ids: &[String],
         limit: usize,
     ) -> Result<Vec<(String, f64)>> {
-        let Some(r) = self.read()? else { return Ok(vec![]) };
+        let Some(r) = self.read_index()? else { return Ok(vec![]) };
         self.with_index(&r, |index| index.among(vector, ids, limit))
     }
 
@@ -1543,8 +1632,12 @@ impl Collection {
         fit: &(impl Fn(&mut Cache) + Sync),
     ) -> Result<(String, i64)> {
         const PART: i64 = 20_000;
-        let mut index = None;
+        let mut index;
         let (segment, seen) = {
+            let (db, lists) = self.local.chroma()?.context("the palace is gone")?;
+            let parts = find(&db, &self.name, lists)?.context("the palace is gone")?;
+            index = Some(Index::open(&db, &parts, &self.local.folder)?);
+            drop(db);
             let r = self.read()?.context("the palace is gone")?;
             Index::refresh(&mut index, &r.db, &r.parts, &self.local.folder)?;
             (r.parts.table.clone(), applied(&r.db, &r.parts.table)?)
@@ -1660,7 +1753,7 @@ impl Collection {
     }
 
     pub fn fresh(&self, ids: &[String]) -> Result<Vec<Fresh>> {
-        self.fresh_in(&self.read()?.context("the palace is gone")?, ids)
+        self.fresh_in(&self.read_index()?.context("the palace is gone")?, ids)
     }
 
     fn fresh_in(&self, r: &Reader, ids: &[String]) -> Result<Vec<Fresh>> {
@@ -1682,7 +1775,8 @@ impl Collection {
         limit: usize,
         query: &Query,
     ) -> Result<Vec<Drawer>> {
-        let Some(r) = self.read()? else { return Ok(vec![]) };
+        let reader = if vector.is_some() { self.read_index() } else { self.read() };
+        let Some(r) = reader? else { return Ok(vec![]) };
         // Chroma's index finds parts of words, and only those of three letters or more.
         let long: Vec<String> = tokens
             .iter()
@@ -1728,7 +1822,7 @@ impl Collection {
     }
 
     pub fn average(&self, ids: &[String]) -> Result<Option<Vec<f32>>> {
-        let Some(r) = self.read()? else { return Ok(None) };
+        let Some(r) = self.read_index()? else { return Ok(None) };
         let known = self.known(ids)?;
         self.with_index(&r, |index| {
             let (mut sum, mut n): (Vec<f32>, usize) = (vec![], 0);
@@ -1744,7 +1838,7 @@ impl Collection {
 
     /// Finds which of `vectors` each drawer is closest to.
     pub fn closest(&self, query: &Query, vectors: &[Vec<f32>]) -> Result<Vec<Closest>> {
-        let Some(r) = self.read()? else { return Ok(vec![]) };
+        let Some(r) = self.read_index()? else { return Ok(vec![]) };
         let mut p = Params::default();
         let (room, source) = (field("room", &mut p), field("source_file", &mut p));
         let filter = r.covers(query, Plan::Find, &mut p)?;
@@ -1780,7 +1874,7 @@ impl Collection {
             "drawers": self.count(&Query::default())?,
             "database_bytes": size,
         });
-        if let Some(r) = self.read()? {
+        if let Some(r) = self.read_index()? {
             let sql = "SELECT count(*) FROM embeddings_queue WHERE topic = ?1 AND seq_id > ?2
                        AND (vector IS NOT NULL OR operation = 3)";
             let done = applied(&r.db, &r.parts.vectors)?;

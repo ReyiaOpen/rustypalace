@@ -131,7 +131,7 @@ impl Collection {
     pub fn repair_index(&self, again: bool) -> Result<(bool, Vec<String>)> {
         let local = &self.local;
         let turn = local.turn()?;
-        let _writing = turn.write()?;
+        let _writing = turn.write_all()?;
         let Some((db, lists)) = local.chroma()? else { return Ok((false, vec![])) };
         let Some(parts) = find(&db, self.name(), lists)? else { return Ok((false, vec![])) };
         let (options, to) = (Options::read(&db, &parts)?, applied(&db, &parts.table)?);
@@ -167,7 +167,7 @@ impl Collection {
             }
             set_applied(&db, &parts.vectors, first.map_or(to, |first| first - 1))?;
             drop(db);
-            update(local, &parts, &options, to)?;
+            update(local, &parts, &options, to, None)?;
             state.missing.retain(|id| !queue.contains_key(id));
             return Ok((true, state.missing));
         }
@@ -201,6 +201,11 @@ impl Collection {
         }
         rebuild(local, db, &parts, &options, &vectors, rest.as_ref(), to)?;
         Ok((true, lost))
+    }
+
+    /// Whether so many writes wait for the vector index that MemPalace would not search it.
+    pub fn index_lags(&self) -> Result<bool> {
+        sync::lags(&self.local, self.name())
     }
 
     /// Puts every waiting write into the vector index.

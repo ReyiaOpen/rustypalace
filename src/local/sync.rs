@@ -90,40 +90,54 @@ struct Fate {
     last: i64,
 }
 
-/// Updates the index when enough writes wait. The caller has the turn to write.
-pub fn tend(local: &Local, name: &str, turn: &Turn) -> Result<()> {
-    let Some((db, lists)) = local.chroma()? else { return Ok(()) };
-    let Some(parts) = find(&db, name, lists)? else { return Ok(()) };
+/// How many writes wait before a large index is updated. An update copies all of its files and
+/// holds them in memory. Searches compare with the waiting ones one by one, which takes a few
+/// hundredths of a second for the most that there can be.
+const MOST: i64 = 100_000;
+
+/// Whether so many writes wait that the index must be updated.
+pub fn is_due(local: &Local, name: &str, turn: &Turn) -> Result<bool> {
+    let Some((db, lists)) = local.chroma()? else { return Ok(false) };
+    let Some(parts) = find(&db, name, lists)? else { return Ok(false) };
     let options = Options::read(&db, &parts)?;
     let (from, to) = (applied(&db, &parts.vectors)?, applied(&db, &parts.table)?);
     if to - from < options.threshold {
-        return Ok(());
+        return Ok(false);
     }
     let folder = local.folder.join(&parts.vectors);
+    let size = index::elements(&folder) as i64;
+    let mut enough = (size / 100).min(MOST).max(options.threshold);
+    if to - from < enough || turn.try_index().is_none() {
+        return Ok(false);
+    }
+    if *turn.long.lock().unwrap() || local.has_miners()? {
+        // While a mine goes on, the index can lag behind further.
+        enough = (size / 5).max(options.threshold).max(2_000);
+    }
     if local.refused.lock().unwrap().get(&parts.vectors) == Some(&stamp(&folder)) {
-        return Ok(()); // It is still as damaged as it was.
+        return Ok(false); // It is still as damaged as it was.
     }
+    // The numbers are shared with the other collections.
     let sql = "SELECT count(*) FROM embeddings_queue WHERE topic = ?1 AND seq_id > ?2";
-    let waiting: i64 = db.query_row(sql, (parts.topic(), from), |r| r.get(0))?;
-    if waiting < options.threshold {
-        return Ok(());
-    }
-    // While a mine goes on writing, each update of a large index would copy all of it.
-    let mining = *turn.long.lock().unwrap() || local.has_miners()?;
-    let sql = "SELECT count(*) FROM embeddings WHERE segment_id = ?1";
-    let enough = match mining {
-        true => {
-            let all: i64 = db.query_row(sql, [&parts.table], |r| r.get(0))?;
-            (all / 5).max(options.threshold).max(2_000)
-        }
-        false => options.threshold,
-    };
-    if waiting < enough {
-        return Ok(());
-    }
+    Ok(db.query_row(sql, (parts.topic(), from), |r| r.get::<_, i64>(0))? >= enough)
+}
+
+/// Whether more writes wait than Chroma itself would let.
+pub fn lags(local: &Local, name: &str) -> Result<bool> {
+    let Some((db, lists)) = local.chroma()? else { return Ok(false) };
+    let Some(parts) = find(&db, name, lists)? else { return Ok(false) };
+    let waiting = applied(&db, &parts.table)? - applied(&db, &parts.vectors)?;
+    Ok(waiting >= Options::read(&db, &parts)?.threshold)
+}
+
+/// Updates the index while other tasks of this process go on writing. Other programs wait.
+pub fn tend(local: &Local, name: &str, turn: &Turn) -> Result<()> {
+    let Some(_index) = turn.try_index() else { return Ok(()) };
+    let Some((db, lists)) = local.chroma()? else { return Ok(()) };
+    let Some(parts) = find(&db, name, lists)? else { return Ok(()) };
+    let (options, to) = (Options::read(&db, &parts)?, applied(&db, &parts.table)?);
     drop(db);
-    let _writing = turn.write()?;
-    update(local, &parts, &options, to)
+    update(local, &parts, &options, to, Some(turn))
 }
 
 /// Puts all waiting writes into the index, however few they are.
@@ -132,8 +146,8 @@ pub fn finish(local: &Local, name: &str, turn: &Turn) -> Result<()> {
     let Some(parts) = find(&db, name, lists)? else { return Ok(()) };
     let (options, to) = (Options::read(&db, &parts)?, applied(&db, &parts.table)?);
     drop(db);
-    let _writing = turn.write()?;
-    update(local, &parts, &options, to)
+    let _writing = turn.write_all()?;
+    update(local, &parts, &options, to, None)
 }
 
 /// Whether the index can be added to. Where it is damaged or gone, that is only so when no drawer
@@ -179,7 +193,15 @@ pub fn bring_back(local: &Local, parts: &Parts, folder: &Path) -> Result<PathBuf
     Ok(old)
 }
 
-pub fn update(local: &Local, parts: &Parts, options: &Options, to: i64) -> Result<()> {
+/// Puts the writes up to `to` into the index. With `turn`, others may write until the new index
+/// takes its place. Without, the caller has the turn to write.
+pub fn update(
+    local: &Local,
+    parts: &Parts,
+    options: &Options,
+    to: i64,
+    turn: Option<&Turn>,
+) -> Result<()> {
     let (db, _) = local.chroma()?.context("the palace is gone")?;
     let folder = local.folder.join(&parts.vectors);
     let work = local.folder.join(".mempalace");
@@ -233,7 +255,10 @@ pub fn update(local: &Local, parts: &Parts, options: &Options, to: i64) -> Resul
     fates.retain(|_, fate| fate.vector.is_some() || fate.dropped);
     room_for_copy(local, &folder)?;
 
-    if !fates.is_empty() {
+    let mut writing = None;
+    if fates.is_empty() {
+        writing = turn.map(Turn::write).transpose()?;
+    } else {
         let dimension = parts.dimension.context("the collection has no dimension")?;
         let fresh = work.join(format!("index-{}.new", parts.vectors));
         for leftover in [&fresh, &old] {
@@ -244,14 +269,20 @@ pub fn update(local: &Local, parts: &Parts, options: &Options, to: i64) -> Resul
         std::fs::create_dir_all(&fresh)?;
         let done =
             build(&db, options, dimension, &mut notes, &fates, had.then_some(&folder), &fresh)
-                .and_then(|()| exchange(&fresh, &folder, &old));
+                .and_then(|()| {
+                    writing = turn.map(Turn::write).transpose()?;
+                    exchange(&fresh, &folder, &old)
+                });
         if done.is_err() {
             let _ = std::fs::remove_dir_all(&fresh);
         }
         done?;
-        let _ = std::fs::remove_dir_all(&old);
     }
-    settle(local, db, parts, to)
+    set_applied(&db, &parts.vectors, to)?;
+    drop(writing);
+    let _ = std::fs::remove_dir_all(&old);
+    purge(db, parts, to, turn)?;
+    signal(local)
 }
 
 /// Fails when a second copy of an index would fill the disk.
@@ -261,24 +292,35 @@ fn room_for_copy(local: &Local, folder: &Path) -> Result<()> {
     disk::check(&local.folder, size, local.min_free, "a copy of the vector index")
 }
 
-/// Notes that the index holds all writes up to `to`, and tells MemPalace of it.
-fn settle(local: &Local, mut db: Connection, parts: &Parts, to: i64) -> Result<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    set_applied(&tx, &parts.vectors, to)?;
+/// Deletes the writes before `to` from the queue, if Chroma is told to. With `turn`, others may
+/// write in between.
+fn purge(mut db: Connection, parts: &Parts, to: i64, turn: Option<&Turn>) -> Result<()> {
     let sql = "SELECT json_extract(config_json_str, '$.automatically_purge')
                FROM embeddings_queue_config LIMIT 1";
-    let purge: Option<Option<bool>> = tx.query_row(sql, [], |r| r.get(0)).optional()?;
-    if purge.flatten().unwrap_or(false) {
+    let purge: Option<Option<bool>> = db.query_row(sql, [], |r| r.get(0)).optional()?;
+    if !purge.flatten().unwrap_or(false) {
+        return Ok(());
+    }
+    let mut more = true;
+    while more {
+        let _writing = turn.map(Turn::write).transpose()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Chroma keeps the last write, so that the numbers go on from there.
         let done = to.min(applied(&tx, &parts.table)?);
-        let sql = "DELETE FROM embeddings_queue WHERE topic = ?1 AND seq_id < ?2";
-        tx.execute(sql, (parts.topic(), done))?;
+        let sql = "DELETE FROM embeddings_queue WHERE seq_id IN (
+                       SELECT seq_id FROM embeddings_queue WHERE topic = ?1 AND seq_id < ?2
+                       ORDER BY seq_id LIMIT 2000)";
+        more = tx.execute(sql, (parts.topic(), done))? > 0;
+        tx.commit()?;
     }
-    tx.commit()?;
-    drop(db);
-    // MemPalace holds the index in memory, and opens it again when it sees a new time on the
-    // database. At the end of some calls it takes the time that the file has then as its own
-    // doing, so a change during such a call goes unseen. Hence the time changes more than once.
+    Ok(())
+}
+
+/// Tells MemPalace of a new index.
+fn signal(local: &Local) -> Result<()> {
+    // It holds the index in memory, and opens it again when it sees a new time on the database. At
+    // the end of some calls it takes the time that the file has then as its own doing, so a change
+    // during such a call goes unseen. Hence the time changes more than once.
     for pause in PAUSES {
         std::thread::sleep(Duration::from_millis(pause));
         touch(&local.database())?;
@@ -492,7 +534,9 @@ pub fn rebuild(
         let _ = std::fs::remove_dir_all(&fresh);
     }
     done?;
-    settle(local, db, parts, to)?;
+    set_applied(&db, &parts.vectors, to)?;
+    purge(db, parts, to, None)?;
+    signal(local)?;
     let _ = std::fs::remove_dir_all(&old);
     local.refused.lock().unwrap().remove(&parts.vectors);
     Ok(())

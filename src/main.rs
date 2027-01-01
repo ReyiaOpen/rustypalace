@@ -1096,8 +1096,11 @@ async fn start() -> Result<()> {
     Ok(())
 }
 
-/// Looks for changes to an encrypted palace while a server runs.
+/// Gets a palace ready for a server, and looks for changes to an encrypted one while it runs.
 fn watch(palace: &Arc<Palace>) {
+    if let Some(chroma) = &palace.store.chroma {
+        chroma.local.stay();
+    }
     let palace = palace.clone();
     tokio::spawn(async move { palace.store.watch_tallies().await });
 }

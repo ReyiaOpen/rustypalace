@@ -96,6 +96,14 @@ local model. Mining two changed files into this palace took just over 2 s.
   parts between which others can write. With 3 million, `status` then took 26 ms (median) while one program filed
   drawers all the time. It counts again after MemPalace has written, and you can delete the file at any time
   while no RustyPalace is running.
+- **Writes and searches go on while the vector index is updated.** An update copies all files of the index
+  and holds them in memory, so a server does it on the side, and not before 1,000 writes wait, or 1% of the
+  palace if that is more, and 100,000 at most. Searches find the waiting ones too. In a palace of 1 million
+  drawers the longest wait for a write during an update was 0.7 s, where it had been 19 s. Programs other than
+  that server wait until the update is done. If the server is stopped halfway, the old index stays, and a
+  later write updates it.
+- **The next page of a large wing takes as long as that of a small one.** With 8.4 million drawers, the first
+  page of a wing of 718,000 took 1.8 s, and 1,000 more with `after` took 0.06 s.
 - **Drawers are looked up by their file or wing directly.** To find the 20 drawers of one file among 8.4 million
   takes under 1 ms in the database.
 - PostgreSQL is the better place when several programs write at once, or when you want to choose the
