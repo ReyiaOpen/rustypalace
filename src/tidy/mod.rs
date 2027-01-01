@@ -43,6 +43,12 @@ fn load_plan<T: DeserializeOwned>(store: &Store, name: &str, first: &str) -> Res
     serde_json::from_slice(&text).with_context(|| format!("{} is not valid", path.display()))
 }
 
+/// Names a wing on the command line, where a name after a space must not start with a hyphen.
+fn wing_option(wing: &str) -> String {
+    let sign = if wing.starts_with('-') { '=' } else { ' ' };
+    format!("--wing{sign}{wing}")
+}
+
 /// Drawers of one collection that get another wing or room.
 struct Move<'a> {
     store: &'a Store,

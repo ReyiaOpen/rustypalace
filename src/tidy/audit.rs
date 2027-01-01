@@ -9,6 +9,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::links::{Judged, judge};
+use super::wing_option;
 use super::wings::{project_key, wing_of};
 use crate::graph;
 use crate::kg::Graph;
@@ -209,8 +210,10 @@ fn findings(report: &Value) -> Vec<(&'static str, String)> {
             "naming",
             format!(
                 "{wing} holds chats of {} projects in {} drawers. \
-             Run `rustypalace wings split --wing {wing}`.",
-                mixed["projects"], mixed["drawers"]
+             Run `rustypalace wings split {}`.",
+                mixed["projects"],
+                mixed["drawers"],
+                wing_option(wing)
             ),
         ));
     }
