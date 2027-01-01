@@ -216,8 +216,8 @@ impl FileLock {
                 true => file.lock()?,
                 false => match file.try_lock() {
                     Ok(()) => {}
-                    Err(TryLockError::WouldBlock) => return Ok(None),
-                    Err(TryLockError::Error(e)) => return Err(e.into()),
+                    Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                    Err(fs::TryLockError::Error(e)) => return Err(e.into()),
                 },
             }
             // The one before may have removed the file while this one waited for it.
