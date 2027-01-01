@@ -995,6 +995,7 @@ impl Palace {
             filter: scope(wing.as_ref(), room.clone(), source),
             since: since.map(|v| parse_instant(v, "since")).transpose()?,
             before: before.map(|v| parse_instant(v, "before")).transpose()?,
+            wings: wing.as_ref().map(|w| w.names.clone()).unwrap_or_default(),
             ..Query::default()
         };
         let mut found: Vec<(Drawer, &str)> = Vec::new();

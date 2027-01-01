@@ -46,6 +46,26 @@ With 10 million drawers, a full index needs more memory to build than this machi
 candidates by their full vectors. It took 36 minutes to build with `maintenance_work_mem` at 7 GB, has
 3.3 GB, and found 98% of the 10 closest drawers in 46 ms.
 
+## Searching in one wing
+
+A search by meaning in a wing or room of up to 50,000 drawers compares all of them, so it misses none.
+In a larger one it uses the vector index, and looks further in it than a search of the whole palace.
+That depends on the counts that the triggers keep. Without them, PostgreSQL decides, and it can read a
+wing of any size.
+
+With 8.4 million drawers in 1,600 wings and a `binary` index, 120 searches in wings of all sizes and 24
+in the whole palace took this long, without the time that a model needs for the question:
+
+| | Median | 95th percentile | Slowest |
+| --- | --- | --- | --- |
+| In a wing | 39 ms | 158 ms | 351 ms |
+| In a wing, right after PostgreSQL started | 239 ms | 2.2 s | 3.3 s |
+| In the whole palace | 23 ms | 38 ms | 41 ms |
+
+In wings they found 88% of the 5 closest drawers, and in the whole palace 53%. That is worse than in the
+table above, probably because these made-up vectors form groups that hardly touch. `--exact` shows how
+the index does with yours.
+
 ## Adding and deleting many drawers
 
 - **Load first, build the index afterwards.** Adding to an `hnsw` index is slow: about 25 ms for each
@@ -73,3 +93,5 @@ with PostgreSQL 16 and pgvector 0.8.1 on the same machine. `shared_buffers` was 
 random words that are as frequent as in English. The vectors have 384 dimensions and are made up too:
 each lies near one of 20,000 topics. Real texts can be easier or harder to tell apart, so check with
 `--exact` before you rely on the percentages.
+
+The searches in one wing were measured on 1 January 2027 in the same way, on a processor at 2.30 GHz.
