@@ -20,7 +20,7 @@ use rustypalace::llm::{self, Llm};
 use rustypalace::local;
 use rustypalace::mcp::{self, Server};
 use rustypalace::mesh;
-use rustypalace::mine::{closets, project, query, split};
+use rustypalace::mine::{closets, feed, project, query, split};
 use rustypalace::palace::{Access, Palace};
 use rustypalace::setup;
 use rustypalace::sign::Signer;
@@ -193,6 +193,33 @@ enum Command {
         /// Keep running, and look for changes again after this many seconds.
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
         every: Option<u64>,
+    },
+    /// Run a program that fetches documents, and file what it prints: one line of JSON each.
+    ///
+    /// RustyPalace cuts the documents, finds the names in them, files only what changed and
+    /// remembers how far the program got. docs/miners.md describes the lines.
+    MineFrom {
+        /// Name for the miner. Its documents and its checkpoint are remembered under it.
+        name: String,
+        /// The program and its arguments, after `--`. Without one, the lines come from standard
+        /// input.
+        #[arg(last = true)]
+        command: Vec<String>,
+        /// Name recorded on each drawer.
+        #[arg(long, default_value = "mempalace")]
+        agent: String,
+        /// Stop after this many documents. 0 means all.
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Count what would be embedded, relabelled and deleted, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Start the program without the checkpoint of its last run.
+        #[arg(long)]
+        from_start: bool,
+        /// Follow a complete listing even if it removes a large part of a wing.
+        #[arg(long)]
+        delete_many: bool,
     },
     /// File every message of Claude Code transcripts that mining missed, one drawer each.
     Sweep { source: String },
@@ -895,6 +922,11 @@ async fn start() -> Result<()> {
                     Err(e) => tracing::warn!("{e:#}"),
                 }
             }
+        }
+        Command::MineFrom { name, command, agent, limit, dry_run, from_start, delete_many } => {
+            let options = feed::Options { agent, limit, dry_run, from_start, delete_many };
+            let result = feed::mine(&palace, &name, &command, options).await?;
+            done(&result, "not everything was done; see above")?;
         }
         Command::Sweep { source } => show(&palace.sweep(&source).await?),
         Command::Diary { folder, wing, force } => {

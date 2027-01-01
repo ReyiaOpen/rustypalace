@@ -17,7 +17,7 @@ use super::check::{integrity, is_damage, read_only};
 use super::chroma::FILE;
 use super::lock::FileLock;
 use super::salvage::open_damaged;
-use super::{Local, facts, index, log, replace, sync};
+use super::{Local, documents, facts, index, log, replace, sync};
 use crate::backup::{Contents, private};
 
 /// The parts of a backup: what was in the palace's folder, and what was beside it.
@@ -367,7 +367,8 @@ impl Local {
             }
         }
         // What came after the backup.
-        for (name, target) in [(FACTS, self.facts_file()), (LOG, self.folder.join(LOG))] {
+        let others = [LOG, documents::FILE].map(|name| (name, self.folder.join(name)));
+        for (name, target) in others.into_iter().chain([(FACTS, self.facts_file())]) {
             if !names.contains(name) && target.is_file() {
                 let mut db = Connection::open(&target)?;
                 db.busy_timeout(Duration::from_secs(30))?;

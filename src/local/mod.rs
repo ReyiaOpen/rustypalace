@@ -6,6 +6,7 @@ mod check;
 mod chroma;
 mod counts;
 pub mod disk;
+mod documents;
 mod facts;
 mod filter;
 mod index;
@@ -132,6 +133,32 @@ impl Local {
         })
     }
 
+    /// Keeps a second run of the same miner out. `None` when one is under way.
+    ///
+    /// Others can write meanwhile, but all programs hold updates of the vector index back.
+    pub fn miner(self: &Arc<Self>, name: &str) -> Result<Option<Miner>> {
+        let Some(own) = FileLock::get(&self.folder.join(format!("miner:{name}")), &self.state)?
+        else {
+            return Ok(None);
+        };
+        let at_work = self.miners()?;
+        at_work.lock_shared()?;
+        Ok(Some(Miner { local: self.clone(), at_work: Some(at_work), _own: own }))
+    }
+
+    /// The file that every miner at work has a shared lock on.
+    fn miners(&self) -> Result<std::fs::File> {
+        lock::file(&self.folder.join("miners"), &self.state)
+    }
+
+    fn has_miners(&self) -> Result<bool> {
+        match self.miners()?.try_lock() {
+            Ok(()) => Ok(false),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
     /// The turn to mine, which keeps other programs from writing until it is dropped. `None` when
     /// another program has it, or when this one is mining already.
     pub fn mining(self: &Arc<Self>) -> Result<Option<Mining>> {
@@ -144,6 +171,24 @@ impl Local {
         }
         drop(long);
         Ok(Some(Mining { local: self.clone(), turn }))
+    }
+}
+
+/// A miner at work, which takes the turn to write only for each write.
+pub struct Miner {
+    local: Arc<Local>,
+    at_work: Option<std::fs::File>,
+    _own: FileLock,
+}
+
+impl Drop for Miner {
+    /// Ends the mine. What it wrote goes into the vector index now, unless others go on.
+    fn drop(&mut self) {
+        drop(self.at_work.take());
+        blocking(|| match self.local.turn() {
+            Ok(turn) => self.local.tend_all(&turn),
+            Err(e) => tracing::warn!("the vector index is updated by a later write: {e:#}"),
+        });
     }
 }
 

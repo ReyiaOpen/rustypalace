@@ -105,8 +105,11 @@ pub fn tend(local: &Local, name: &str, turn: &Turn) -> Result<()> {
     }
     let sql = "SELECT count(*) FROM embeddings_queue WHERE topic = ?1 AND seq_id > ?2";
     let waiting: i64 = db.query_row(sql, (parts.topic(), from), |r| r.get(0))?;
-    // While this program goes on writing, each update of a large index would copy all of it.
-    let mining = *turn.long.lock().unwrap();
+    if waiting < options.threshold {
+        return Ok(());
+    }
+    // While a mine goes on writing, each update of a large index would copy all of it.
+    let mining = *turn.long.lock().unwrap() || local.has_miners()?;
     let sql = "SELECT count(*) FROM embeddings WHERE segment_id = ?1";
     let enough = match mining {
         true => {
