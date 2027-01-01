@@ -426,7 +426,8 @@ answer to the next call, until it is null. These pages do not get slower the fur
 **Names of wings** are kept as you write them, such as `PaperPlanes`, `garden-notes` or
 `wiki:~ann`. Filters ignore case and which separators a name has, and cover every spelling that is
 stored: `harbor` also finds `Harbor`. A `~` does count. If no wing has the name, the answer has a
-`note` that says so. `mine` still files folders under plain names, such as `my_app`.
+`note` that says so. `mine` still files folders under plain names, such as `my_app`. On the command line,
+write `--wing=-kite-lab` for a name that starts with a hyphen.
 
 ## Use it on several machines
 

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::audit::{GENERIC_ROOMS, drift_key};
-use super::{Move, load_plan, relocate, save_plan};
+use super::{Move, load_plan, relocate, save_plan, wing_option};
 use crate::llm::Llm;
 use crate::mine::Busy;
 use crate::palace::Palace;
@@ -194,7 +194,7 @@ impl Palace {
         Ok(json!({
             "wing": wing, "rooms": shown, "saved_to": path,
             "next": format!("edit that file if you like, then run \
-                             `rustypalace rooms apply --wing {wing}`"),
+                             `rustypalace rooms apply {}`", wing_option(&wing)),
         }))
     }
 
@@ -223,7 +223,7 @@ impl Palace {
     /// Moves a wing's drawers to the saved rooms, or tells what would move.
     pub async fn apply_rooms(&self, o: Apply) -> Result<Value> {
         let wing = self.store.one_wing(&o.wing).await?;
-        let first = format!("rustypalace rooms propose --wing {wing}");
+        let first = format!("rustypalace rooms propose {}", wing_option(&wing));
         let set: RoomSet = load_plan(&self.store, &format!("rooms-{wing}"), &first)?;
         ensure!(set.wing == wing, "the plan is for wing {}, not {wing}", set.wing);
         ensure!(!set.rooms.is_empty(), "the plan has no rooms");

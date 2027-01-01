@@ -67,10 +67,10 @@ pub fn sanitize_name(value: &str, field: &str) -> Result<String> {
 }
 
 /// The name of a wing to file in, kept as it is written. Wings may also use `:` and `~`, which
-/// wikis have in the names of their spaces.
+/// wikis have in the names of their spaces, and start with a hyphen, as some repositories do.
 pub fn sanitize_wing(value: &str) -> Result<String> {
     static SAFE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[\w~](?:[\w .'\-:~]*[\w.'\-:~])?$").unwrap());
+        LazyLock::new(|| Regex::new(r"^[\w~\-](?:[\w .'\-:~]*[\w.'\-:~])?$").unwrap());
     check_name(value, "wing", &SAFE)
 }
 
@@ -453,9 +453,12 @@ mod tests {
 
     #[test]
     fn wings_keep_their_names() {
-        for name in ["PaperPlanes", "garden-notes", "wiki:Team Notes", "wiki:~ann", "a.B"] {
+        for name in
+            ["PaperPlanes", "garden-notes", "-kite-lab", "wiki:Team Notes", "wiki:~ann", "a.B"]
+        {
             assert_eq!(sanitize_wing(name).unwrap(), name);
         }
+        assert_eq!(canonical_wing("-kite-lab").unwrap(), "kite_lab");
         for name in ["", "a/b", "a..b", "a\nb", "a\0", "<b>"] {
             assert!(sanitize_wing(name).is_err(), "{name:?}");
         }

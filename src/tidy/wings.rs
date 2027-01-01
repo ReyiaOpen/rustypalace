@@ -9,7 +9,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Move, load_plan, relocate, save_plan};
+use super::{Move, load_plan, relocate, save_plan, wing_option};
 use crate::mine::Busy;
 use crate::mine::registry::Registry;
 use crate::palace::Palace;
@@ -116,7 +116,7 @@ impl Palace {
     pub async fn split_wing(&self, wing: &str, yes: bool) -> Result<Value> {
         let wing = self.store.one_wing(wing).await?;
         let name = format!("split-{wing}");
-        let command = format!("rustypalace wings split --wing {wing}");
+        let command = format!("rustypalace wings split {}", wing_option(&wing));
         let _lock = match yes {
             true => Some(self.store.mining_lock().await?.ok_or(Busy)?),
             false => None,

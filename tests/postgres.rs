@@ -1865,6 +1865,7 @@ async fn a_wing_keeps_its_name_and_is_found_by_every_spelling() {
             ("Kite-Lib.Core", "zorb four"),
             ("wiki:~ann", "zorb five"),
             ("wiki:ann", "zorb six"),
+            ("-kite-lab", "zorb seven"),
         ] {
             let added = call(&p, "mempalace_add_drawer", add(wing, text)).await;
             assert_eq!(added["wing"], wing);
@@ -1876,6 +1877,8 @@ async fn a_wing_keeps_its_name_and_is_found_by_every_spelling() {
             ("kite_lib.core", 1),
             ("wiki:~Ann", 1),
             ("Wiki Ann", 1),
+            ("-kite-lab", 1),
+            ("Kite Lab", 1),
             ("wiki", 0),
         ] {
             let args = json!({"query": "zorb", "wing": filter, "candidate_strategy": "union"});
