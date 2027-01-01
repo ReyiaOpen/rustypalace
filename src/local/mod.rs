@@ -5,6 +5,7 @@ mod backup;
 mod check;
 mod chroma;
 pub mod disk;
+mod documents;
 mod facts;
 mod filter;
 mod index;
@@ -125,6 +126,11 @@ impl Local {
         Turn::wait(&self.folder, &self.state, lock::PATIENCE)?.map_err(|holder| {
             anyhow!("{holder} is writing this palace. Try again when it has finished")
         })
+    }
+
+    /// Keeps a second run of the same miner out. `None` when one is under way.
+    pub fn miner(&self, name: &str) -> Result<Option<FileLock>> {
+        FileLock::get(&self.folder.join(format!("miner:{name}")), &self.state)
     }
 
     /// The turn to mine, which keeps other programs from writing until it is dropped. `None` when

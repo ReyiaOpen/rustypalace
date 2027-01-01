@@ -5,6 +5,7 @@ pub mod cache;
 pub mod config;
 mod counts;
 pub mod create;
+pub mod documents;
 pub mod embed;
 pub mod engine;
 pub mod export;

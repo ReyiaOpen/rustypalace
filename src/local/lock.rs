@@ -167,16 +167,32 @@ pub struct FileLock {
 
 impl FileLock {
     pub fn wait(of: &Path, state: &Path) -> Result<Self> {
+        Ok(Self::take(of, state, true)?.expect("it was waited for"))
+    }
+
+    /// `None` when another program holds the lock.
+    pub fn get(of: &Path, state: &Path) -> Result<Option<Self>> {
+        Self::take(of, state, false)
+    }
+
+    fn take(of: &Path, state: &Path, wait: bool) -> Result<Option<Self>> {
         let locks = state.join("locks");
         std::fs::create_dir_all(&locks)?;
         let key = &sha256_hex(of.to_string_lossy().as_bytes())[..16];
         let path = locks.join(format!("{key}.lock"));
         loop {
             let file = open(&path, false)?;
-            file.lock()?;
+            match wait {
+                true => file.lock()?,
+                false => match file.try_lock() {
+                    Ok(()) => {}
+                    Err(TryLockError::WouldBlock) => return Ok(None),
+                    Err(TryLockError::Error(e)) => return Err(e.into()),
+                },
+            }
             // The one before may have removed the file while this one waited for it.
             if same_file(&file, &path) {
-                return Ok(Self { path, _file: file });
+                return Ok(Some(Self { path, _file: file }));
             }
         }
     }

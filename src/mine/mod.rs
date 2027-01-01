@@ -7,6 +7,7 @@ pub mod dates;
 pub mod decrypt;
 pub mod diary;
 pub mod entities;
+pub mod feed;
 pub mod filing;
 pub mod formats;
 pub mod general;
@@ -14,6 +15,7 @@ pub mod lang;
 pub mod media;
 pub mod project;
 pub mod query;
+pub mod refit;
 pub mod registry;
 pub mod source;
 pub mod spell;
@@ -136,6 +138,16 @@ struct Ready {
     content: String,
     /// Why nothing could be read, when that should not be tried again.
     problem: Option<anyhow::Error>,
+}
+
+/// Checks the name under which something is saved to be mined again.
+fn check_label(name: &str, of: &str) -> Result<()> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    ensure!(
+        !name.is_empty() && name.len() <= 64 && name.chars().all(plain),
+        "a {of}'s name may only use letters, digits, _ and - (64 at most)"
+    );
+    Ok(())
 }
 
 /// Loads the languages, the user's confirmed names and the words to ignore.
@@ -538,7 +550,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
 
     let mut links = json!({});
     if !o.dry_run && report.files > 0 {
-        links = connect(palace, mode, &report).await?;
+        links = connect(palace, mode, report.wings.keys()).await?;
     }
     let more = report.skipped.len().saturating_sub(20);
     report.skipped.truncate(20);
@@ -622,12 +634,16 @@ async fn store_file(
 }
 
 /// Finds names that occur together, and links wings that share names or topics.
-async fn connect(palace: &Palace, mode: Mode, report: &Report) -> Result<Value> {
+async fn connect(
+    palace: &Palace,
+    mode: Mode,
+    wings: impl Iterator<Item = &String> + Clone,
+) -> Result<Value> {
     let (store, settings) = (&palace.store, &palace.store.settings);
     let (mut hallways, mut topics, mut entities) = (0, 0, 0);
     let mut out = Map::new();
     let known = Registry::load(&settings.state_dir()).topics();
-    for wing in report.wings.keys() {
+    for wing in wings.clone() {
         let size = store.count(&Query::filter(json!({"wing": wing}))).await?;
         if mode != Mode::Extract {
             if settings.hallway_max_drawers > 0 && size > settings.hallway_max_drawers {
@@ -644,8 +660,12 @@ async fn connect(palace: &Palace, mode: Mode, report: &Report) -> Result<Value> 
             topics +=
                 graph::link_topics(store, wing, &known, settings.topic_tunnel_min_count).await?;
         }
-        if mode == Mode::Projects {
-            entities += graph::link_entities(store, wing).await?;
+    }
+    if mode == Mode::Projects {
+        // Once for all wings, because this reads the hallways of the whole palace.
+        let shared = graph::shared_entities(store).await?;
+        for wing in wings {
+            entities += graph::link_entities(store, wing, &shared).await?;
         }
     }
     out.insert("hallways".into(), hallways.into());
