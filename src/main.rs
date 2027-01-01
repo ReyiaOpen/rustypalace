@@ -780,7 +780,9 @@ async fn start() -> Result<()> {
         }
         Command::Import { options, .. } => {
             let source = import::Source::find(&palace.store.settings, &options)?;
-            show(&palace.import(source).await?);
+            let imported = palace.import(source).await?;
+            show(&imported);
+            warn(&imported);
         }
         Command::Mcp { read_only, light } => {
             let access = Access { write: !read_only, files: !read_only };
