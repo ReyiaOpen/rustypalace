@@ -14,7 +14,7 @@ use rustypalace::engine::{self, Build};
 use rustypalace::export;
 use rustypalace::graph;
 use rustypalace::hooks;
-use rustypalace::http::{self, HttpOptions};
+use rustypalace::http::{self, Files, HttpOptions};
 use rustypalace::import;
 use rustypalace::llm::{self, Llm};
 use rustypalace::mcp::{self, Server};
@@ -81,8 +81,13 @@ enum Command {
         /// Offer only the tools that read.
         #[arg(long)]
         read_only: bool,
+        /// Offer three tools that take short commands, in place of all. Their descriptions take
+        /// up less of a model's context.
+        #[arg(long)]
+        light: bool,
     },
-    /// Run the MCP server over HTTP.
+    /// Run the MCP server over HTTP: every tool at /mcp, and three that take commands at
+    /// /mcp/light.
     Serve {
         #[arg(long, env = "RUSTYPALACE_BIND", default_value = "127.0.0.1:8765")]
         bind: SocketAddr,
@@ -98,6 +103,16 @@ enum Command {
         /// Let callers with the full key mine and sync files on this machine.
         #[arg(long)]
         allow_files: bool,
+        /// PEM file with the server's certificate, and those between it and its authority. The
+        /// server then speaks HTTPS. A renewed certificate is taken up within a minute.
+        #[arg(long, env = "RUSTYPALACE_TLS_CERT", requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        /// PEM file with the key of the certificate.
+        #[arg(long, env = "RUSTYPALACE_TLS_KEY", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// Also listen here without TLS, such as 127.0.0.1:8765, for programs on this machine.
+        #[arg(long, env = "RUSTYPALACE_PLAIN_BIND", requires = "tls_cert")]
+        plain_bind: Option<SocketAddr>,
     },
     /// File a folder of code and documents, or chat transcripts.
     Mine {
@@ -767,17 +782,36 @@ async fn start() -> Result<()> {
             let source = import::Source::find(&palace.store.settings, &options)?;
             show(&palace.import(source).await?);
         }
-        Command::Mcp { read_only } => {
+        Command::Mcp { read_only, light } => {
             let access = Access { write: !read_only, files: !read_only };
             watch(&palace);
-            let service =
-                Server::new(palace.clone(), access).serve(rmcp::transport::stdio()).await?;
+            let server = Server::new(palace.clone(), access);
+            let server = if light { server.light() } else { server };
+            let service = server.serve(rmcp::transport::stdio()).await?;
             service.waiting().await?;
         }
-        Command::Serve { bind, api_key, read_key, allowed_hosts, allow_files } => {
+        Command::Serve {
+            bind,
+            api_key,
+            read_key,
+            allowed_hosts,
+            allow_files,
+            tls_cert,
+            tls_key,
+            plain_bind,
+        } => {
             let some = |k: Option<String>| k.filter(|k| !k.is_empty());
             let (api_key, read_key) = (some(api_key), some(read_key));
-            let options = HttpOptions { bind, api_key, read_key, allowed_hosts, allow_files };
+            let tls = tls_cert.zip(tls_key).map(|(cert, key)| Files { cert, key });
+            let options = HttpOptions {
+                bind,
+                api_key,
+                read_key,
+                allowed_hosts,
+                allow_files,
+                tls,
+                plain_bind,
+            };
             watch(&palace);
             http::serve(palace.clone(), options).await?;
         }

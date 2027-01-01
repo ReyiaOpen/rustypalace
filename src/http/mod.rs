@@ -1,15 +1,19 @@
 //! MCP over Streamable HTTP, a small JSON endpoint for each tool, and API keys.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+mod status;
+mod tls;
 
-use anyhow::{Result, bail};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, bail, ensure};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response, Sse, sse};
 use axum::routing::{get, post};
+use axum::serve::{Listener, ListenerExt};
 use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -17,12 +21,15 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::mcp::{self, Server};
 use crate::mesh;
 use crate::palace::{Access, Palace};
+use status::{Asked, Requests};
+pub use tls::Files;
 
 /// Holds a full batch of drawers.
 const MAX_BODY: usize = 64 * 1024 * 1024;
@@ -33,6 +40,10 @@ pub struct HttpOptions {
     pub read_key: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub allow_files: bool,
+    /// Serves HTTPS with this certificate.
+    pub tls: Option<Files>,
+    /// Where programs on this machine also find the server, without TLS.
+    pub plain_bind: Option<SocketAddr>,
 }
 
 /// Event streams that may be open at once. Each holds a connection and looks for news.
@@ -44,6 +55,7 @@ struct Shared {
     stop: CancellationToken,
     options: HttpOptions,
     hosts: Vec<String>,
+    requests: Mutex<Requests>,
 }
 
 fn same(given: &str, key: &Option<String>) -> bool {
@@ -107,15 +119,48 @@ async fn guard(State(s): State<Arc<Shared>>, mut request: Request<Body>, next: N
     next.run(request).await
 }
 
+/// Takes note of every request for `/statusz`.
+async fn note(State(s): State<Arc<Shared>>, request: Request<Body>, next: Next) -> Response {
+    let asked = Asked::new(&request);
+    let authenticated = request.headers().contains_key(header::AUTHORIZATION)
+        && access(request.headers(), &s.options).is_some();
+    let response = next.run(request).await;
+    s.requests.lock().unwrap().add(asked, response.status(), authenticated);
+    response
+}
+
+async fn statusz(State(s): State<Arc<Shared>>) -> Json<Value> {
+    let (store, options) = (&s.palace.store, &s.options);
+    let mut out = json!({
+        "ok": reachable(&s.palace).await,
+        "server": {
+            "name": "rustypalace", "version": env!("CARGO_PKG_VERSION"), "transport": "http",
+            "scheme": if options.tls.is_some() { "https" } else { "http" },
+            "bind_host": options.bind.ip(), "port": options.bind.port(),
+        },
+        "palace": {
+            "path_hash": hex::encode(&Sha256::digest(store.settings.palace_path())[..8]),
+            "backend": if store.chroma.is_some() { "chroma" } else { "pgvector" },
+        },
+        "writer": {"read_only": false, "write_queue_depth": s.palace.write_queue_depth()},
+        "event_streams": MAX_STREAMS - s.streams.available_permits(),
+    });
+    s.requests.lock().unwrap().describe(&mut out);
+    Json(out)
+}
+
+async fn reachable(palace: &Palace) -> bool {
+    let ping = tokio::time::timeout(std::time::Duration::from_secs(5), palace.store.ping());
+    ping.await.is_ok_and(|answer| answer.is_ok())
+}
+
 async fn health(State(s): State<Arc<Shared>>) -> Response {
-    let ping = s.palace.store.ping();
-    match tokio::time::timeout(std::time::Duration::from_secs(5), ping).await {
-        Ok(Ok(_)) => {
-            let depth = s.palace.write_queue_depth();
-            Json(json!({"status": "ok", "write_queue_depth": depth})).into_response()
-        }
-        _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "the storage of the palace is not reachable"),
+    if !reachable(&s.palace).await {
+        let message = "the storage of the palace is not reachable";
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, message);
     }
+    let depth = s.palace.write_queue_depth();
+    Json(json!({"status": "ok", "write_queue_depth": depth})).into_response()
 }
 
 async fn sync(
@@ -198,6 +243,10 @@ pub fn router(
     if options.api_key.is_some() && options.api_key == options.read_key {
         bail!("the read key must differ from the full key");
     }
+    if let Some(plain) = options.plain_bind {
+        ensure!(options.tls.is_some(), "--plain-bind adds to a server that uses TLS");
+        ensure!(plain.ip().is_loopback(), "--plain-bind must be an address of this machine alone");
+    }
     let mut hosts = vec!["localhost".to_owned(), "127.0.0.1".into(), "::1".into()];
     hosts.extend(options.allowed_hosts.iter().cloned());
     let config = StreamableHttpServerConfig::default()
@@ -209,56 +258,92 @@ pub fn router(
         .with_max_request_body_bytes(MAX_BODY)
         .with_cancellation_token(stop.clone());
     let server = Server::new(palace.clone(), Access { write: false, files: false });
-    let service = StreamableHttpService::new(
-        move || Ok(server.clone()),
-        LocalSessionManager::default().into(),
-        config,
-    );
+    let service = |server: Server| {
+        let sessions = LocalSessionManager::default();
+        StreamableHttpService::new(move || Ok(server.clone()), sessions.into(), config.clone())
+    };
+    let (light, full) = (service(server.clone().light()), service(server));
     let shared = Arc::new(Shared {
         palace,
         streams: Arc::new(Semaphore::new(MAX_STREAMS)),
         stop,
         options,
         hosts,
+        requests: Mutex::new(Requests::new()),
     });
     Ok(Router::new()
-        .route_service("/mcp", service)
+        .route_service("/mcp", full)
+        .route_service("/mcp/light", light)
         .route("/api/tools/{name}", post(tool))
         .route("/sync/{path}", get(sync))
         .route("/logstream/stream", get(events))
+        .route("/statusz", get(statusz))
         .layer(from_fn_with_state(shared.clone(), guard))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .route("/healthz", get(health))
         .route("/health", get(health))
+        .layer(from_fn_with_state(shared.clone(), note))
         .with_state(shared))
+}
+
+/// Answers the clients of one address until the server stops.
+async fn answer<L>(listener: L, app: Router, stop: CancellationToken) -> Result<()>
+where
+    L: Listener<Addr = SocketAddr>,
+{
+    // A wrapped listener is one whose clients' addresses axum passes on, whatever it is.
+    let listener = listener.tap_io(|_| {});
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app).with_graceful_shutdown(stop.cancelled_owned()).await?;
+    Ok(())
+}
+
+async fn listen(bind: SocketAddr) -> Result<TcpListener> {
+    TcpListener::bind(bind).await.with_context(|| format!("cannot listen on {bind}"))
 }
 
 pub async fn serve(palace: Arc<Palace>, options: HttpOptions) -> Result<()> {
     let stop = CancellationToken::new();
-    let bind = options.bind;
+    let (bind, plain_bind, tls) = (options.bind, options.plain_bind, options.tls.clone());
     let app = router(palace.clone(), options, stop.clone())?;
+    let main = listen(bind).await?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let mut urls = vec![format!("{scheme}://{}/mcp", main.local_addr()?)];
+    let secure = tls.map(tls::Files::open).transpose()?;
+    let plain = match plain_bind {
+        Some(address) => Some(listen(address).await?),
+        None => None,
+    };
+    if let Some(plain) = &plain {
+        urls.push(format!("http://{}/mcp", plain.local_addr()?));
+    }
     if palace.store.settings.sync_interval > 0.0 {
         tokio::spawn(mesh::run(palace.clone(), stop.clone()));
     }
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     // Counting the drawers takes long the first time in a large palace, so do not leave it to the
     // first client.
-    let counting = palace.clone();
     tokio::spawn(async move {
-        if let Err(error) = counting.store.taxonomy().await {
+        if let Err(error) = palace.store.taxonomy().await {
             tracing::debug!("cannot count the drawers: {error:#}");
         }
     });
-    tracing::info!("MCP server on http://{}/mcp", listener.local_addr()?);
-    let shutdown = async move {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("signal handlers can be installed");
+    tracing::info!("MCP server on {}", urls.join(" and "));
+    let stopping = stop.clone();
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::spawn(async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
         }
-        stop.cancel();
+        stopping.cancel();
+    });
+    let Some(certificate) = secure else { return answer(main, app, stop).await };
+    let also = async {
+        match plain {
+            Some(plain) => answer(plain, app.clone(), stop.clone()).await,
+            None => Ok(()),
+        }
     };
-    axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
+    tokio::try_join!(answer(certificate.listen(main), app.clone(), stop.clone()), also)?;
     Ok(())
 }

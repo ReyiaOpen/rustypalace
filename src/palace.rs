@@ -23,8 +23,9 @@ use crate::mine::project::{Target, pack};
 use crate::mine::{self, Options};
 use crate::store::{Change, Drawer, NewDrawer, Query, SUMMARIES, Store, Wing};
 use crate::text::{
-    ID_RECIPE, bm25, drawer_id, now_iso, parse_instant, preview, sanitize_content, sanitize_fact,
-    sanitize_name, sanitize_temporal, sanitize_wing, sha256_hex, split_chars, wing_slug,
+    ID_RECIPE, bm25, drawer_id, focus, now_iso, parse_instant, preview, sanitize_content,
+    sanitize_fact, sanitize_name, sanitize_temporal, sanitize_wing, sha256_hex, split_chars,
+    wing_slug,
 };
 
 pub const PROTOCOL: &str = "\
@@ -984,7 +985,8 @@ impl Palace {
 
     pub async fn search(&self, a: &Args) -> Result<Value> {
         let (since, before) = (a.opt("since"), a.opt("before"));
-        let text: String = a.str("query")?.trim().chars().take(250).collect();
+        let asked = a.str("query")?.trim();
+        let text = focus(asked).to_owned();
         let limit = a.int("limit", 5, 1, 100);
         let strategy = a.opt("candidate_strategy").unwrap_or("vector");
         let media = a.flag("include_media", false);
@@ -1105,6 +1107,13 @@ impl Palace {
             "candidate_strategy": strategy, "distance_metric": "cosine", "total_before_filter": total,
             "filtered_by_max_distance": total - kept, "results": results,
         });
+        if text != asked {
+            out["query_sanitized"] = true.into();
+            out["sanitizer"] = json!({
+                "original_length": asked.chars().count(), "clean_length": text.chars().count(),
+                "clean_query": text,
+            });
+        }
         note_wing(&mut out, wing.as_ref());
         if !warnings.is_empty() {
             out["warnings"] = json!(warnings);
@@ -1389,7 +1398,16 @@ impl Palace {
                 note_wing(&mut out, wing.as_ref());
                 out
             }
-            "mempalace_get_taxonomy" => json!({"taxonomy": store.taxonomy().await?}),
+            "mempalace_get_taxonomy" => {
+                let wing = store.wing(a.opt("wing")).await?;
+                let mut taxonomy = store.taxonomy().await?;
+                if let Some(wing) = &wing {
+                    taxonomy.retain(|name, _| wing.names.contains(name));
+                }
+                let mut out = json!({"taxonomy": taxonomy});
+                note_wing(&mut out, wing.as_ref());
+                out
+            }
             "mempalace_get_aaak_spec" => json!({"aaak_spec": AAAK}),
             "rustypalace_pg_status" => store.describe().await?,
 

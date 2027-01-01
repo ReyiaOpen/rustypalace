@@ -38,9 +38,10 @@ pub(super) fn make_words(db: &Connection) -> Result<usize> {
     db.execute_batch(&format!(
         "CREATE VIRTUAL TABLE {WORDS} USING fts5(string_value, tokenize='trigram')"
     ))?;
+    // The `+` keeps SQLite from looking the key up, and then sorting all texts in a temporary file.
     let sql = format!(
         "INSERT INTO {WORDS} (rowid, string_value) SELECT id, string_value
-         FROM embedding_metadata WHERE key = ?1 AND string_value IS NOT NULL ORDER BY id"
+         FROM embedding_metadata WHERE +key = ?1 AND string_value IS NOT NULL ORDER BY id"
     );
     Ok(db.execute(&sql, [DOCUMENT])?)
 }
@@ -181,7 +182,7 @@ impl Collection {
         };
         let (mut vectors, mut lost) = (Vec::new(), Vec::new());
         {
-            let sql = "SELECT embedding_id FROM embeddings WHERE segment_id = ?1 ORDER BY id";
+            let sql = "SELECT embedding_id FROM embeddings WHERE +segment_id = ?1 ORDER BY id";
             let mut find = db.prepare(sql)?;
             let mut rows = find.query([&parts.table])?;
             while let Some(row) = rows.next()? {

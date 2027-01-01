@@ -286,11 +286,13 @@ pub fn read_chroma(folder: &Path, collection: &str, out: &mut Out) -> Result<()>
         };
         out.push(record)
     };
+    // The `+` keeps SQLite from looking the segment up, and then sorting the whole palace, with its
+    // texts, in a temporary file.
     let mut find = db.prepare(
         "SELECT e.id, e.embedding_id, m.key, m.string_value, m.int_value, m.float_value,
              m.bool_value
          FROM embeddings e LEFT JOIN embedding_metadata m ON m.id = e.id
-         WHERE e.segment_id = ?1 ORDER BY e.id",
+         WHERE +e.segment_id = ?1 ORDER BY e.id",
     )?;
     let mut rows = find.query(params![table])?;
     let mut current: Option<(i64, Record)> = None;
