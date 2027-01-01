@@ -342,9 +342,29 @@ put it behind a proxy that adds TLS. HTTP callers cannot make it read its own fi
 MCP revisions 2024-11-05 to 2026-07-28 work, both with and without the `initialize` handshake.
 A client needs no session either, so a restart of the server disconnects nobody.
 
+`GET /logstream/stream` sends new events of the logstream as server-sent events, to a client with either
+key. It takes the filters of `mempalace_event_list`, such as `?stream=project/billing`, and goes on after
+`since_event_id`, or the `Last-Event-ID` header, if one is given.
+
 `/health`, or `/healthz`, needs no key and answers `{"status": "ok", "write_queue_depth": 0}`, or with status
 503 if the storage cannot be reached. `write_queue_depth` is the number of calls that write and have not
 ended, so a miner can slow down while it is high.
+
+### For clients of Python MemPalace
+
+All of its tools are here, under the same names. They take the same arguments, and a number or a switch may
+come as text, such as `"5"` or `"true"`. Results use the same names for what both have, and leave out a few
+details, such as the strength of a tunnel. These differences are meant:
+
+- A call that fails is always marked as failed (`isError`), and says `success: false`.
+- `mempalace_delete_by_source` without `dry_run` answers `success: false`, because nothing was deleted.
+- `mempalace_mine` answers with counts, not with the text that the command line prints.
+- `matched_via` in a search result says `vector`, `lexical` or both, where Python says `drawer`.
+- An empty search is refused, and so is deleting a tunnel that is not there.
+
+Left out: the small server with three tools and a query language of its own (`/mcp/light`), `/statusz`, TLS
+in the server itself, `include_source_bytes` of `mempalace_get_drawer`, and `cli_compatible` and the code
+mode (`query_task`) of `mempalace_search`.
 
 ### For programs that mine
 

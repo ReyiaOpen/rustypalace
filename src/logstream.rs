@@ -511,7 +511,7 @@ impl<'a> Logstream<'a> {
         .await?;
         let mut out = json!({
             "id": id, "kind": kind, "sha256": digest, "size_bytes": size, "created_by": by,
-            "created_at": at,
+            "created_at": at, "origin_replica": replica,
         });
         let mut warnings = Vec::new();
         if kind == "patch" && !content.ends_with('\n') {

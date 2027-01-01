@@ -298,7 +298,7 @@ impl Palace {
             linkable.iter().filter(|w| !linked.contains(&wing_slug(w))).collect();
         let share = |n: usize, of: usize| n as f64 / of.max(1) as f64;
         let useless = generic + dangling + duplicates;
-        let unused = tunnels.iter().filter(|t| t["traversals"] == 0).count();
+        let unused = tunnels.iter().filter(|t| t["access_count"] == 0).count();
         let coverage = 1.0 - share(unlinked.len(), linkable.len());
         let sound = 1.0 - share(useless, tunnels.len());
 

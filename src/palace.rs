@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Local;
+use futures_util::{Stream, StreamExt};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, OnceCell};
 
@@ -478,6 +479,50 @@ impl Palace {
         ))
     }
 
+    /// Lets new events of other programs wake this one.
+    fn listen(&self) {
+        if self.store.pool.is_some() {
+            self.listening.get_or_init(|| {
+                crate::pg::listen(self.store.settings.clone(), self.notify.clone());
+            });
+        }
+    }
+
+    /// Events as they are added, for the filters of `mempalace_event_list`. Starts after
+    /// `since_event_id`, or with the next new event.
+    pub async fn follow_events(
+        self: Arc<Self>,
+        filters: Map<String, Value>,
+    ) -> Result<impl Stream<Item = Value>> {
+        self.listen();
+        let mut filter = Self::event_filter(&Args(filters), false);
+        if filter.since_event_id.is_none() {
+            let newest = EventFilter { limit: 1, newest_first: true, ..EventFilter::default() };
+            let newest = self.log().list(&newest).await?;
+            filter.since_event_id =
+                newest.first().and_then(|e| e["id"].as_str()).map(str::to_owned);
+        }
+        // Refuses a wrong filter now, while the caller can still be told.
+        self.log().list(&filter).await?;
+        let batches = futures_util::stream::unfold((self, filter), async |(palace, mut filter)| {
+            let events = loop {
+                let found = palace.log().wait(&filter, Duration::from_secs(300)).await;
+                let mut found =
+                    found.inspect_err(|e| tracing::warn!("event stream: {e:#}")).ok()?;
+                let Some(events) = found["events"].as_array_mut().filter(|e| !e.is_empty()) else {
+                    continue;
+                };
+                filter.since_event_id =
+                    events.last().and_then(|e| e["id"].as_str()).map(str::to_owned);
+                let shown = crate::mesh::present(&palace, events).await;
+                shown.inspect_err(|e| tracing::warn!("event stream: {e:#}")).ok()?;
+                break std::mem::take(events);
+            };
+            Some((futures_util::stream::iter(events), (palace, filter)))
+        });
+        Ok(batches.flatten())
+    }
+
     pub fn log(&self) -> Logstream<'_> {
         Logstream::new(&self.store, self.notify.clone())
     }
@@ -567,11 +612,11 @@ impl Palace {
         }
         let mut ids: Vec<String> = rows.into_iter().map(|d| d.id).collect();
         let deleted = self.store.delete(&ids).await?;
-        let out = json!({
+        let mut out = json!({
             "success": true, "drawer_id": id, "deleted_ids": ids, "chunks_deleted": deleted,
         });
         ids.push(id.to_owned());
-        self.store.drop_revisions(&ids).await?;
+        out["revisions_deleted"] = self.store.drop_revisions(&ids).await?.into();
         Ok(out)
     }
 
@@ -597,12 +642,11 @@ impl Palace {
     async fn update_drawer(&self, a: &Args) -> Result<Value> {
         let id = a.str("drawer_id")?;
         let (wing, room, content) = (a.wing()?, a.room()?, a.opt("content"));
-        ensure!(
-            wing.is_some() || room.is_some() || content.is_some(),
-            "give new content, a wing or a room"
-        );
         let mut rows = self.store.resolve(id).await?;
         ensure!(!rows.is_empty(), "Drawer not found: {id}");
+        if wing.is_none() && room.is_none() && content.is_none() {
+            return Ok(json!({"success": true, "drawer_id": id, "noop": true}));
+        }
         let old = assemble(&rows);
         for row in &mut rows {
             if let Some(w) = &wing {
@@ -701,7 +745,7 @@ impl Palace {
             let mut item = json!({
                 "drawer_id": d.logical_id(), "wing": d.meta("wing"), "room": d.meta("room"),
                 "source_file": d.meta("source_file"), "created_at": d.meta("filed_at"),
-                "content_preview": preview(&d.document, 200),
+                "content_preview": preview(&d.document, 200), "metadata": d.metadata,
             });
             if content {
                 item["content"] = match chunks.get(d.logical_id()) {
@@ -877,7 +921,7 @@ impl Palace {
         if let Some(fields) = given.as_object_mut() {
             fields.retain(|_, v| !v.is_null());
         }
-        mcp::check_drawer(&given)?;
+        mcp::check_drawer(&mut given)?;
         let a = &Args(object(given));
         let own = a.opt("source_file");
         if let (Some(source), Some(own)) = (source, own) {
@@ -920,6 +964,7 @@ impl Palace {
         let dry_run = a.flag("dry_run", true);
         let mut out = json!({
             "success": true, "source_file": source, "dry_run": dry_run, "matched": ids.len(),
+            "match_count": ids.len(),
             "sample": ids.iter().take(5).collect::<Vec<_>>(), "deleted": 0,
         });
         if dry_run && !ids.is_empty() {
@@ -929,7 +974,7 @@ impl Palace {
         }
         if !dry_run {
             out["deleted"] = self.store.delete(&ids).await?.into();
-            self.store.drop_revisions(&ids).await?;
+            out["revisions_deleted"] = self.store.drop_revisions(&ids).await?.into();
             self.drop_closets(&[source.to_owned()]).await?;
         }
         Ok(out)
@@ -938,6 +983,7 @@ impl Palace {
     // ------------------------------------------------------------ search
 
     pub async fn search(&self, a: &Args) -> Result<Value> {
+        let (since, before) = (a.opt("since"), a.opt("before"));
         let text: String = a.str("query")?.trim().chars().take(250).collect();
         let limit = a.int("limit", 5, 1, 100);
         let strategy = a.opt("candidate_strategy").unwrap_or("vector");
@@ -947,8 +993,8 @@ impl Palace {
         let (room, source) = (a.room()?, a.opt("source_file"));
         let query = Query {
             filter: scope(wing.as_ref(), room.clone(), source),
-            since: a.opt("since").map(|v| parse_instant(v, "since")).transpose()?,
-            before: a.opt("before").map(|v| parse_instant(v, "before")).transpose()?,
+            since: since.map(|v| parse_instant(v, "since")).transpose()?,
+            before: before.map(|v| parse_instant(v, "before")).transpose()?,
             ..Query::default()
         };
         let mut found: Vec<(Drawer, &str)> = Vec::new();
@@ -1023,12 +1069,16 @@ impl Palace {
                 let path = d.meta("source_file");
                 let name = path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty());
                 let (distance, boost) = (raw[&d.id], boost(d));
+                let dated_by = d.metadata.get("content_date_source").cloned();
                 let mut hit = json!({
                     "drawer_id": d.logical_id(), "text": d.document, "wing": d.meta("wing"),
                     "room": d.meta("room"), "source_file": name.unwrap_or("?"),
                     "source_path": path, "created_at": d.meta("filed_at"),
+                    "filed_at": d.meta("filed_at"), "content_date": d.metadata.get("content_date"),
+                    "content_date_source": dated_by.unwrap_or("unknown".into()),
                     "similarity": distance.map(|x| round((1.0 - x).max(0.0), 3)),
                     "distance": distance.map(|x| round(x, 4)),
+                    "effective_distance": d.distance.map(|x| round(x, 4)), "closet_boost": boost,
                     "bm25_score": round(*score, 3), "matched_via": via[&d.id],
                 });
                 for key in ["language", "symbols"] {
@@ -1037,7 +1087,6 @@ impl Palace {
                     }
                 }
                 if boost > 0.0 {
-                    hit["closet_boost"] = boost.into();
                     hit["matched_via"] = format!("{}+closet", via[&d.id]).into();
                     hit["closet_preview"] = closets[path].2.as_str().into();
                 }
@@ -1048,8 +1097,11 @@ impl Palace {
             if media { self.with_media(&text, results, limit, a, &query).await? } else { results };
         let mut out = json!({
             "query": text,
-            "filters": {"wing": wing.as_ref().map(|w| &w.given), "room": room, "source_file": source},
-            "candidate_strategy": strategy, "candidates": total,
+            "filters": {
+                "wing": wing.as_ref().map(|w| &w.given), "room": room, "source_file": source,
+                "since": since, "before": before,
+            },
+            "candidate_strategy": strategy, "distance_metric": "cosine", "total_before_filter": total,
             "filtered_by_max_distance": total - kept, "results": results,
         });
         note_wing(&mut out, wing.as_ref());
@@ -1104,39 +1156,38 @@ impl Palace {
         let threshold = a.float("dedup_threshold").unwrap_or(0.9);
         let diary = Args(a.object("diary"));
         let by = a.agent(diary.opt("agent_name").unwrap_or("checkpoint"));
-        let (mut results, mut filed, mut duplicates, mut errors) = (vec![], 0, 0, 0);
+        let (mut added, mut duplicates, mut errors) = (vec![], vec![], vec![]);
         for item in items {
-            let item = Args(item.as_object().cloned().unwrap_or_default());
-            let outcome = async {
-                let content = item.str("content")?;
+            let fields = Args(item.as_object().cloned().unwrap_or_default());
+            let outcome: Result<()> = async {
+                let (wing, room) = (fields.str("wing")?, fields.str("room")?);
+                let content = fields.str("content")?;
                 let found = self.duplicates(content, threshold).await?;
-                if let Some(first) = found.first() {
-                    return Ok(json!({"success": true, "reason": "duplicate", "match": first}));
+                if found.is_empty() {
+                    added.push(self.add_drawer(wing, room, content, None, &by).await?);
+                } else {
+                    duplicates.push(json!({"room": room, "matches": found}));
                 }
-                self.add_drawer(item.str("wing")?, item.str("room")?, content, None, &by).await
-            };
-            let outcome: Result<Value> = outcome.await;
-            match &outcome {
-                Ok(v) if v.get("reason").is_some() => duplicates += 1,
-                Ok(_) => filed += 1,
-                Err(_) => errors += 1,
+                Ok(())
             }
-            results.push(
-                outcome.unwrap_or_else(|e| json!({"success": false, "error": e.to_string()})),
-            );
+            .await;
+            if let Err(e) = outcome {
+                errors.push(json!({"item": item, "error": format!("{e:#}")}));
+            }
         }
         let entry = match diary.0.is_empty() {
             true => Value::Null,
             false => self.diary_write(&diary).await.unwrap_or_else(|e| {
-                errors += 1;
-                json!({"success": false, "error": e.to_string()})
+                let error = format!("{e:#}");
+                errors.push(json!({"diary": diary.0, "error": error}));
+                json!({"success": false, "error": error})
             }),
         };
-        self.set_setting("last_checkpoint", json!({"count": filed, "timestamp": now_iso()}))
+        self.set_setting("last_checkpoint", json!({"count": added.len(), "timestamp": now_iso()}))
             .await?;
         Ok(json!({
-            "success": errors == 0, "filed": filed, "duplicates": duplicates, "errors": errors,
-            "results": results, "diary": entry,
+            "success": errors.is_empty(), "added": added, "duplicates": duplicates,
+            "errors": errors, "diary": entry,
         }))
     }
 
@@ -1275,7 +1326,7 @@ impl Palace {
             "You are {to}. Open MemPalace task {id}, acknowledge it as claimed, and post the \
              result to the same correlation id."
         );
-        Ok(json!({"success": true, "event": event, "correlation_id": id, "handoff": handoff}))
+        Ok(json!({"success": true, "task": event, "correlation_id": id, "handoff": handoff}))
     }
 
     // ------------------------------------------------------------ dispatch
@@ -1305,7 +1356,8 @@ impl Palace {
                     .collect();
                 let mut out = json!({
                     "total_drawers": rooms.values().sum::<i64>(), "wings": wings, "rooms": rooms,
-                    "protocol": PROTOCOL, "aaak_dialect": AAAK, "backend": "pgvector",
+                    "protocol": PROTOCOL, "aaak_dialect": AAAK,
+                    "backend": if store.chroma.is_some() { "chroma" } else { "pgvector" },
                 });
                 if let Some(dead) = store.dead_rows().await? {
                     out["dead_rows"] = dead.into();
@@ -1418,8 +1470,8 @@ impl Palace {
             "mempalace_list_tunnels" => json!(graph::list_tunnels(store, a.opt("wing")).await?),
             "mempalace_delete_tunnel" => {
                 let id = a.str("tunnel_id")?;
-                let deleted = graph::delete_tunnel(store, id).await?;
-                json!({"deleted": deleted.then_some(id)})
+                ensure!(graph::delete_tunnel(store, id).await?, "Tunnel not found: {id}");
+                json!({"deleted": id})
             }
             "mempalace_follow_tunnels" => {
                 json!(graph::follow(store, a.str("wing")?, a.str("room")?, access.write).await?)
@@ -1454,7 +1506,7 @@ impl Palace {
             "mempalace_get_drawers" => {
                 let ids = a.ids("drawer_ids")?;
                 let (results, errors) = self.each(&ids, |id| self.get_drawer(id)).await;
-                json!({"results": results, "errors": errors})
+                json!({"results": results, "count": ids.len(), "errors": errors})
             }
             "mempalace_list_drawers" => self.list_drawers(&a).await?,
             "mempalace_batch_upsert" => self.batch_upsert(&a).await?,
@@ -1465,7 +1517,10 @@ impl Palace {
             "mempalace_delete_drawers" => {
                 let ids = a.ids("drawer_ids")?;
                 let (results, errors) = self.each(&ids, |id| self.delete_drawer(id)).await;
-                json!({"deleted": results.len() - errors, "errors": errors, "results": results})
+                json!({
+                    "deleted": ids.len() - errors, "count": ids.len(), "errors": errors,
+                    "results": results,
+                })
             }
             "mempalace_delete_by_source" => self.delete_by_source(&a).await?,
             "mempalace_mine" | "mempalace_sync" if !access.files => {
@@ -1526,7 +1581,7 @@ impl Palace {
                 Some(v) => {
                     json!({"status": "ok", "count": v["count"], "timestamp": v["timestamp"]})
                 }
-                None => json!({"status": "none", "count": 0, "timestamp": null}),
+                None => json!({"status": "quiet", "count": 0, "timestamp": null}),
             },
             "mempalace_reconnect" => {
                 store.reconnect();
@@ -1549,11 +1604,7 @@ impl Palace {
                 json!({"count": events.len(), "events": events})
             }
             "mempalace_event_wait" => {
-                if store.pool.is_some() {
-                    self.listening.get_or_init(|| {
-                        crate::pg::listen(store.settings.clone(), self.notify.clone());
-                    });
-                }
+                self.listen();
                 let timeout = Duration::from_millis(a.int("timeout_ms", 60_000, 0, 300_000) as u64);
                 let mut found = self.log().wait(&Self::event_filter(&a, false), timeout).await?;
                 if let Some(events) = found["events"].as_array_mut() {

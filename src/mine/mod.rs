@@ -734,35 +734,38 @@ pub async fn sync(
         ),
         None => None,
     };
-    let (mut missing, mut ignored, mut count) = (vec![], vec![], 0);
+    let (mut kept_drawers, mut missing, mut gitignored, mut out_of_scope) = (0, 0, 0, 0);
+    let mut doomed: BTreeMap<String, i64> = BTreeMap::new();
     for (key, n) in sources {
         let name = key.into_iter().next().unwrap_or_default();
         let path = PathBuf::from(&name);
         if !path.is_absolute() || root.as_ref().is_some_and(|r| !path.starts_with(r)) {
+            out_of_scope += n;
             continue;
         }
         if !path.exists() {
-            missing.push(name);
+            missing += n;
         } else if kept.as_ref().is_some_and(|k| !k.contains(&path)) {
-            ignored.push(name);
+            gitignored += n;
         } else {
+            kept_drawers += n;
             continue;
         }
-        count += n;
+        doomed.insert(name, n);
     }
-    let mut deleted = 0;
+    let mut removed = 0;
     if apply {
-        let doomed: Vec<&String> = missing.iter().chain(&ignored).collect();
+        let doomed: Vec<String> = doomed.keys().cloned().collect();
         let query = Query::filter(json!({"$and": [filter, {"source_file": {"$in": doomed}}]}));
         let rows = palace.store.list(&query, None, 0, false).await?;
         let ids: Vec<String> = rows.into_iter().map(|d| d.id).collect();
-        deleted = palace.store.delete(&ids).await?;
-        let doomed: Vec<String> = doomed.into_iter().cloned().collect();
+        removed = palace.store.delete(&ids).await?;
         palace.drop_closets(&doomed).await?;
     }
     Ok(json!({
-        "success": true, "applied": apply, "missing": missing, "ignored": ignored,
-        "matching_drawers": count, "deleted": deleted,
+        "success": true, "dry_run": !apply, "kept": kept_drawers, "missing": missing,
+        "gitignored": gitignored, "out_of_scope": out_of_scope, "removed_drawers": removed,
+        "by_source": doomed,
     }))
 }
 

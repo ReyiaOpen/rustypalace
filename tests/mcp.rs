@@ -41,6 +41,11 @@ async fn stdio_serves_the_sdk_client() {
     assert_eq!(body(&added)["success"], true);
     let bad = client.call_tool(request("mempalace_search", json!({"q": "x"}))).await.unwrap();
     assert_eq!(bad.is_error, Some(true));
+    assert_eq!(body(&bad)["success"], false);
+    // Some clients send every value as text.
+    let typed = json!({"limit": "1", "include_content": "true"});
+    let listed = client.call_tool(request("mempalace_list_drawers", typed)).await.unwrap();
+    assert_eq!(body(&listed)["drawers"][0]["content"], "hello palace", "{listed:?}");
     client.cancel().await.unwrap();
 }
 
@@ -179,6 +184,49 @@ async fn http_checks_keys() {
     ] {
         assert_eq!(request.send().await.unwrap().status(), status);
     }
+}
+
+#[tokio::test]
+async fn events_are_streamed() {
+    let Some((mut server, url)) = serve().await else { return };
+    let http = reqwest::Client::new();
+    let append = async |body: &str| {
+        let event = json!({"type": "note", "stream": "s", "room": "r", "from_agent": "ana",
+                           "body": body});
+        let made = http.post(format!("{url}/api/tools/mempalace_event_append"));
+        let made = made.bearer_auth(FULL).json(&event).send().await.unwrap();
+        let made: Value = made.json().await.unwrap();
+        made["event"]["id"].as_str().unwrap().to_owned()
+    };
+    let open = |query: &str, key: &str| {
+        http.get(format!("{url}/logstream/stream{query}")).bearer_auth(key).send()
+    };
+    let first = append("before").await;
+    assert_eq!(open("", "nope").await.unwrap().status(), 401);
+    assert_eq!(open("?since_event_id=evt_none", READ).await.unwrap().status(), 400);
+
+    // One takes what is new, the other goes on after an event it has seen.
+    let mut live = open("?stream=s&from_agent=ana", READ).await.unwrap();
+    assert_eq!(live.headers()["content-type"], "text/event-stream");
+    let second = append("after").await;
+    // A browser that reconnects repeats the address, and its header is newer.
+    let resumed = open("?since_event_id=evt_old", READ);
+    assert_eq!(resumed.await.unwrap().status(), 400);
+    let resumed = http.get(format!("{url}/logstream/stream?since_event_id=evt_old"));
+    let resumed = resumed.bearer_auth(READ).header("Last-Event-ID", &first).send();
+    let mut resumed = resumed.await.unwrap();
+    for stream in [&mut live, &mut resumed] {
+        let wait = std::time::Duration::from_secs(5);
+        let frame = tokio::time::timeout(wait, stream.chunk()).await.unwrap().unwrap().unwrap();
+        let frame = String::from_utf8(frame.to_vec()).unwrap();
+        assert!(frame.contains(&format!("id: {second}")), "{frame}");
+        assert!(frame.contains("event: logstream") && !frame.contains("before"), "{frame}");
+    }
+
+    // An open stream does not keep the server from stopping.
+    unsafe { libc::kill(server.id().unwrap() as i32, libc::SIGTERM) };
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), server.wait()).await;
+    assert!(stopped.unwrap().unwrap().success());
 }
 
 #[tokio::test]

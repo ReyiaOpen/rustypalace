@@ -338,7 +338,7 @@ pub fn shown(tunnel: &Value) -> Value {
     json!({
         "id": tunnel["id"], "source": tunnel["source"], "target": tunnel["target"],
         "label": text("label", ""), "kind": text("kind", "explicit"),
-        "traversals": tunnel["access_count"].as_i64().unwrap_or(0),
+        "access_count": tunnel["access_count"].as_i64().unwrap_or(0),
         "created_at": text("created_at", ""),
     })
 }
