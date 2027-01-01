@@ -51,8 +51,10 @@ server that has moved.
   damaged, it makes new ones from the text.
 - **Facts**, with their history, come from `knowledge_graph.sqlite3`. Old versions kept that file
   beside the palace; name it with `--facts` if it is not found.
-- **Tunnels**, the messages in the logstream and the earlier texts of drawers come along too. Hallways
-  are worked out again.
+- **Tunnels** come from `tunnels.json`, beside the palace folder. You get a warning if that file is not
+  there, has no tunnels, or has none between two wings of this palace. `--dry-run` cannot tell the last.
+- **Messages** in the logstream and the earlier texts of drawers come along too. Hallways are worked out
+  again.
 
 ## Choose the new palace
 

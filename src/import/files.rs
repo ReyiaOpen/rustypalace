@@ -23,6 +23,8 @@ const FACTS: &str = "knowledge_graph.sqlite3";
 const MESSAGES: &str = "logstream.sqlite3";
 const REVISIONS: &str = "drawer_revisions.jsonl";
 const TUNNELS: &str = "tunnels.json";
+const NEW_TUNNELS: &str =
+    "`rustypalace tunnels propose` suggests new ones between wings whose drawers share names";
 
 /// A column that older versions of MemPalace may not have.
 fn text(row: &Row<'_>, name: &str) -> Option<String> {
@@ -191,18 +193,57 @@ impl Palace {
     }
 
     /// Several palaces can share the file, so this takes the tunnels between wings that are here.
-    async fn import_tunnels(&self, path: &Path, dry_run: bool) -> Result<Value> {
-        let all = read_tunnels(path)?;
-        let mut out = json!({"found": all.len()});
-        if !dry_run {
+    /// Nobody would miss tunnels until much later, so it warns when there are none to take.
+    async fn import_tunnels(
+        &self,
+        source: &Source,
+        out: &mut Value,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        let path = source.folder.with_file_name(TUNNELS);
+        let at = path.display();
+        if !path.is_file() {
+            // MemPalace kept the tunnels of every palace there before version 3.3.6.
+            let old = self.store.settings.state_dir().join(TUNNELS);
+            let old = match old.is_file() {
+                true => old.display().to_string(),
+                false => "the tunnels.json of the old palace".into(),
+            };
+            warnings.push(format!(
+                "no tunnels to import: there is no {at}. If the palace had tunnels, copy {old} to \
+                 there and run this again. {NEW_TUNNELS}"
+            ));
+            return Ok(());
+        }
+        let all = read_tunnels(&path)?;
+        let found = all.len();
+        let mut done = json!({"found": found});
+        if found == 0 {
+            warnings.push(format!("no tunnels to import: {at} has none. {NEW_TUNNELS}"));
+        } else if !source.options.dry_run {
             let wings: BTreeSet<String> = self.store.taxonomy().await?.into_keys().collect();
-            let (added, other) = graph::restore_tunnels(&self.store, &all, &wings).await?;
-            out["imported"] = added.into();
-            if other > 0 {
-                out["for_other_palaces"] = other.into();
+            let here = |end: &Value| end["wing"].as_str().is_some_and(|w| wings.contains(w));
+            if !all.iter().any(|t| here(&t["source"]) && here(&t["target"])) {
+                warnings.push(format!(
+                    "no tunnels were imported: none of the {found} in {at} is between two wings of \
+                     this palace. {NEW_TUNNELS}"
+                ));
+            }
+            if let Some(chroma) = &self.store.chroma {
+                if path == Path::new(&chroma.local.folder).with_file_name(TUNNELS) {
+                    return Ok(());
+                }
+                done["imported"] = blocking(|| chroma.local.adopt_tunnels(all, &wings))?.into();
+            } else {
+                let (added, other) = graph::restore_tunnels(&self.store, &all, &wings).await?;
+                done["imported"] = added.into();
+                if other > 0 {
+                    done["for_other_palaces"] = other.into();
+                }
             }
         }
-        Ok(out)
+        out["tunnels"] = done;
+        Ok(())
     }
 
     async fn import_messages(
@@ -307,15 +348,6 @@ impl Palace {
             };
             out[what] = done;
         }
-        let tunnels = source.folder.with_file_name(TUNNELS);
-        if tunnels.is_file() && tunnels != Path::new(&local.folder).with_file_name(TUNNELS) {
-            let all = read_tunnels(&tunnels)?;
-            out["tunnels"] = json!({"found": all.len()});
-            if !dry_run {
-                let wings: BTreeSet<String> = self.store.taxonomy().await?.into_keys().collect();
-                out["tunnels"]["imported"] = blocking(|| local.adopt_tunnels(all, &wings))?.into();
-            }
-        }
         Ok(())
     }
 
@@ -325,16 +357,13 @@ impl Palace {
         out: &mut Value,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
+        self.import_tunnels(source, out, warnings).await?;
         if let Some(chroma) = &self.store.chroma {
             return self.copy_files(&chroma.local, source, out, warnings).await;
         }
         let dry_run = source.options.dry_run;
         if let Some(path) = self.facts_of(source, warnings)? {
             out["facts"] = self.import_facts(path, dry_run).await?;
-        }
-        let tunnels = source.folder.with_file_name(TUNNELS);
-        if tunnels.is_file() {
-            out["tunnels"] = self.import_tunnels(&tunnels, dry_run).await?;
         }
         if sqlite::is_database(&source.folder.join(MESSAGES)) {
             let folder = source.folder.clone();

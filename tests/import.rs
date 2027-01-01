@@ -118,7 +118,9 @@ async fn palaces_in_files_are_imported() {
         assert_eq!(n, if name == "chroma" { 49 } else { 30 }, "{name}");
         assert_eq!(done["format"], format);
         assert_eq!(done["collections"], json!({"mempalace_drawers": count(n, n, 0)}), "{name}");
-        assert_eq!(done["warnings"], Value::Null);
+        // Only the palace in Chroma has a file of tunnels.
+        let warnings = done["warnings"].as_array().map_or(0, Vec::len);
+        assert_eq!(warnings, usize::from(name != "chroma"), "{name}: {}", done["warnings"]);
 
         for i in [0, 5, 6, 20, 29] {
             let row = &rows[&format!("drawer_{i}")];
@@ -195,6 +197,54 @@ async fn facts_tunnels_messages_and_earlier_texts_come_along() {
         let (_, again) = import(&s, &from(&folder), false).await;
         for part in ["facts", "tunnels", "messages", "earlier_texts"] {
             assert_eq!(again[part]["imported"], 0, "{part}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_import_without_tunnels_warns() {
+    let (old, folder) = unpack("chroma");
+    let file = folder.with_file_name("tunnels.json");
+    let all = std::fs::read_to_string(&file).unwrap();
+    let all: Vec<Value> = serde_json::from_str(&all).unwrap();
+    let end = json!({"wing": "elsewhere", "room": "r"});
+    let other = json!([{"id": "cccc", "source": end, "target": all[0]["target"]}]);
+    for storage in ["postgres", "chroma"] {
+        let new = old.path().join(format!("new-{storage}/palace"));
+        let extra = ["--embedder", "hash", "--storage", storage];
+        let Some(s) = settings(&new, &extra) else { return };
+        let run = async |dry_run: bool| {
+            let options = Options { dry_run, ..from(&folder) };
+            let mut done = import(&s, &options, false).await.1;
+            (done["tunnels"].take(), done["warnings"].take().to_string())
+        };
+        std::fs::write(&file, other.to_string()).unwrap();
+        let (tunnels, warnings) = run(false).await;
+        assert_eq!(tunnels["imported"], 0);
+        assert!(warnings.contains("none of the 1 in"), "{storage}: {warnings}");
+
+        std::fs::write(&file, "[]").unwrap();
+        for dry_run in [true, false] {
+            let (tunnels, warnings) = run(dry_run).await;
+            assert_eq!(tunnels["found"], 0);
+            assert!(warnings.contains("has none"), "{storage}: {warnings}");
+        }
+
+        std::fs::remove_file(&file).unwrap();
+        let (tunnels, warnings) = run(true).await;
+        assert!(tunnels.is_null() && warnings.contains("there is no"), "{storage}: {warnings}");
+        let legacy = s.state_dir().join("tunnels.json");
+        std::fs::create_dir_all(s.state_dir()).unwrap();
+        std::fs::write(&legacy, "[]").unwrap();
+        assert!(run(true).await.1.contains(legacy.to_str().unwrap()));
+        std::fs::remove_file(&legacy).unwrap();
+
+        // Tunnels that are here already are no reason to warn.
+        std::fs::write(&file, json!(all).to_string()).unwrap();
+        for imported in [1, 0] {
+            let (tunnels, warnings) = run(false).await;
+            assert_eq!(tunnels["imported"], imported, "{storage}");
+            assert!(!warnings.contains("no tunnels"), "{storage}: {warnings}");
         }
     }
 }
