@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use deadpool_postgres::{Hook, HookError, Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use tokio::sync::Notify;
 use tokio_postgres::config::{Host, SslMode};
-use tokio_postgres::{AsyncMessage, Config};
+use tokio_postgres::tls::MakeTlsConnect;
+use tokio_postgres::{AsyncMessage, Config, Socket};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::config::Settings;
@@ -18,7 +19,8 @@ pub const CHANNEL: &str = "rustypalace_events";
 /// Parses a DSN. `verify-ca` and `verify-full` are accepted as `require`, because every TLS
 /// connection made here checks the server certificate and host name. Without an `sslmode`,
 /// connections that stay on this machine skip TLS: Debian's packages turn it on with a
-/// self-signed certificate, which could never pass that check.
+/// self-signed certificate, which could never pass that check. As in PostgreSQL's own programs,
+/// `PGPASSWORD` stands in for a password that is left out.
 pub fn parse_dsn(dsn: &str) -> Result<Config> {
     let chosen = dsn.contains("sslmode");
     let dsn = dsn.replace("sslmode=verify-full", "sslmode=require");
@@ -32,6 +34,11 @@ pub fn parse_dsn(dsn: &str) -> Result<Config> {
     }
     if config.get_user().is_none() {
         config.user(std::env::var("USER").unwrap_or_else(|_| "postgres".into()));
+    }
+    if config.get_password().is_none()
+        && let Ok(password) = std::env::var("PGPASSWORD")
+    {
+        config.password(password);
     }
     if config.get_application_name().is_none() {
         config.application_name("rustypalace");
@@ -55,7 +62,23 @@ fn is_local(config: &Config) -> bool {
     })
 }
 
-fn tls(settings: &Settings) -> Result<MakeRustlsConnect> {
+#[derive(Clone)]
+struct Tls(MakeRustlsConnect);
+
+impl MakeTlsConnect<Socket> for Tls {
+    type Stream = <MakeRustlsConnect as MakeTlsConnect<Socket>>::Stream;
+    type TlsConnect = <MakeRustlsConnect as MakeTlsConnect<Socket>>::TlsConnect;
+    type Error = <MakeRustlsConnect as MakeTlsConnect<Socket>>::Error;
+
+    /// This is called even if the connection will not use TLS. The name is empty for a local
+    /// socket, which never does, and an empty one would be refused.
+    fn make_tls_connect(&mut self, host: &str) -> Result<Self::TlsConnect, Self::Error> {
+        let host = if host.is_empty() { "localhost" } else { host };
+        MakeTlsConnect::<Socket>::make_tls_connect(&mut self.0, host)
+    }
+}
+
+fn tls(settings: &Settings) -> Result<Tls> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
@@ -71,7 +94,7 @@ fn tls(settings: &Settings) -> Result<MakeRustlsConnect> {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    Ok(MakeRustlsConnect::new(config))
+    Ok(Tls(MakeRustlsConnect::new(config)))
 }
 
 /// Builds the pool. `palace_key` is set on each connection for the row-level security policies.
@@ -174,7 +197,16 @@ pub fn explain(error: deadpool_postgres::PoolError) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+    use tokio::io::AsyncReadExt;
+
     use super::*;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        settings: Settings,
+    }
 
     #[test]
     fn only_local_connections_skip_tls() {
@@ -190,5 +222,20 @@ mod tests {
         ] {
             assert_eq!(parse_dsn(dsn).unwrap().get_ssl_mode(), mode, "{dsn}");
         }
+    }
+
+    #[tokio::test]
+    async fn local_sockets_are_reached_without_tls() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = tokio::net::UnixListener::bind(folder.path().join(".s.PGSQL.5432")).unwrap();
+        let dsn = format!("host={} user=u password=p", folder.path().display());
+        let settings = Cli::parse_from(["test"]).settings;
+        let client = tokio::spawn(async move { connect(&dsn, &settings).await });
+        let (mut stream, _) = server.accept().await.unwrap();
+        let mut start = [0; 8];
+        stream.read_exact(&mut start).await.unwrap();
+        assert_eq!(start[4..], 196_608u32.to_be_bytes(), "protocol 3.0, not a request for TLS");
+        drop(stream);
+        assert!(client.await.unwrap().is_err());
     }
 }
