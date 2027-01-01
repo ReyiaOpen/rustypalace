@@ -4,6 +4,7 @@
 mod backup;
 mod check;
 mod chroma;
+mod counts;
 pub mod disk;
 mod documents;
 mod facts;
@@ -30,6 +31,7 @@ use serde_json::{Map, Value, json};
 pub use check::{Fix, Health, Problem, integrity, read_only};
 pub use chroma::FILE as DATABASE;
 pub use chroma::{Collection, Retag};
+pub use counts::Tally;
 pub use facts::Facts;
 use index::{Index, Stamp};
 use lock::{FileLock, Turn};
@@ -72,6 +74,8 @@ pub struct Local {
     /// Chroma's vector index of each collection, once a search has needed it.
     indexes: Mutex<HashMap<String, Arc<RwLock<Option<Index>>>>>,
     counts: chroma::Counts,
+    /// The database with the counts of drawers by wing and room.
+    kept_counts: Mutex<Option<rusqlite::Connection>>,
     /// How many bytes must stay free on the disk.
     pub min_free: u64,
     /// Damaged vector indexes that nothing can be added to, as they were when that showed.
@@ -90,6 +94,7 @@ impl Local {
             state,
             indexes: Mutex::default(),
             counts: Mutex::default(),
+            kept_counts: Mutex::default(),
             min_free: 0,
             refused: Mutex::default(),
             repairing: AtomicBool::new(false),

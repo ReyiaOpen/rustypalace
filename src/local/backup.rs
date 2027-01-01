@@ -391,6 +391,9 @@ impl Local {
     /// Puts a database from a backup in the place of another one.
     pub(super) fn put_back(&self, from: &Path, to: &Path) -> Result<()> {
         let source = read_only(from)?;
+        if to == self.database() {
+            self.forget_counts()?;
+        }
         if to.is_file() {
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let done = Connection::open_with_flags(to, flags).map_err(Into::into).and_then(

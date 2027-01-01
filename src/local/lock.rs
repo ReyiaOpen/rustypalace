@@ -2,10 +2,10 @@
 //! MemPalace takes, so the two never write at the same time.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -63,6 +63,27 @@ fn sign(file: &mut File) -> std::io::Result<()> {
     file.write_all(name.as_bytes())
 }
 
+/// Waits up to `patience` for the writes that this process has begun, and lets none begin after
+/// that. For the end of the program.
+pub fn last_writes(patience: Duration) {
+    let until = Instant::now() + patience;
+    let turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    for turn in turns.values().filter_map(Weak::upgrade) {
+        while Instant::now() < until {
+            match turn.writing.try_lock() {
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+                free => {
+                    std::mem::forget(free);
+                    break;
+                }
+            }
+        }
+        // Keeps the files locked until the program is gone.
+        std::mem::forget(turn);
+    }
+    std::mem::forget(turns);
+}
+
 /// The two locks of a palace. Versions of MemPalace before the one beside it was added take only
 /// the one in the user's folder.
 fn take(folder: &Path, state: &Path) -> Result<Result<Vec<File>, String>> {
@@ -78,8 +99,8 @@ fn take(folder: &Path, state: &Path) -> Result<Result<Vec<File>, String>> {
                 let _ = sign(&mut file);
                 Ok(Ok(file))
             }
-            Err(TryLockError::WouldBlock) => Ok(Err(holder(&mut file))),
-            Err(TryLockError::Error(e)) => Err(e),
+            Err(fs::TryLockError::WouldBlock) => Ok(Err(holder(&mut file))),
+            Err(fs::TryLockError::Error(e)) => Err(e),
         });
         match file {
             Ok(Ok(file)) => files.push(file),
@@ -195,8 +216,8 @@ impl FileLock {
                 true => file.lock()?,
                 false => match file.try_lock() {
                     Ok(()) => {}
-                    Err(TryLockError::WouldBlock) => return Ok(None),
-                    Err(TryLockError::Error(e)) => return Err(e.into()),
+                    Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                    Err(fs::TryLockError::Error(e)) => return Err(e.into()),
                 },
             }
             // The one before may have removed the file while this one waited for it.

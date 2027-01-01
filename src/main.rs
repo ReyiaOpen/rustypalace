@@ -17,6 +17,7 @@ use rustypalace::hooks;
 use rustypalace::http::{self, Files, HttpOptions};
 use rustypalace::import;
 use rustypalace::llm::{self, Llm};
+use rustypalace::local;
 use rustypalace::mcp::{self, Server};
 use rustypalace::mesh;
 use rustypalace::mine::{closets, feed, project, query, split};
@@ -865,6 +866,10 @@ async fn start() -> Result<()> {
                 tokio::spawn(async move { palace.hold(keep_free).await });
             }
             http::serve(palace.clone(), options).await?;
+            // What still runs only reads, such as a count, or can be stopped at any point. Without
+            // this, the program would wait for it.
+            local::lock::last_writes(std::time::Duration::from_secs(30));
+            std::process::exit(0);
         }
         Command::Mine {
             source,

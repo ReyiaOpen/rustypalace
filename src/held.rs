@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -22,8 +22,10 @@ use crate::palace::Palace;
 use crate::room::Room;
 use crate::store::{Drawer, NOT_BOOKKEEPING, Query, Store};
 
-/// How often the memory takes in changes when nobody searches, and looks at the room there is.
+/// How often the memory takes in changes when nobody searches, and grows again if there is room.
 const TICK: Duration = Duration::from_secs(1);
+/// How often to look whether memory is short. Other programs can take a lot in a second.
+const GLANCE: Duration = Duration::from_millis(100);
 /// How long to wait after something went wrong.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// A search does not wait for more changes than this. The storage answers it.
@@ -126,7 +128,7 @@ pub struct Holding {
 /// What a store keeps in memory.
 #[derive(Default)]
 pub struct Held {
-    cache: RwLock<Option<Cache>>,
+    cache: Arc<RwLock<Option<Cache>>>,
     feed: tokio::sync::Mutex<Option<Feed>>,
     ready: AtomicBool,
     /// Drawers that a search found here and not in the storage.
@@ -164,6 +166,26 @@ fn is_short(keep_free: Option<u64>) -> bool {
     Room::now().is_some_and(|room| room.free < least(room, keep_free))
 }
 
+/// Has the system get back each large piece of memory as soon as it is freed. Left to itself, glibc
+/// stops doing so once some piece of up to 32 MB was freed, as happens while Chroma's list of ids
+/// is read. Vectors that were let go then stayed with this process.
+fn give_back_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it only changes a setting of the allocator, which takes a lock for that.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
+}
+
+/// Gives back what loading has freed in small pieces, such as a list of all ids.
+fn give_back_scraps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it only touches memory that the allocator knows to be free.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Lets go of vectors when memory is short. Returns whether there is room for more of them.
 fn fit(cache: &mut Cache, keep_free: Option<u64>) -> bool {
     let Some(room) = Room::now() else { return true };
@@ -180,6 +202,26 @@ fn fit(cache: &mut Cache, keep_free: Option<u64>) -> bool {
 impl Palace {
     /// Holds the vectors in memory until the program ends, and leaves `keep_free` bytes to others.
     pub async fn hold(&self, keep_free: Option<u64>) {
+        give_back_freed_memory();
+        let caches = [&self.store, &self.closets].map(|store| Arc::downgrade(&store.held.cache));
+        // On a thread of its own, because the work of the others can take longer than there is
+        // time: they read files, and wait for the disk.
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(GLANCE);
+                let caches: Vec<_> = caches.iter().filter_map(Weak::upgrade).collect();
+                if caches.is_empty() {
+                    return;
+                }
+                for cache in caches {
+                    if is_short(keep_free)
+                        && let Some(cache) = &mut *cache.write().unwrap()
+                    {
+                        fit(cache, keep_free);
+                    }
+                }
+            }
+        });
         let stores = [&self.store, &self.closets].map(|store| store.hold(keep_free));
         futures_util::future::join_all(stores).await;
     }
@@ -205,16 +247,7 @@ impl Store {
                     PATIENCE
                 }
             };
-            let start = Instant::now();
-            while start.elapsed() < pause {
-                tokio::time::sleep(pause / 10).await;
-                // Other programs can take a lot in a second.
-                if is_short(keep_free)
-                    && let Some(cache) = &mut *self.held.cache.write().unwrap()
-                {
-                    fit(cache, keep_free);
-                }
-            }
+            tokio::time::sleep(pause).await;
         }
     }
 
@@ -233,6 +266,7 @@ impl Store {
             self.bring_in(dimension, keep_free).await?;
             while self.follow(true).await? != Step::Current {}
             self.held.ready.store(true, Ordering::Release);
+            give_back_scraps();
             *all = self.told(Some(start.elapsed()), *all);
             return Ok(());
         }

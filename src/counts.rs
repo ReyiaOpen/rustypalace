@@ -12,6 +12,7 @@ use deadpool_postgres::Object;
 use tokio_postgres::{IsolationLevel, Transaction};
 
 use crate::config::Layout;
+use crate::local::{Tally, blocking};
 use crate::pg::quote_literal;
 use crate::store::{LOCK_CLASS, NOT_BOOKKEEPING, Store, lock_id};
 
@@ -238,8 +239,23 @@ impl Store {
         }
     }
 
+    /// The counts of a palace in Chroma.
+    fn chroma_counts(&self) -> Option<Tally> {
+        let chroma = self.chroma.as_ref().filter(|_| self.holds_drawers)?;
+        // Such as a palace that may only be read. The drawers themselves can be counted.
+        let told = |e: &anyhow::Error| tracing::debug!("cannot keep counts of the drawers: {e:#}");
+        blocking(|| chroma.tally()).inspect_err(told).ok().flatten()
+    }
+
     /// Counts by wing and room, or `None` where they are not kept.
     pub(crate) async fn counted(&self) -> Result<Option<BTreeMap<String, BTreeMap<String, i64>>>> {
+        if let Some(tally) = self.chroma_counts() {
+            let mut out: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+            for ((wing, room), (n, _)) in tally {
+                out.entry(wing).or_default().insert(room, n);
+            }
+            return Ok(Some(out));
+        }
         if !self.is_counted().await? {
             return Ok(None);
         }
@@ -284,6 +300,13 @@ impl Store {
         wings: Option<&[String]>,
         room: Option<&str>,
     ) -> Result<Option<(i64, i64)>> {
+        if let Some(tally) = self.chroma_counts() {
+            let wanted = |(w, r): &(String, String)| {
+                wings.is_none_or(|all| all.contains(w)) && room.is_none_or(|one| one == r)
+            };
+            let found = tally.iter().filter(|(place, _)| wanted(place));
+            return Ok(Some(found.fold((0, 0), |sum, (_, n)| (sum.0 + n.0, sum.1 + n.1))));
+        }
         if !self.is_counted().await? {
             return Ok(None);
         }

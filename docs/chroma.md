@@ -90,6 +90,14 @@ local model. Mining two changed files into this palace took just over 2 s.
   | `serve` | 16 ms | 104 ms | 251 ms | 92% |
   | `serve --in-memory` | 8 ms | 12 ms | 15 ms | 99% |
 
+- **`status` stays quick while drawers are filed.** RustyPalace counts the drawers of each wing and room once,
+  and then changes the counts with each write. They are in `.mempalace/rustypalace-counts.sqlite3`, and Chroma's
+  own files have nothing new in them. With 8.4 million drawers the first count took one minute, in small
+  parts between which others can write. With 3 million, `status` then took 26 ms (median) while one program filed
+  drawers all the time. It counts again after MemPalace has written, and you can delete the file at any time
+  while no RustyPalace is running.
+- **Drawers are looked up by their file or wing directly.** To find the 20 drawers of one file among 8.4 million
+  takes under 1 ms in the database.
 - PostgreSQL is the better place when several programs write at once, or when you want to choose the
   index.
 

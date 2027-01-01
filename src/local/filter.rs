@@ -9,6 +9,8 @@ use serde_json::Value;
 pub enum Plan {
     /// First finds all rows with the value. For lists and counts.
     Find,
+    /// The same, but goes through the drawers by id. For a page of a list with many.
+    Page,
     /// Looks at one drawer at a time. For checking a few drawers.
     Check,
 }
@@ -36,7 +38,7 @@ impl Params {
 fn holds(plan: Plan, conditions: &[String]) -> String {
     match plan {
         // Chroma has an index for each kind of value but this one.
-        Plan::Find if !conditions.iter().any(|c| c.contains("bool_value")) => {
+        Plan::Find | Plan::Page if !conditions.iter().any(|c| c.contains("bool_value")) => {
             let rows: Vec<String> = conditions
                 .iter()
                 .map(|c| format!("SELECT m.id FROM embedding_metadata m WHERE {c}"))
@@ -147,6 +149,35 @@ fn operator(
     })
 }
 
+/// The names and texts of which a drawer under `filter` has at least one, such as its file or its
+/// wing. One list for each condition that has to hold, as far as it can be told this way.
+pub fn leads(filter: &Value) -> Vec<Vec<(&str, &str)>> {
+    let mut out = Vec::new();
+    for (key, value) in filter.as_object().into_iter().flatten() {
+        let items = || value.as_array().into_iter().flatten();
+        let any = match key.as_str() {
+            "$and" => {
+                out.extend(items().flat_map(leads));
+                None
+            }
+            // One lead of each branch.
+            "$or" => items()
+                .map(|branch| leads(branch).into_iter().next())
+                .collect::<Option<Vec<_>>>()
+                .map(|branches| branches.concat()),
+            field => match (value.get("$eq").unwrap_or(value), value.get("$in")) {
+                (Value::String(text), _) => Some(vec![(field, text.as_str())]),
+                (_, Some(Value::Array(texts))) => {
+                    texts.iter().map(|text| Some((field, text.as_str()?))).collect()
+                }
+                _ => None,
+            },
+        };
+        out.extend(any);
+    }
+    out
+}
+
 /// Returns a boolean SQL expression about drawer `e` for `filter`.
 pub fn to_sql(filter: &Value, plan: Plan, params: &mut Params) -> Result<String> {
     let Some(object) = filter.as_object() else {
@@ -176,4 +207,32 @@ pub fn to_sql(filter: &Value, plan: Plan, params: &mut Params) -> Result<String>
         }
     }
     Ok(if parts.is_empty() { "TRUE".into() } else { format!("({})", parts.join(" AND ")) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_filter_leads_to_its_drawers() {
+        let all = |filter: Value| {
+            let owned = |(a, b): (&str, &str)| format!("{a}={b}");
+            let lists = leads(&filter).into_iter();
+            lists.map(|any| any.into_iter().map(owned).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        assert_eq!(all(json!({"wing": "a", "n": 1})), [["wing=a"]]);
+        let filter = json!({"$and": [{"wing": {"$in": ["a", "b"]}}, {"room": {"$eq": "c"}}]});
+        assert_eq!(all(filter), [vec!["wing=a", "wing=b"], vec!["room=c"]]);
+        assert_eq!(all(json!({"$or": [{"a": "x"}, {"b": "y"}]})), [["a=x", "b=y"]]);
+        for none in [
+            json!({"$or": [{"a": "x"}, {"n": 0}]}),
+            json!({"a": {"$ne": "x"}}),
+            json!({"a": {"$in": ["x", 1]}}),
+            json!({"a": {"$exists": true}}),
+            json!({}),
+        ] {
+            assert!(leads(&none).is_empty(), "{none}");
+        }
+    }
 }
