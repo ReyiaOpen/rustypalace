@@ -87,6 +87,92 @@ many of the 5 closest drawers were found.
 - **The index finds less here than in the table above**, probably because these made-up vectors form
   groups that hardly touch. Compare some searches with and without `--exact` to see how it does with yours.
 
+## How much memory
+
+RustyPalace itself needs little: 35 MB with 8.4 million drawers, and the model if it runs in the program.
+The palace is on the disk, and searches are fast when PostgreSQL's server has it in free memory. These are
+its parts with 8.4 million drawers, vectors of 384 dimensions and a `binary` index:
+
+| Part | Size | Read by |
+| --- | --- | --- |
+| The index for searches by meaning | 2.8 GB | Searches of the whole palace and of wings above 250,000 drawers |
+| Texts and metadata | 7.6 GB | Every search |
+| Other indexes | 1.1 GB | Every search |
+| Vectors | 13 GB | Every search, most of all in wings of up to 250,000 drawers |
+
+The same searches with less and less memory for PostgreSQL and its files. The questions were new ones, after
+240 others:
+
+| Memory | In a wing: median | 95th percentile | In the whole palace: median |
+| --- | --- | --- | --- |
+| 4 GB | 311 ms | 2.3 s | 349 ms |
+| 6 GB | 278 ms | 1.6 s | 260 ms |
+| 8 GB | 205 ms | 950 ms | 125 ms |
+| 14 GB | 116 ms | 503 ms | 54 ms |
+| 14 GB, the same questions again, so that all they need is in memory | 47 ms | 445 ms | 24 ms |
+
+- **Best: all of it in memory.** `table_bytes` in `rustypalace pg status` is the size of everything, 24 GB
+  here. A server with 32 GB for PostgreSQL has room for that.
+- **At least: everything but the vectors**, 11.5 GB here. Then 16 GB are enough.
+- **Longer vectors need more.** Each dimension takes 4 bytes for each drawer, so 768 dimensions make this
+  palace about 13 GB larger. A `full` index has the vectors too: 2 GB for each million drawers
+  with 384 dimensions, in place of 0.3 GB with `binary`.
+
+Settings for a server with 32 GB that does little else:
+
+```
+shared_buffers = 4GB
+effective_cache_size = 24GB
+max_parallel_workers_per_gather = 2
+```
+
+- **Do not give most of the memory to `shared_buffers`.** What is in there is often in the system's file
+  cache as well. With 14 GB in all, new questions in a wing took 166 ms with 4 GB, and 118 ms with 1.5 GB.
+  The values for 32 GB follow from that, and were not measured.
+- **`maintenance_work_mem` only matters while an index is built.** For that, 7 GB were enough for a `binary`
+  index. Set it back afterwards.
+- **After a restart, `rustypalace serve` loads the palace** in the background, as far as `effective_cache_size`
+  says that there is room: the indexes, then texts and metadata, then the vectors. That needs PostgreSQL's
+  extension `pg_prewarm`. Everything but the vectors, 11.3 GB, took 19 seconds here. First searches in a wing
+  then took 215 ms at the median, and not 298 ms. `--no-warm-up` turns it off.
+
+## All vectors in memory
+
+```sh
+rustypalace serve --in-memory
+```
+
+holds every vector in the server's own memory at full precision, and searches there. It works with PostgreSQL
+and with Chroma. The same searches as above, with 8.4 million drawers:
+
+| | Median | 95th percentile | Slowest | Found |
+| --- | --- | --- | --- | --- |
+| In a wing, by PostgreSQL | 42 ms | 398 ms | 588 ms | 96% |
+| In a wing, `--in-memory` | 32 ms | 42 ms | 52 ms | 100% |
+| The whole palace, by PostgreSQL | 22 ms | 35 ms | 38 ms | 53% |
+| The whole palace, `--in-memory` | 42 ms | 47 ms | 49 ms | 100% |
+
+- **How it searches.** It compares one bit for each dimension with every drawer that the search is about, and
+  then the 20,000 closest of them at full precision. With `--exact` it compares all at full precision.
+  The 5 closest were always among the first 2,000 by their bits here, and among the first 245 in a test with 9,263
+  pieces of real code and the model `minilm`.
+- **How much memory.** 1.5 GB for each million drawers with 384 dimensions, and 3 GB with 768 (derived).
+  8.4 million drawers took 12.8 GB. It grows in small blocks, so it never needs room for a second copy.
+- **When memory gets short, it gives some back.** A tenth of the machine's memory, or of the limit of the
+  container, stays free for other programs. `--keep-free GB` sets another size. Blocks of vectors then go, and
+  the storage compares the few of their drawers that come into question. They return when there is room. While
+  another program took 5 GB within 8 seconds, the server went from 12 to 7 GB, and searches in a wing took
+  129 ms at the median and 275 ms at most.
+- **It is ready soon.** 8.4 million drawers took 45 seconds when PostgreSQL's files were in memory. Until
+  then the storage answers, as it does for searches that name a file or dates.
+- **Changes show at once, whoever makes them.** Before each search it takes in what was written since the last
+  one. In PostgreSQL, triggers note the ids of changed drawers while such a server runs, and the role must be
+  allowed to create them. Every drawer that is found is read from the storage before it is shown.
+- **Only `serve` does this.** Run one server for all clients, because each would hold a copy of its own.
+- **Chroma gains more.** See [very large palaces in Chroma](chroma.md#very-large-palaces).
+- **PostgreSQL still needs its memory for texts and metadata**, but no longer for the vectors.
+- `/statusz` shows under `in_memory` how many drawers are held, and how much of their vectors.
+
 ## Adding and deleting many drawers
 
 - **Load first, build the index afterwards.** Adding to an `hnsw` index is slow: about 25 ms for each
@@ -115,4 +201,6 @@ random words that are as frequent as in English. The vectors have 384 dimensions
 each lies near one of 20,000 topics. Real texts can be easier or harder to tell apart, so check with
 `--exact` before you rely on the percentages.
 
-The searches in one wing were measured on 1 January 2027 in the same way, on a processor at 2.30 GHz.
+The searches in one wing, and those with less memory, were measured on 1 January 2027 in the same way, on
+a processor at 2.30 GHz. Those with `--in-memory` too, with `shared_buffers` at 256 MB so that the server
+had room for all vectors.

@@ -697,6 +697,37 @@ impl Index {
         Ok(self.vector(id)?.map(|v| 1.0 - f64::from(dot(&query, &v))))
     }
 
+    /// Gives every vector to `take`, some at a time and from several threads.
+    pub fn each(&self, take: impl Fn(&[(&str, Vec<f32>)]) + Sync) -> Result<()> {
+        const PART: usize = 1_000;
+        let fresh =
+            self.fresh.iter().filter_map(|(id, v)| Some((id.as_str(), v.as_ref()?.to_vec())));
+        take(&fresh.collect::<Vec<_>>());
+        let Some(files) = &self.files else { return Ok(()) };
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let part = files.count.div_ceil(workers).max(PART);
+        let read = &|start: usize| -> Result<()> {
+            let mut some = Vec::with_capacity(PART);
+            files.scan(start, (start + part).min(files.count), |_, element| {
+                let label = element.label();
+                if files.is_shown(element, label, &self.replaced) {
+                    some.extend(files.names.id(label).map(|id| (id, element.vector())));
+                }
+                if some.len() == PART {
+                    take(&some);
+                    some.clear();
+                }
+            })?;
+            take(&some);
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let starts = (0..files.count).step_by(part);
+            let jobs: Vec<_> = starts.map(|start| scope.spawn(move || read(start))).collect();
+            jobs.into_iter().try_for_each(|job| job.join().expect("a reading thread"))
+        })
+    }
+
     /// The nearest of these drawers, compared one by one.
     pub fn among(&self, query: &[f32], ids: &[String], limit: usize) -> Result<Vec<(String, f64)>> {
         let Some(query) = unit(query) else { return Ok(vec![]) };

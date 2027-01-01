@@ -15,6 +15,7 @@ use tokio_postgres::{Row, Transaction};
 use crate::config::{IndexKind, Layout, Lexical, Precision, Settings};
 use crate::counts;
 use crate::filter::{Params, to_sql};
+use crate::held::{self, Held};
 use crate::ledger::{self, Ledger};
 use crate::local::{self, Local, blocking};
 use crate::memory::{self, Entry, Memory};
@@ -246,6 +247,8 @@ pub struct Store {
     common: Mutex<Option<Cached<Arc<HashSet<String>>>>>,
     /// When counting last failed to start.
     pub(crate) uncounted: Mutex<Option<Instant>>,
+    /// The vectors, when a server holds them in memory.
+    pub(crate) held: Held,
 }
 
 /// The place that a row of a collection is bound to.
@@ -508,6 +511,7 @@ impl Store {
             wings: Mutex::new(None),
             common: Mutex::new(None),
             uncounted: Mutex::new(None),
+            held: Held::default(),
         }
     }
 
@@ -571,8 +575,10 @@ impl Store {
 
     /// The setup this configuration needs: a name, a digest and the statements.
     fn setup_parts(&self) -> Vec<(&'static str, String, String)> {
-        let mut parts =
-            vec![("side tables", format!("{SCHEMA_SQL}{STATE_SQL}{}", counts::setup()))];
+        let mut parts = vec![(
+            "side tables",
+            format!("{SCHEMA_SQL}{STATE_SQL}{}{}", counts::setup(), held::SETUP),
+        )];
         if self.settings.layout == Layout::Shared {
             parts.push(("shared table", SHARED_SQL.to_owned()));
         }
@@ -1407,7 +1413,7 @@ impl Store {
 
     // ------------------------------------------------------------ reads
 
-    fn row(&self, row: &Row) -> Result<Drawer> {
+    pub(crate) fn row(&self, row: &Row) -> Result<Drawer> {
         let (mut document, mut metadata): (String, Value) = (row.get(1), row.get(2));
         if let Some(seal) = &self.seal {
             (document, metadata) =
@@ -1417,7 +1423,7 @@ impl Store {
         Ok(Drawer { id: row.get(0), document, metadata, distance: row.get(3) })
     }
 
-    fn where_sql(&self, query: &Query, params: &mut Params) -> Result<String> {
+    pub(crate) fn where_sql(&self, query: &Query, params: &mut Params) -> Result<String> {
         let mut sql = format!("{} AND {NOT_BOOKKEEPING}", self.scope);
         if let Some(filter) = &query.filter {
             sql += &format!(" AND {}", to_sql(filter, params)?);
@@ -1838,6 +1844,9 @@ impl Store {
         };
         if dim != vector.len() {
             bail!("this palace holds {dim}-dimension vectors, but the query has {}", vector.len());
+        }
+        if let Some(found) = self.nearest_held(vector, limit.max(0) as usize, query).await? {
+            return Ok(found);
         }
         if let Some(chroma) = &self.chroma {
             let width = match self.settings.exact {
@@ -2304,6 +2313,9 @@ impl Store {
 
     /// What is wrong with the vector index of a palace in Chroma, if search misses drawers.
     pub fn index_problem(&self) -> Result<Option<String>> {
+        if self.held.is_ready() {
+            return Ok(None); // Only a whole palace is held in memory.
+        }
         self.chroma.as_ref().map_or(Ok(None), |chroma| blocking(|| chroma.index_problem()))
     }
 

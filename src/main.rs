@@ -113,6 +113,16 @@ enum Command {
         /// Also listen here without TLS, such as 127.0.0.1:8765, for programs on this machine.
         #[arg(long, env = "RUSTYPALACE_PLAIN_BIND", requires = "tls_cert")]
         plain_bind: Option<SocketAddr>,
+        /// Do not load the palace into the memory of PostgreSQL's server at the start.
+        #[arg(long, env = "RUSTYPALACE_NO_WARM_UP")]
+        no_warm_up: bool,
+        /// Hold all vectors in memory at full precision and search them there. Gives memory back
+        /// when other programs need it.
+        #[arg(long, env = "RUSTYPALACE_IN_MEMORY")]
+        in_memory: bool,
+        /// How many GB of memory to leave to other programs. A tenth of all if not given.
+        #[arg(long, env = "RUSTYPALACE_KEEP_FREE", value_name = "GB", requires = "in_memory")]
+        keep_free: Option<f64>,
     },
     /// File a folder of code and documents, or chat transcripts.
     Mine {
@@ -801,6 +811,9 @@ async fn start() -> Result<()> {
             tls_cert,
             tls_key,
             plain_bind,
+            no_warm_up,
+            in_memory,
+            keep_free,
         } => {
             let some = |k: Option<String>| k.filter(|k| !k.is_empty());
             let (api_key, read_key) = (some(api_key), some(read_key));
@@ -815,6 +828,15 @@ async fn start() -> Result<()> {
                 plain_bind,
             };
             watch(&palace);
+            if !no_warm_up {
+                let palace = palace.clone();
+                tokio::spawn(async move { palace.warm_up(!in_memory).await });
+            }
+            if in_memory {
+                let palace = palace.clone();
+                let keep_free = keep_free.map(|gb| (gb * f64::from(1 << 30)) as u64);
+                tokio::spawn(async move { palace.hold(keep_free).await });
+            }
             http::serve(palace.clone(), options).await?;
         }
         Command::Mine {

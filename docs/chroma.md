@@ -80,6 +80,16 @@ local model. Mining two changed files into this palace took just over 2 s.
 - Search in the whole palace follows Chroma's graph, which can miss a drawer. Compared with checking
   every vector, it found 99.7% of the ten closest drawers. `--ef-search` sets how widely it looks, and
   `--exact` checks every vector.
+- **[`rustypalace serve --in-memory`](scale.md#all-vectors-in-memory) is faster and misses less.** It holds all
+  vectors in the server's memory, also those that MemPalace files meanwhile. With 300,000 drawers on the same
+  kind of machine it was ready after 2 seconds, and this is how 60 searches each did. The last column is how
+  many of the 5 closest drawers were found in the whole palace:
+
+  | | Whole palace | Wing of 45,000 drawers | Slowest | Found |
+  | --- | --- | --- | --- | --- |
+  | `serve` | 16 ms | 104 ms | 251 ms | 92% |
+  | `serve --in-memory` | 8 ms | 12 ms | 15 ms | 99% |
+
 - PostgreSQL is the better place when several programs write at once, or when you want to choose the
   index.
 

@@ -364,8 +364,8 @@ key. It takes the filters of `mempalace_event_list`, such as `?stream=project/bi
 503 if the storage cannot be reached. `write_queue_depth` is the number of calls that write and have not
 ended, so a miner can slow down while it is high.
 
-`/statusz` needs a key, and says since when the server runs, how it answered so far, and which clients it saw
-last.
+`/statusz` needs a key, and says since when the server runs, how it answered so far, which clients it saw
+last, and what it holds in memory.
 
 ### Three tools in place of all
 
@@ -479,8 +479,9 @@ unencrypted database can sign in its name.
 Filters always run inside PostgreSQL. When an index returns too few rows, the search is repeated
 without it, so a narrow filter does not lose results. `rustypalace --help` lists every setting.
 
-[Large palaces](docs/scale.md) has figures for 10 million drawers, which index to choose, and
-how fast searches in one wing are.
+[Large palaces](docs/scale.md) has figures for 10 million drawers, which index to choose,
+how fast searches in one wing are, and how much memory PostgreSQL needs. With enough memory,
+[`serve --in-memory`](docs/scale.md#all-vectors-in-memory) is the fastest way to search one, on either storage.
 
 Row-level security only protects against roles that are neither superusers nor marked `BYPASSRLS`.
 
