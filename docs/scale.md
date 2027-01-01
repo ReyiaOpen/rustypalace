@@ -87,6 +87,63 @@ many of the 5 closest drawers were found.
 - **The index finds less here than in the table above**, probably because these made-up vectors form
   groups that hardly touch. Compare some searches with and without `--exact` to see how it does with yours.
 
+## How much memory
+
+RustyPalace itself needs little: 35 MB with 8.4 million drawers, and the model if it runs in the program.
+The palace is on the disk, and searches are fast when PostgreSQL's server has it in free memory. These are
+its parts with 8.4 million drawers, vectors of 384 dimensions and a `binary` index:
+
+| Part | Size | Read by |
+| --- | --- | --- |
+| The index for searches by meaning | 2.8 GB | Searches of the whole palace and of wings above 250,000 drawers |
+| Texts and metadata | 7.6 GB | Every search |
+| Other indexes | 1.1 GB | Every search |
+| Vectors | 13 GB | Every search, most of all in wings of up to 250,000 drawers |
+
+The same searches with less and less memory for PostgreSQL and its files. The questions were new ones, after
+240 others:
+
+| Memory | In a wing: median | 95th percentile | In the whole palace: median |
+| --- | --- | --- | --- |
+| 4 GB | 311 ms | 2.3 s | 349 ms |
+| 6 GB | 278 ms | 1.6 s | 260 ms |
+| 8 GB | 205 ms | 950 ms | 125 ms |
+| 14 GB | 116 ms | 503 ms | 54 ms |
+| 14 GB, the same questions again, so that all they need is in memory | 47 ms | 445 ms | 24 ms |
+
+- **Best: all of it in memory.** `table_bytes` in `rustypalace pg status` is the size of everything, 24 GB
+  here. A server with 32 GB for PostgreSQL has room for that.
+- **At least: everything but the vectors**, 11.5 GB here. Then 16 GB are enough.
+- **Longer vectors need more.** Each dimension takes 4 bytes for each drawer, so 768 dimensions make this
+  palace about 13 GB larger. A `full` index has the vectors too: 2 GB for each million drawers
+  with 384 dimensions, in place of 0.3 GB with `binary`.
+
+Settings for a server with 32 GB that does little else:
+
+```
+shared_buffers = 4GB
+effective_cache_size = 24GB
+max_parallel_workers_per_gather = 2
+```
+
+- **Do not give most of the memory to `shared_buffers`.** What is in there is often in the system's file
+  cache as well. With 14 GB in all, new questions in a wing took 166 ms with 4 GB, and 118 ms with 1.5 GB.
+  The values for 32 GB follow from that, and were not measured.
+- **`maintenance_work_mem` only matters while an index is built.** For that, 7 GB were enough for a `binary`
+  index. Set it back afterwards.
+- **After a restart, load the palace before the first search.** With the table that `pg status` names:
+
+  ```sql
+  CREATE EXTENSION IF NOT EXISTS pg_prewarm;
+  SELECT pg_prewarm(indexrelid::regclass, 'read') FROM pg_index WHERE indrelid = 'TABLE'::regclass;
+  SELECT pg_prewarm('TABLE', 'read');
+  -- The vectors, if there is memory for them too:
+  SELECT pg_prewarm(reltoastrelid::regclass, 'read') FROM pg_class WHERE oid = 'TABLE'::regclass;
+  ```
+
+  Without the vectors that took 20 seconds. First searches in a wing then took 215 ms at the median, and not
+  298 ms. The slowest still took 3.2 s, because its vectors were on the disk.
+
 ## Adding and deleting many drawers
 
 - **Load first, build the index afterwards.** Adding to an `hnsw` index is slow: about 25 ms for each
@@ -115,4 +172,5 @@ random words that are as frequent as in English. The vectors have 384 dimensions
 each lies near one of 20,000 topics. Real texts can be easier or harder to tell apart, so check with
 `--exact` before you rely on the percentages.
 
-The searches in one wing were measured on 1 January 2027 in the same way, on a processor at 2.30 GHz.
+The searches in one wing, and those with less memory, were measured on 1 January 2027 in the same way, on
+a processor at 2.30 GHz.
