@@ -1,6 +1,7 @@
 //! RustyPalace: a Rust port of the MemPalace memory system on PostgreSQL and pgvector.
 
 pub mod backup;
+pub mod cache;
 pub mod config;
 mod counts;
 pub mod create;
@@ -9,6 +10,7 @@ pub mod engine;
 pub mod export;
 pub mod filter;
 pub mod graph;
+pub mod held;
 pub mod hooks;
 pub mod http;
 pub mod import;
@@ -24,6 +26,7 @@ pub mod mine;
 pub mod ocr;
 pub mod palace;
 pub mod pg;
+pub mod room;
 pub mod seal;
 pub mod setup;
 pub mod sign;
@@ -31,3 +34,4 @@ pub mod store;
 pub mod text;
 pub mod tidy;
 pub mod upkeep;
+pub mod warm;

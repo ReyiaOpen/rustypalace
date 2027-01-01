@@ -34,7 +34,7 @@ const ROOM: &str = "COALESCE(NULLIF(metadata->>'room', ''), 'unknown')";
 pub const IS_ENTRY: &str =
     "(metadata->'parent_drawer_id' IS NULL OR metadata @> '{\"chunk_index\": 0}')";
 
-const EVENTS: [(&str, &str); 4] = [
+pub const EVENTS: [(&str, &str); 4] = [
     ("insert", "REFERENCING NEW TABLE AS added"),
     ("update", "REFERENCING OLD TABLE AS removed NEW TABLE AS added"),
     ("delete", "REFERENCING OLD TABLE AS removed"),
