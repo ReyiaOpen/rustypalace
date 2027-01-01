@@ -14,9 +14,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, Trans
 use serde_json::{Map, Value, json};
 
 use super::filter::{Params, Plan, to_sql};
-use super::index::Index;
+use super::index::{Index, floats};
 use super::{Local, lock::Turn, sync};
+use crate::cache::Cache;
 use crate::embed::{GEMMA_NAME, MINILM_NAME};
+use crate::held::{Changes, Fresh};
 use crate::store::{Change, Closest, Drawer, NewDrawer, Query, Rows, SUMMARIES};
 use crate::text::{self, sha256_hex};
 
@@ -967,6 +969,36 @@ impl Reader {
         Ok(sql)
     }
 
+    /// The wings and rooms of the memories under `filter`, by id.
+    fn places(
+        &self,
+        table: &str,
+        filter: &str,
+        p: &Params,
+    ) -> Result<HashMap<String, (String, String)>> {
+        let sql = format!(
+            "SELECT e.embedding_id, COALESCE(w.string_value, ''), COALESCE(o.string_value, '')
+             FROM {table}
+             LEFT JOIN embedding_metadata w ON w.id = e.id AND w.key = 'wing'
+             LEFT JOIN embedding_metadata o ON o.id = e.id AND o.key = 'room'
+             WHERE {filter} AND e.segment_id = '{}' AND NOT {BOOKKEEPING}",
+            self.parts.table
+        );
+        let mut find = self.db.prepare(&sql)?;
+        let rows = find.query_map(p.refs(), |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn places_of(&self, ids: &[String]) -> Result<HashMap<String, (String, String)>> {
+        let mut p = Params::default();
+        let ids = p.strings(ids);
+        self.places(
+            "embeddings e",
+            &format!("e.embedding_id IN (SELECT value FROM json_each({ids}))"),
+            &p,
+        )
+    }
+
     /// The numbers of the newest drawers, found by the index on their dates. `None` if it is no
     /// quicker than to sort all.
     fn newest(&self, query: &Query, wanted: usize) -> Result<Option<Vec<i64>>> {
@@ -1426,6 +1458,163 @@ impl Collection {
             }
         })?;
         r.place(found.into_iter().map(|(id, d)| (id, Some(d))).collect())
+    }
+
+    /// The nearest of these drawers.
+    pub fn among(
+        &self,
+        vector: &[f32],
+        ids: &[String],
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>> {
+        let Some(r) = self.read()? else { return Ok(vec![]) };
+        self.with_index(&r, |index| index.among(vector, ids, limit))
+    }
+
+    /// Those of these drawers that a query covers.
+    pub fn covered(&self, ids: &[String], query: &Query) -> Result<Vec<Drawer>> {
+        let Some(r) = self.read()? else { return Ok(vec![]) };
+        let covered: Vec<String> = r.covered(ids, query)?.into_iter().collect();
+        r.by_id(&covered)
+    }
+
+    /// Reads every vector into memory. Returns the collection's segment, and the last write that
+    /// is sure to be in it.
+    pub fn load(
+        &self,
+        cache: &Mutex<Cache>,
+        fit: &(impl Fn(&mut Cache) + Sync),
+    ) -> Result<(String, i64)> {
+        const PART: i64 = 20_000;
+        let mut index = None;
+        let (segment, seen) = {
+            let r = self.read()?.context("the palace is gone")?;
+            Index::refresh(&mut index, &r.db, &r.parts, &self.local.folder)?;
+            (r.parts.table.clone(), applied(&r.db, &r.parts.table)?)
+        };
+        let index = index.context("the vector index is not open")?;
+        ensure!(index.problem().is_none(), "{}", index.problem().unwrap_or_default());
+        // In parts, because a long read can keep other programs from writing.
+        let mut after = 0;
+        loop {
+            let r = self.read()?.context("the palace is gone")?;
+            ensure!(r.parts.table == segment, "the palace was made again");
+            let sql = "SELECT max(id) FROM (SELECT id FROM embeddings WHERE id > ?1 ORDER BY id LIMIT ?2)";
+            let last: Option<i64> = r.db.query_row(sql, (after, PART), |r| r.get(0))?;
+            let Some(last) = last else { break };
+            // By number, and not by the index on the ids, which would be read whole each time.
+            let filter = format!("e.id > {after} AND e.id <= {last}");
+            let rows = r.places("embeddings e NOT INDEXED", &filter, &Params::default())?;
+            let mut cache = cache.lock().unwrap();
+            for (id, (wing, room)) in rows {
+                cache.put(&id, &wing, &room);
+            }
+            fit(&mut cache);
+            after = last;
+        }
+        index.each(|part| {
+            let mut cache = cache.lock().unwrap();
+            for (id, vector) in part {
+                if let Some(place) = cache.find(id) {
+                    cache.fill(place, vector);
+                }
+            }
+            fit(&mut cache);
+        })?;
+        Ok((segment, seen))
+    }
+
+    /// The drawers that were written after `seen`. `None` when finding out takes longer than a search should wait. `known` tells whether the
+    /// caller has a drawer already.
+    pub fn changes(
+        &self,
+        segment: &str,
+        seen: i64,
+        limit: usize,
+        patient: bool,
+        known: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<Changes>> {
+        let r = self.read()?.context("the palace is gone")?;
+        let last = applied(&r.db, &r.parts.table)?;
+        ensure!(r.parts.table == segment && last >= seen, "the palace was made again");
+        if last == seen {
+            return Ok(Some(Changes { to: seen, rows: vec![], all: true }));
+        }
+        // Chroma clears the queue up to its last write but one that went into the index. So if one
+        // that was seen is still there, so are all that were not.
+        let sql =
+            "SELECT EXISTS (SELECT 1 FROM embeddings_queue WHERE topic = ?1 AND seq_id <= ?2)";
+        if !r.db.query_row(sql, (r.parts.topic(), seen), |r| r.get::<_, bool>(0))? {
+            if !patient {
+                return Ok(None);
+            }
+            let sql = "SELECT embedding_id FROM embeddings WHERE segment_id = ?1 AND seq_id > ?2";
+            let mut find = r.db.prepare(sql)?;
+            let ids: Vec<String> =
+                find.query_map((segment, seen), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            drop(find);
+            let mut rows = Vec::with_capacity(ids.len());
+            for part in ids.chunks(limit) {
+                rows.extend(self.fresh_in(&r, part)?);
+            }
+            return Ok(Some(Changes { to: last, rows, all: true }));
+        }
+        let mut find = r.db.prepare(
+            "SELECT seq_id, operation, id, vector, encoding FROM embeddings_queue
+             WHERE topic = ?1 AND seq_id > ?2 AND seq_id <= ?3 ORDER BY seq_id LIMIT ?4",
+        )?;
+        let mut rows = find.query((r.parts.topic(), seen, last, limit as i64 + 1))?;
+        // Whether each drawer was there after the last write so far, and its vector if it is new.
+        let mut vectors: HashMap<String, (bool, Option<Vec<f32>>)> = HashMap::new();
+        let (mut to, mut count) = (last, 0);
+        while let Some(row) = rows.next()? {
+            count += 1;
+            if count > limit {
+                break;
+            }
+            let (kind, id) = (Kind::of(row.get(1)?)?, row.get::<_, String>(2)?);
+            to = row.get(0)?;
+            let (there, vector) = vectors.entry(id).or_insert_with_key(|id| (known(id), None));
+            match kind {
+                Kind::Delete => (*there, *vector) = (false, None),
+                Kind::Add if *there => {}
+                Kind::Update if !*there => {}
+                _ => {
+                    let plain = row.get::<_, Option<String>>(4)?.is_none_or(|e| e == "FLOAT32");
+                    if let Some(bytes) = row.get_ref(3)?.as_blob_or_null()?.filter(|_| plain) {
+                        *vector = Some(floats(bytes));
+                    }
+                    *there = true;
+                }
+            }
+        }
+        let done = count <= limit;
+        if !done && !patient {
+            return Ok(None);
+        }
+        let ids: Vec<String> = vectors.keys().cloned().collect();
+        let mut places = r.places_of(&ids)?;
+        let fresh = vectors.into_iter().map(|(id, (_, vector))| {
+            let place = places.remove(&id);
+            Fresh { id, place, vector }
+        });
+        let to = if done { last } else { to };
+        Ok(Some(Changes { to, rows: fresh.collect(), all: done }))
+    }
+
+    pub fn fresh(&self, ids: &[String]) -> Result<Vec<Fresh>> {
+        self.fresh_in(&self.read()?.context("the palace is gone")?, ids)
+    }
+
+    fn fresh_in(&self, r: &Reader, ids: &[String]) -> Result<Vec<Fresh>> {
+        let mut places = r.places_of(ids)?;
+        self.with_index(r, |index| {
+            let fresh = |id: &String| {
+                let vector = index.vector(id)?;
+                Ok(Fresh { id: id.clone(), place: places.remove(id), vector })
+            };
+            ids.iter().map(fresh).collect()
+        })
     }
 
     /// Drawers that contain some of `tokens`, those with the most first.

@@ -131,18 +131,47 @@ max_parallel_workers_per_gather = 2
   The values for 32 GB follow from that, and were not measured.
 - **`maintenance_work_mem` only matters while an index is built.** For that, 7 GB were enough for a `binary`
   index. Set it back afterwards.
-- **After a restart, load the palace before the first search.** With the table that `pg status` names:
+- **After a restart, `rustypalace serve` loads the palace** in the background, as far as `effective_cache_size`
+  says that there is room: the indexes, then texts and metadata, then the vectors. That needs PostgreSQL's
+  extension `pg_prewarm`. Everything but the vectors, 11.3 GB, took 19 seconds here. First searches in a wing
+  then took 215 ms at the median, and not 298 ms. `--no-warm-up` turns it off.
 
-  ```sql
-  CREATE EXTENSION IF NOT EXISTS pg_prewarm;
-  SELECT pg_prewarm(indexrelid::regclass, 'read') FROM pg_index WHERE indrelid = 'TABLE'::regclass;
-  SELECT pg_prewarm('TABLE', 'read');
-  -- The vectors, if there is memory for them too:
-  SELECT pg_prewarm(reltoastrelid::regclass, 'read') FROM pg_class WHERE oid = 'TABLE'::regclass;
-  ```
+## All vectors in memory
 
-  Without the vectors that took 20 seconds. First searches in a wing then took 215 ms at the median, and not
-  298 ms. The slowest still took 3.2 s, because its vectors were on the disk.
+```sh
+rustypalace serve --in-memory
+```
+
+holds every vector in the server's own memory at full precision, and searches there. It works with PostgreSQL
+and with Chroma. The same searches as above, with 8.4 million drawers:
+
+| | Median | 95th percentile | Slowest | Found |
+| --- | --- | --- | --- | --- |
+| In a wing, by PostgreSQL | 42 ms | 398 ms | 588 ms | 96% |
+| In a wing, `--in-memory` | 32 ms | 42 ms | 52 ms | 100% |
+| The whole palace, by PostgreSQL | 22 ms | 35 ms | 38 ms | 53% |
+| The whole palace, `--in-memory` | 42 ms | 47 ms | 49 ms | 100% |
+
+- **How it searches.** It compares one bit for each dimension with every drawer that the search is about, and
+  then the 20,000 closest of them at full precision. With `--exact` it compares all at full precision.
+  The 5 closest were always among the first 2,000 by their bits here, and among the first 245 in a test with 9,263
+  pieces of real code and the model `minilm`.
+- **How much memory.** 1.5 GB for each million drawers with 384 dimensions, and 3 GB with 768 (derived).
+  8.4 million drawers took 12.8 GB. It grows in small blocks, so it never needs room for a second copy.
+- **When memory gets short, it gives some back.** A tenth of the machine's memory, or of the limit of the
+  container, stays free for other programs. `--keep-free GB` sets another size. Blocks of vectors then go, and
+  the storage compares the few of their drawers that come into question. They return when there is room. While
+  another program took 5 GB within 8 seconds, the server went from 12 to 7 GB, and searches in a wing took
+  129 ms at the median and 275 ms at most.
+- **It is ready soon.** 8.4 million drawers took 45 seconds when PostgreSQL's files were in memory. Until
+  then the storage answers, as it does for searches that name a file or dates.
+- **Changes show at once, whoever makes them.** Before each search it takes in what was written since the last
+  one. In PostgreSQL, triggers note the ids of changed drawers while such a server runs, and the role must be
+  allowed to create them. Every drawer that is found is read from the storage before it is shown.
+- **Only `serve` does this.** Run one server for all clients, because each would hold a copy of its own.
+- **Chroma gains more.** See [very large palaces in Chroma](chroma.md#very-large-palaces).
+- **PostgreSQL still needs its memory for texts and metadata**, but no longer for the vectors.
+- `/statusz` shows under `in_memory` how many drawers are held, and how much of their vectors.
 
 ## Adding and deleting many drawers
 
@@ -173,4 +202,5 @@ each lies near one of 20,000 topics. Real texts can be easier or harder to tell 
 `--exact` before you rely on the percentages.
 
 The searches in one wing, and those with less memory, were measured on 1 January 2027 in the same way, on
-a processor at 2.30 GHz.
+a processor at 2.30 GHz. Those with `--in-memory` too, with `shared_buffers` at 256 MB so that the server
+had room for all vectors.

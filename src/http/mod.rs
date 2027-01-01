@@ -142,6 +142,7 @@ async fn statusz(State(s): State<Arc<Shared>>) -> Json<Value> {
             "path_hash": hex::encode(&Sha256::digest(store.settings.palace_path())[..8]),
             "backend": if store.chroma.is_some() { "chroma" } else { "pgvector" },
         },
+        "in_memory": store.in_memory(),
         "writer": {"read_only": false, "write_queue_depth": s.palace.write_queue_depth()},
         "event_streams": MAX_STREAMS - s.streams.available_permits(),
     });
