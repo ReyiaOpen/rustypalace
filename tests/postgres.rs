@@ -276,14 +276,19 @@ async fn the_size_of_a_wing_decides_how_it_is_searched() {
     let conn = p.store.conn().await.unwrap();
     let sql = "SELECT relation::regclass::text FROM rustypalace.counted_palaces WHERE palace = $1";
     let table: String = conn.query_one(sql, &[&p.store.palace_key]).await.unwrap().get(0);
-    // Without statistics PostgreSQL would take the index for every wing.
+    // The wings are only counted as larger than they are, so that the test is quick. Without
+    // statistics PostgreSQL would take the index for every wing.
+    let palace = &p.store.palace_key;
     let fill = format!(
         "ALTER TABLE {table} ALTER metadata SET STATISTICS 0;
          INSERT INTO {table} (id, document, metadata, embedding)
-         SELECT 'd' || i, 'x', jsonb_build_object('room', CASE WHEN i % 100 = 1 THEN 'rare' ELSE 'r' END,
-                    'wing', CASE WHEN i % 20 = 0 THEN 'small' ELSE 'large' END),
+         SELECT 'd' || i, 'x', jsonb_build_object('room', CASE WHEN i % 100 = 2 THEN 'rare' ELSE 'r' END,
+                    'wing', CASE i % 20 WHEN 0 THEN 'small' WHEN 1 THEN 'middle' ELSE 'large' END),
                 (SELECT array_agg(random() - 0.5) FROM generate_series(1, 32) WHERE i > 0)::vector
-         FROM generate_series(1, 55000) i;"
+         FROM generate_series(1, 6000) i;
+         INSERT INTO rustypalace.drawer_counts VALUES
+             ('{palace}', 'mempalace_drawers', 'large', 'r', 300000, 300000),
+             ('{palace}', 'mempalace_drawers', 'middle', 'r', 100000, 100000);"
     );
     conn.batch_execute(&fill).await.unwrap();
     drop(conn);
@@ -302,9 +307,12 @@ async fn the_size_of_a_wing_decides_how_it_is_searched() {
         let sql = "SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = $1";
         conn.query_one(sql, &[&index]).await.unwrap().get::<_, i64>(0)
     };
-    for (wing, room, uses_index) in
-        [("large", None, true), ("small", None, false), ("large", Some("rare"), false)]
-    {
+    for (wing, room, uses_index) in [
+        ("large", None, true),
+        ("middle", None, false),
+        ("small", None, false),
+        ("large", Some("rare"), false),
+    ] {
         let mut filter = json!({"wing": wing});
         if let Some(room) = room {
             filter["room"] = room.into();

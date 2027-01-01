@@ -48,21 +48,23 @@ candidates by their full vectors. It took 36 minutes to build with `maintenance_
 
 ## Searching in one wing
 
-A search by meaning in a wing or room of up to 50,000 drawers compares all of them, so it misses none.
-In a larger one it uses the vector index, and looks further in it than a search of the whole palace.
-That depends on the counts that the triggers keep. Without them, PostgreSQL decides, and it can read a
-wing of any size.
+A search by meaning in a wing or room of up to 250,000 drawers compares all of them, so it misses none.
+From 10,000 drawers on, PostgreSQL uses several cores for that, as many as `max_parallel_workers_per_gather`
+allows. In a larger wing the search uses the vector index, and looks further in it than a search of the
+whole palace. All this depends on the counts that the triggers keep. Without them, PostgreSQL decides, and
+it can read a wing of any size.
 
 With 8.4 million drawers in 1,600 wings and a `binary` index, 120 searches in wings of all sizes and 24
 in the whole palace took this long, without the time that a model needs for the question:
 
 | | Median | 95th percentile | Slowest |
 | --- | --- | --- | --- |
-| In a wing | 39 ms | 158 ms | 351 ms |
-| In a wing, right after PostgreSQL started | 239 ms | 2.2 s | 3.3 s |
-| In the whole palace | 23 ms | 38 ms | 41 ms |
+| In a wing | 42 ms | 398 ms | 588 ms |
+| In a wing of 100,000 to 250,000 drawers | 335 ms | 566 ms | 588 ms |
+| In a wing, right after PostgreSQL started | 236 ms | 2.1 s | 4.7 s |
+| In the whole palace | 22 ms | 35 ms | 38 ms |
 
-In wings they found 88% of the 5 closest drawers, and in the whole palace 53%. That is worse than in the
+In wings they found 96% of the 5 closest drawers, and in the whole palace 53%. That is worse than in the
 table above, probably because these made-up vectors form groups that hardly touch. `--exact` shows how
 the index does with yours.
 

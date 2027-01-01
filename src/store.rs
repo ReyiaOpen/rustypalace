@@ -33,9 +33,11 @@ const FTS_VECTOR: &str =
 /// Most drawers to rank by their words in one search.
 const RANKED: i64 = 2_000;
 
-/// Most drawers of a wing or room that a search by meaning compares one by one. That takes up to
-/// about 0.2 seconds, as does the same search in a vector index, which can miss some.
-const FEW: i64 = 50_000;
+/// Most drawers of a wing or room that a search by meaning compares on one core.
+const FEW: i64 = 10_000;
+/// Most that it compares one by one, on several cores. That takes up to about 0.6 seconds. The
+/// vector index can miss most of the closest drawers in a wing that is a small part of the palace.
+const SEVERAL: i64 = 250_000;
 
 const STOP_WORDS: &[&str] = &[
     "about", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does", "for", "from",
@@ -131,6 +133,7 @@ pub struct Query {
 #[derive(Clone, Copy, PartialEq)]
 enum Size {
     Few,
+    Several,
     Many,
     Unknown,
 }
@@ -1852,16 +1855,17 @@ impl Store {
             drop(memory);
             return self.fetch(found.into_iter().map(|(id, d)| (id, Some(d))).collect()).await;
         }
-        let size = if self.settings.exact { Size::Few } else { self.size(query).await? };
-        if size != Size::Few
+        let size = if self.settings.exact { Size::Unknown } else { self.size(query).await? };
+        if !self.settings.exact
+            && matches!(size, Size::Many | Size::Unknown)
             && let Some(index) = self.vector_indexes().await?.into_iter().find(|i| i.valid)
         {
-            let rows = self.scan(vector, limit, query, Some((&index, size)), dim).await?;
+            let rows = self.scan(vector, limit, query, Some(&index), size, dim).await?;
             if rows.len() as i64 >= limit {
                 return Ok(rows);
             }
         }
-        self.scan(vector, limit, query, None, dim).await
+        self.scan(vector, limit, query, None, size, dim).await
     }
 
     /// PostgreSQL cannot tell how many drawers a filter on `metadata` lets through. It takes the
@@ -1879,7 +1883,8 @@ impl Store {
             || query.since.is_some()
             || query.before.is_some();
         Ok(match drawers {
-            ..=FEW => Size::Few,
+            n if n <= FEW => Size::Few,
+            n if n <= SEVERAL => Size::Several,
             _ if narrower => Size::Unknown,
             _ => Size::Many,
         })
@@ -1890,10 +1895,10 @@ impl Store {
         vector: &[f32],
         limit: i64,
         query: &Query,
-        index: Option<(&VectorIndex, Size)>,
+        index: Option<&VectorIndex>,
+        size: Size,
         dim: usize,
     ) -> Result<Vec<Drawer>> {
-        let (index, size) = index.unzip();
         let mut p = Params::default();
         let q = p.push(Vector::from(vector.to_vec()));
         let filter = self.where_sql(query, &mut p)?;
@@ -1908,7 +1913,8 @@ impl Store {
             Some(Precision::Binary) => {
                 let expr = self.index_expr(Precision::Binary, dim);
                 let order = format!("{expr} <~> binary_quantize({q}::vector)::bit({dim})");
-                (order, (limit * 20).clamp(200, 1000).max(limit))
+                let each = if size == Size::Many { 40 } else { 20 };
+                (order, (limit * each).clamp(200, 1000).max(limit))
             }
         };
         let (fetch_p, limit_p) = (p.push(fetch), p.push(limit));
@@ -1924,11 +1930,20 @@ impl Store {
         let tx = conn.build_transaction().read_only(true).start().await?;
         let mut options = String::new();
         match index {
-            None => options += "SET LOCAL enable_indexscan = off;",
+            None => {
+                options += "SET LOCAL enable_indexscan = off;";
+                if matches!(size, Size::Several | Size::Many) {
+                    // PostgreSQL uses several cores only for what it takes for a lot of work.
+                    options += "SET LOCAL min_parallel_table_scan_size = 0;
+                                SET LOCAL parallel_setup_cost = 0;
+                                SET LOCAL parallel_tuple_cost = 0;
+                                SET LOCAL cpu_tuple_cost = 1;";
+                }
+            }
             Some(i) if i.kind == IndexKind::Hnsw => {
                 let ef = match size {
                     // Most of what the index finds is in other wings, so it has to look further.
-                    Some(Size::Many) => 1000,
+                    Size::Many => 1000,
                     _ => (self.settings.ef_search as i64).max(fetch).clamp(1, 1000),
                 };
                 options += &format!("SET LOCAL hnsw.ef_search = {ef};");
@@ -1945,7 +1960,7 @@ impl Store {
                 }
             }
         }
-        if size == Some(Size::Many) {
+        if index.is_some() && size == Size::Many {
             // Only the index has the drawers in order already. Without a sort PostgreSQL has to use
             // it, at a cost that it overstates so much that it would compile the query first.
             options += "SET LOCAL enable_sort = off; SET LOCAL jit = off;";
