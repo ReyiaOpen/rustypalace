@@ -104,7 +104,7 @@ pub enum Rows<'a> {
 pub enum MiningLock {
     Postgres(deadpool_postgres::ClientWrapper),
     Files(local::Mining),
-    Miner(local::lock::FileLock),
+    Miner(local::Miner),
 }
 
 /// A drawer and the vector it is closest to: its position in the list and the cosine similarity.

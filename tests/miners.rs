@@ -299,6 +299,40 @@ async fn a_backup_knows_what_was_mined() {
     same(&done, json!({"documents_unchanged": 2, "checkpoint": "one"}));
 }
 
+/// Each update copies the whole index, which takes minutes in a large palace.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_index_of_chroma_is_updated_when_the_miner_ends() {
+    use tokio::io::AsyncWriteExt;
+    if !common::on_chroma() {
+        return;
+    }
+    let s = settings("miner-index", &[]).unwrap();
+    let p = std::sync::Arc::new(Palace::open(&s).await.unwrap());
+    let has_index = || {
+        let files = std::fs::read_dir(s.palace_path()).unwrap();
+        files.flatten().any(|f| f.path().join("data_level0.bin").is_file())
+    };
+    let (mut miner, lines) = tokio::io::duplex(1 << 16);
+    let run = {
+        let p = p.clone();
+        tokio::spawn(async move { feed::mine_lines(&p, "wiki", lines, options()).await.unwrap() })
+    };
+    for n in 0..1_200 {
+        miner.write_all(format!("{}\n", page(n, &format!("page {n}"))).as_bytes()).await.unwrap();
+    }
+    miner.write_all(b"{\"checkpoint\":\"1\"}\n").await.unwrap();
+    while p.store.setting("miner:wiki").await.unwrap().is_none_or(|v| v["checkpoint"].is_null()) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Another program that writes now leaves the index alone too.
+    let other = Palace::open(&s).await.unwrap();
+    file_elsewhere(&other, "elsewhere", &["a note"]).await;
+    assert!(!has_index());
+    drop(miner);
+    assert_eq!(run.await.unwrap()["documents_filed"], 1_200);
+    assert!(has_index());
+}
+
 #[tokio::test]
 async fn an_encrypted_palace_hides_what_a_miner_says() {
     if common::on_chroma() {

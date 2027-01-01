@@ -165,6 +165,18 @@ pub struct FileLock {
     _file: File,
 }
 
+fn path(of: &Path, state: &Path) -> Result<PathBuf> {
+    let locks = state.join("locks");
+    std::fs::create_dir_all(&locks)?;
+    let key = &sha256_hex(of.to_string_lossy().as_bytes())[..16];
+    Ok(locks.join(format!("{key}.lock")))
+}
+
+/// Opens a file to lock that stays there, for locks that several programs hold at once.
+pub fn file(of: &Path, state: &Path) -> Result<File> {
+    Ok(open(&path(of, state)?, false)?)
+}
+
 impl FileLock {
     pub fn wait(of: &Path, state: &Path) -> Result<Self> {
         Ok(Self::take(of, state, true)?.expect("it was waited for"))
@@ -176,10 +188,7 @@ impl FileLock {
     }
 
     fn take(of: &Path, state: &Path, wait: bool) -> Result<Option<Self>> {
-        let locks = state.join("locks");
-        std::fs::create_dir_all(&locks)?;
-        let key = &sha256_hex(of.to_string_lossy().as_bytes())[..16];
-        let path = locks.join(format!("{key}.lock"));
+        let path = path(of, state)?;
         loop {
             let file = open(&path, false)?;
             match wait {

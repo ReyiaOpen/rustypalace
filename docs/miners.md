@@ -121,7 +121,9 @@ embedded, `documents_unchanged`, `documents_gone`) and to drawers (`drawers_embe
 
 A miner can be stopped and started again at any time. Two miners with different names can run side by side,
 and a second run of the same one is refused. In Chroma, a miner gives up when another program, such as
-`mine`, writes the palace for more than ten seconds on end. Let a timer start it again.
+`mine`, writes the palace for more than ten seconds on end. Let a timer start it again. An update of Chroma's vector
+index copies all of it, so while a miner runs, every program holds those back until a fifth of the palace has
+changed, as `mine` does. New drawers are found before that too, and the index is updated when the miner ends.
 
 A document belongs to its miner with all drawers that have its `source` as `source_file`. When it changes,
 drawers with other text are deleted, also one that somebody added by hand. A drawer that was moved to another
