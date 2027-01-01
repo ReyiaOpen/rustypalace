@@ -350,8 +350,8 @@ async fn the_light_server_honours_keys() {
 
 #[tokio::test]
 async fn a_password_may_come_from_the_environment() {
-    let Some(args) = common::palace("password") else { return };
-    let Ok(dsn) = std::env::var("RUSTYPALACE_TEST_DSN") else { return };
+    let Some(args) = common::palace("password").filter(|_| !common::on_chroma()) else { return };
+    let dsn = std::env::var("RUSTYPALACE_TEST_DSN").unwrap();
     let given: tokio_postgres::Config = dsn.parse().unwrap();
     let Some(password) = given.get_password() else { return };
     let password = String::from_utf8(password.to_vec()).unwrap();
