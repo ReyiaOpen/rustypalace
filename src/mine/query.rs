@@ -199,11 +199,7 @@ struct Tally {
 /// the one saved under `name` runs again.
 pub async fn mine(palace: &Palace, name: &str, given: Definition, o: Options) -> Result<Value> {
     let store = &palace.store;
-    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    ensure!(
-        !name.is_empty() && name.len() <= 64 && name.chars().all(plain),
-        "a query's name may only use letters, digits, _ and - (64 at most)"
-    );
+    super::check_label(name, "query")?;
     let key = format!("query:{name}");
     let saved = palace.setting(&key).await?;
     let mut definition = match &saved {
@@ -307,7 +303,7 @@ pub async fn mine(palace: &Palace, name: &str, given: Definition, o: Options) ->
             palace.set_setting(&key, definition).await?;
         }
         if tally.filed > 0 {
-            let links = super::connect(palace, Mode::Projects, &tally.report).await?;
+            let links = super::connect(palace, Mode::Projects, tally.report.wings.keys()).await?;
             out.as_object_mut().expect("it is an object").extend(super::map(links));
         }
     }

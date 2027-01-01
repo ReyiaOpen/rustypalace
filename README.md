@@ -128,6 +128,7 @@ prints the speed of each, how similar their vectors are, and what is wrong if th
 | `mine FOLDER --mode extract` | PDF, Word, PowerPoint, Excel, RTF and EPUB files. Scanned PDFs are read with text recognition (OCR); see below. |
 | `mine FOLDER --mode media` | Images, audio and video. Needs a model that embeds them; see below. |
 | `mine-query NAME --query SQL` | The rows of a PostgreSQL query; see below. |
+| `mine-from NAME -- PROGRAM` | What a program of yours fetches and prints, one line of JSON for each document. [How to write one](docs/miners.md). |
 | `sweep FOLDER` | Every message of Claude Code sessions, one drawer each, as a safety net beside mining. |
 | `diary FOLDER` | Daily notes named by date, such as `2026-05-01.md`, one drawer or more for each `## ` entry. |
 | `split FOLDER` | Cuts transcript files that hold several sessions into one file each. |
@@ -191,7 +192,7 @@ restarted.
 | Encrypted | Still readable in the database |
 | --- | --- |
 | The text of drawers, closets, summaries and earlier versions | Names of wings, rooms and halls, and the tunnels between them, which can name a person or topic |
-| Vectors | Paths and names of source files, and the ids of mined rows |
+| Vectors | Paths and names of source files, the ids of mined rows, and the versions of documents that miners sent |
 | Names of people and things in drawers, facts and hallways | The verbs of facts, their dates, and which facts share a name |
 | Bodies of messages and artifacts, and saved queries | Who sent messages to whom, their topics, all times and sizes |
 

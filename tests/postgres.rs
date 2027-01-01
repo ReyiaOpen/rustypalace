@@ -1132,7 +1132,8 @@ async fn tunnels_are_proposed_and_pruned() {
     let audit = p.audit().await.unwrap();
     assert_eq!(audit["scores"]["tunnels"], 100);
     // Mining works derived tunnels out again, and leaves approved ones alone.
-    rustypalace::graph::link_entities(&p.store, "one").await.unwrap();
+    let shared = rustypalace::graph::shared_entities(&p.store).await.unwrap();
+    rustypalace::graph::link_entities(&p.store, "one", &shared).await.unwrap();
     let tunnels = rustypalace::graph::list_tunnels(&p.store, None).await.unwrap();
     assert_eq!(tunnels.iter().filter(|t| t["kind"] == "approved").count(), 1);
 

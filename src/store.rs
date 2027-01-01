@@ -104,6 +104,7 @@ pub enum Rows<'a> {
 pub enum MiningLock {
     Postgres(deadpool_postgres::ClientWrapper),
     Files(local::Mining),
+    Miner(local::Miner),
 }
 
 /// A drawer and the vector it is closest to: its position in the list and the cosine similarity.
@@ -356,6 +357,7 @@ const SIDE_TABLES: &[&str] = &[
     "triples",
     "tunnels",
     "hallways",
+    "documents",
     "events",
     "artifacts",
     "counted_palaces",
@@ -404,6 +406,13 @@ CREATE TABLE IF NOT EXISTS rustypalace.hallways (
     palace text NOT NULL, id text NOT NULL, wing text NOT NULL, entity_a text NOT NULL,
     entity_b text NOT NULL, count bigint NOT NULL, rooms jsonb NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (palace, id));
+-- What miners sent with `mine-from`, one row for each document. `names` has those in drawers that
+-- were here before, because writing them into the drawers would index every one of those again.
+CREATE TABLE IF NOT EXISTS rustypalace.documents (
+    palace text NOT NULL, source text NOT NULL, miner text NOT NULL, wing text NOT NULL,
+    room text NOT NULL, version text, digest text NOT NULL, drawers bigint NOT NULL,
+    fields jsonb, names jsonb, PRIMARY KEY (palace, source));
+CREATE INDEX IF NOT EXISTS documents_wing ON rustypalace.documents (palace, wing);
 CREATE TABLE IF NOT EXISTS rustypalace.events (
     seq bigserial PRIMARY KEY, palace text NOT NULL, id text NOT NULL, type text NOT NULL,
     stream text NOT NULL, room text NOT NULL, topic text, from_agent text NOT NULL, to_agent text,
@@ -2203,8 +2212,20 @@ impl Store {
         if let Some(chroma) = &self.chroma {
             return Ok(blocking(|| chroma.local.mining())?.map(MiningLock::Files));
         }
+        self.advisory_lock(&format!("mine:{}", self.palace_key)).await
+    }
+
+    /// Keeps a second run of the same miner out, while others can go on.
+    pub async fn miner_lock(&self, name: &str) -> Result<Option<MiningLock>> {
+        if let Some(chroma) = &self.chroma {
+            return Ok(blocking(|| chroma.local.miner(name))?.map(MiningLock::Miner));
+        }
+        self.advisory_lock(&format!("mine:{}:{name}", self.palace_key)).await
+    }
+
+    async fn advisory_lock(&self, name: &str) -> Result<Option<MiningLock>> {
         let conn = Object::take(self.conn().await?);
-        let lock = lock_id(&format!("mine:{}", self.palace_key));
+        let lock = lock_id(name);
         let sql = "SELECT pg_try_advisory_lock($1, $2)";
         // A mine that just ended frees the lock when the server notices that its connection closed.
         for _ in 0..10 {

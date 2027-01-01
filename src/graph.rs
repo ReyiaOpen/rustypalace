@@ -7,6 +7,7 @@ use deadpool_postgres::Transaction;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 
+use crate::documents;
 use crate::local::{blocking, links};
 use crate::mine::spelling::{canonical, is_generic};
 use crate::store::{Query, Store};
@@ -521,12 +522,15 @@ pub async fn shared_entities(store: &Store) -> Result<BTreeMap<String, BTreeMap<
     Ok(entities)
 }
 
-/// Links a wing to others that have hallways with the same entity.
-pub async fn link_entities(store: &Store, wing: &str) -> Result<usize> {
+/// Links a wing to others that have hallways with the same entity. `entities` are the shared ones.
+pub async fn link_entities(
+    store: &Store,
+    wing: &str,
+    entities: &BTreeMap<String, BTreeMap<String, i64>>,
+) -> Result<usize> {
     const MOST: usize = 25;
-    let entities = shared_entities(store).await?;
     let mut links: Vec<(i64, &String, &String)> = Vec::new();
-    for (name, wings) in &entities {
+    for (name, wings) in entities {
         let Some(own) = wings.get(wing) else { continue };
         for (other, count) in wings.iter().filter(|(w, _)| w.as_str() != wing) {
             links.push((-(*own).min(*count), name, other));
@@ -640,7 +644,10 @@ pub async fn rebuild_hallways(store: &Store, wing: &str) -> Result<usize> {
         let names = list.split(';').map(str::trim).filter(|e| !e.is_empty() && *e != "unknown");
         names.map(str::to_owned).collect()
     };
-    let rows: Vec<_> = rows.iter().map(|(key, n)| (split(&key[0]), &key[1], *n)).collect();
+    let apart = documents::names(store, wing).await?;
+    let apart = apart.iter().map(|(names, room)| (split(names), room, 1));
+    let rows = rows.iter().map(|(key, n)| (split(&key[0]), &key[1], *n));
+    let rows: Vec<_> = rows.chain(apart).collect();
     let names = canonical(rows.iter().flat_map(|(names, ..)| names).map(String::as_str));
     for (entities, room, count) in rows {
         let entities: BTreeSet<&String> = entities.iter().filter_map(|e| names.get(e)).collect();

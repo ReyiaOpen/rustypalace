@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tokio_postgres::Transaction;
 
 use crate::config::Settings;
+use crate::documents;
 use crate::kg::Graph;
 use crate::logstream;
 use crate::seal::{Seal, tail};
@@ -695,6 +696,7 @@ impl Store {
         counts.insert("events", logstream::reseal(self, &next, &tx).await?);
         counts.insert("facts", Graph::new(self).reseal(&next, &tx).await?);
         crate::graph::reseal(self, &next, &tx).await?;
+        documents::reseal(self, &next, &tx).await?;
 
         let sql = "SELECT key, value FROM rustypalace.settings WHERE palace = $1";
         for row in tx.query(sql, &[palace]).await? {

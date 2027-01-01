@@ -24,7 +24,7 @@ use crate::store::{IndexOptions, SUMMARIES, Store};
 
 /// The tables that all palaces share, in the order in which rows can be added. Counts of drawers
 /// are left out, because triggers make them again.
-const SHARED: [&str; 10] = [
+const SHARED: [&str; 11] = [
     "embedders",
     "revisions",
     "settings",
@@ -33,6 +33,7 @@ const SHARED: [&str; 10] = [
     "triples",
     "tunnels",
     "hallways",
+    "documents",
     "events",
     "artifacts",
 ];
