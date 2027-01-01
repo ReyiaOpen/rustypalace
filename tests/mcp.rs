@@ -100,18 +100,63 @@ async fn stdio_speaks_old_and_new_protocol_versions() {
     }
 }
 
+#[tokio::test]
+async fn the_light_server_takes_commands() {
+    let Some(mut c) = command() else { return };
+    c.args(["mcp", "--light"]);
+    let client = ().serve(TokioChildProcess::new(c).unwrap()).await.unwrap();
+    let tools = client.list_all_tools().await.unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(names, ["palace_query", "palace_exec", "palace_coordinate"]);
+    let run = async |tool: &'static str, command: &str| {
+        let key = if tool == "palace_query" { "query" } else { "command" };
+        body(&client.call_tool(request(tool, json!({key: command}))).await.unwrap())
+    };
+    let none = run("palace_query", "FIND tokens").await;
+    assert_eq!(none["status"], "no_matching_memories_found");
+    for (place, text) in [
+        ("web/login", "a form with a password"),
+        ("api/auth", "tokens last an hour"),
+        ("api/auth", "tokens last a day"),
+    ] {
+        let added = run("palace_exec", &format!("ADD IN {place} \"{text}\"")).await;
+        assert_eq!(added["success"], true, "{added}");
+    }
+    let linked = run("palace_exec", "TUNNEL CREATE api/auth -> web/login LABEL same").await;
+    assert_eq!(linked["label"], "same", "{linked}");
+    let found = run("palace_query", "FIND tokens last a day IN api/auth LIMIT 2").await;
+    assert_eq!(found["results"][0]["text"], "tokens last a day", "{found}");
+    assert_eq!(found["results"][0]["recency_rank"], 1);
+    assert_eq!(found["results"][0]["is_latest_record"], true);
+    assert_eq!(found["relevance_confidence"], "high");
+    assert_eq!(found["connected_tunnels"][0]["connected_wing"], "web");
+    let long = format!("FIND {}Which tokens last a day?", "We changed the API. ".repeat(20));
+    let found = run("palace_query", &long).await;
+    assert_eq!(found["sanitizer"]["clean_query"], "Which tokens last a day?", "{found}");
+    let status = run("palace_query", "STATUS").await;
+    assert!(status["protocol"].as_str().unwrap().contains("palace_query"));
+    let rooms = json!({"api": {"auth": 2}});
+    assert_eq!(run("palace_query", "TAXONOMY IN api").await["taxonomy"], rooms);
+    let bad = client.call_tool(request("palace_exec", json!({"command": "DROP x"}))).await.unwrap();
+    assert_eq!(bad.is_error, Some(true));
+    client.cancel().await.unwrap();
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
 async fn serve() -> Option<(Child, String)> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    serve_with(&[]).await
+}
+
+/// Serves a palace, and says where to find it without TLS.
+async fn serve_with(extra: &[&str]) -> Option<(Child, String)> {
+    let port = free_port();
+    let address = format!("127.0.0.1:{port}");
     let mut c = command()?;
-    c.args([
-        "serve",
-        "--bind",
-        &format!("127.0.0.1:{port}"),
-        "--api-key",
-        FULL,
-        "--read-key",
-        READ,
-    ]);
+    c.args(["serve", "--api-key", FULL, "--read-key", READ]).args(extra);
+    c.args([if extra.is_empty() { "--bind" } else { "--plain-bind" }, &address]);
     let child = c.spawn().unwrap();
     let url = format!("http://127.0.0.1:{port}");
     for _ in 0..100 {
@@ -235,4 +280,86 @@ async fn an_open_server_stays_on_this_machine() {
     let output = c.args(["serve", "--bind", "0.0.0.0:0"]).output().await.unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("RUSTYPALACE_API_KEY"));
+}
+
+#[tokio::test]
+async fn a_certificate_makes_it_https() {
+    let folder = tempfile::tempdir().unwrap();
+    let at = |name: &str| folder.path().join(name).display().to_string();
+    let made = std::process::Command::new("openssl")
+        .args("req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 -days 1".split(' '))
+        .args(["-subj", "/CN=palace.test", "-addext", "subjectAltName=DNS:palace.test"])
+        .args(["-addext", "basicConstraints=critical,CA:FALSE"])
+        .args(["-keyout", &at("key"), "-out", &at("cert")])
+        .output();
+    assert!(made.unwrap().status.success());
+    let secure = format!("127.0.0.1:{}", free_port());
+    let extra = ["--bind", &secure, "--tls-cert", &at("cert"), "--tls-key", &at("key")];
+    let extra = [&extra[..], &["--allowed-host", "palace.test"]].concat();
+    let Some((mut server, plain)) = serve_with(&extra).await else { return };
+
+    // A client that says nothing must not keep others waiting.
+    let _silent = tokio::net::TcpStream::connect(&secure).await.unwrap();
+    let authority = std::fs::read(at("cert")).unwrap();
+    let client = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(&authority).unwrap())
+        .resolve("palace.test", secure.parse().unwrap())
+        .user_agent("tester")
+        .no_proxy()
+        .build()
+        .unwrap();
+    let port = secure.split_once(':').unwrap().1;
+    let url = format!("https://palace.test:{port}");
+    let wait = std::time::Duration::from_secs(5);
+    let health = client.get(format!("{url}/health")).timeout(wait).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    assert!(client.get(format!("https://{secure}/health")).send().await.is_err(), "not its name");
+    assert!(client.get(format!("http://{secure}/health")).send().await.is_err(), "no plain HTTP");
+
+    // The same palace is open to programs here, and says who came.
+    assert_eq!(client.get(format!("{plain}/statusz")).send().await.unwrap().status(), 401);
+    let status = client.get(format!("{url}/statusz")).bearer_auth(READ).send().await.unwrap();
+    let status: Value = status.json().await.unwrap();
+    assert_eq!((&status["ok"], &status["server"]["scheme"]), (&json!(true), &json!("https")));
+    assert_eq!(status["requests"]["by_status"]["401"], 1);
+    let last = &status["clients"]["active"][0];
+    assert_eq!((&last["peer"], &last["user_agent"]), (&json!("127.0.0.1"), &json!("tester")));
+    assert_eq!((&last["last_path"], &last["last_status"]), (&json!("/statusz"), &json!(401)));
+
+    unsafe { libc::kill(server.id().unwrap() as i32, libc::SIGTERM) };
+    assert!(tokio::time::timeout(wait, server.wait()).await.unwrap().unwrap().success());
+}
+
+#[tokio::test]
+async fn the_light_server_honours_keys() {
+    let Some((_server, url)) = serve().await else { return };
+    let connect = |key: &str| {
+        let uri = format!("{url}/mcp/light");
+        let config = StreamableHttpClientTransportConfig::with_uri(uri).auth_header(key);
+        ().serve(StreamableHttpClientTransport::from_config(config))
+    };
+    let add = request("palace_exec", json!({"command": "ADD IN w/r text"}));
+    let (full, reader) = (connect(FULL).await.unwrap(), connect(READ).await.unwrap());
+    assert_eq!(full.list_all_tools().await.unwrap().len(), 3);
+    assert_eq!(reader.list_all_tools().await.unwrap().len(), 1);
+    assert_eq!(body(&full.call_tool(add.clone()).await.unwrap())["success"], true);
+    assert_eq!(reader.call_tool(add).await.unwrap().is_error, Some(true));
+    let all = request("palace_query", json!({"target": "drawers", "wing": "w"}));
+    assert_eq!(body(&reader.call_tool(all).await.unwrap())["total"], 1);
+}
+
+#[tokio::test]
+async fn a_password_may_come_from_the_environment() {
+    let Some(args) = common::palace("password").filter(|_| !common::on_chroma()) else { return };
+    let dsn = std::env::var("RUSTYPALACE_TEST_DSN").unwrap();
+    let given: tokio_postgres::Config = dsn.parse().unwrap();
+    let Some(password) = given.get_password() else { return };
+    let password = String::from_utf8(password.to_vec()).unwrap();
+    let bare = dsn.replace(&format!(":{password}@"), "@");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_rustypalace"));
+    c.args(args.iter().map(|a| if *a == dsn { &bare } else { a })).arg("status");
+    let refused = c.env_remove("PGPASSWORD").output().await.unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("password"));
+    let taken = c.env("PGPASSWORD", password).output().await.unwrap();
+    assert!(taken.status.success(), "{}", String::from_utf8_lossy(&taken.stderr));
 }

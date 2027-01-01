@@ -326,6 +326,9 @@ On your machine, over standard input and output:
 claude mcp add rustypalace -- rustypalace mcp
 ```
 
+With `rustypalace mcp --light`, or `/mcp/light` over HTTP, a model gets [three tools](#three-tools-in-place-of-all)
+in place of all.
+
 For a team, over HTTP. Clients send a key as a bearer token:
 
 ```sh
@@ -335,9 +338,20 @@ rustypalace serve --bind 0.0.0.0:8765 --allowed-host palace.example.com
 ```
 
 `/mcp` speaks MCP, `POST /api/tools/{name}` runs one tool with a JSON body, and `/healthz` reports
-health. The server refuses to listen beyond this machine without a key, and it speaks plain HTTP, so
-put it behind a proxy that adds TLS. HTTP callers cannot make it read its own files unless you pass
-`--allow-files`.
+health. The server refuses to listen beyond this machine without a key. HTTP callers cannot make it read its
+own files unless you pass `--allow-files`.
+
+Give the server a certificate, and it speaks HTTPS:
+
+```sh
+rustypalace serve --bind 0.0.0.0:8443 --allowed-host palace.example.com \
+  --tls-cert cert.pem --tls-key key.pem --plain-bind 127.0.0.1:8765
+```
+
+`cert.pem` holds the certificate, and after it those between it and its authority. Clients have to use a name
+that it covers, and that `--allowed-host` allows. When the files are replaced by a renewed certificate, the
+server takes it up within a minute, without a restart. `--plain-bind` also opens plain HTTP to programs on
+this machine, and to no other.
 
 MCP revisions 2024-11-05 to 2026-07-28 work, both with and without the `initialize` handshake.
 A client needs no session either, so a restart of the server disconnects nobody.
@@ -349,6 +363,29 @@ key. It takes the filters of `mempalace_event_list`, such as `?stream=project/bi
 `/health`, or `/healthz`, needs no key and answers `{"status": "ok", "write_queue_depth": 0}`, or with status
 503 if the storage cannot be reached. `write_queue_depth` is the number of calls that write and have not
 ended, so a miner can slow down while it is high.
+
+`/statusz` needs a key, and says since when the server runs, how it answered so far, and which clients it saw
+last.
+
+### Three tools in place of all
+
+The descriptions of all tools take about 30 KB of a model's context. The light server has three tools that do
+the same and take 8 KB: `palace_query` reads, `palace_exec` changes, and `palace_coordinate` works with other
+agents. Each takes a command:
+
+```text
+FIND "token expiry" IN billing/auth SINCE 2026-01-01 LIMIT 5
+KG Ana AS OF 2026-04-01
+ADD IN billing/auth "Tokens last an hour" SOURCE auth.py
+KG SUPERSEDE Ana -> works at: Acme => Initech AT 2026-09-01
+EVENT INBOX to:ana
+```
+
+These are the commands of MemPalace's light server, and the tools' descriptions list them. What to do, and
+the words that start a clause, are in capitals. Everything else is text, which `palace_query` searches for if
+there is no command. Text with spaces goes in quotes, where `\"` is a quote mark. In place of a command, a
+tool also takes the name of a full tool and its arguments, such as
+`{"target": "search", "query": "token expiry", "wing": "billing"}`.
 
 ### For clients of Python MemPalace
 
@@ -362,9 +399,16 @@ details, such as the strength of a tunnel. These differences are meant:
 - `matched_via` in a search result says `vector`, `lexical` or both, where Python says `drawer`.
 - An empty search is refused, and so is deleting a tunnel that is not there.
 
-Left out: the small server with three tools and a query language of its own (`/mcp/light`), `/statusz`, TLS
-in the server itself, `include_source_bytes` of `mempalace_get_drawer`, and `cli_compatible` and the code
-mode (`query_task`) of `mempalace_search`.
+In the three light tools, these are meant too:
+
+- Commands in lower case are text, and a command with words that it does not know is refused, not run without
+  them.
+- Text is kept as it is written. Python drops the colon of `TODO: call Ana`, and the apostrophe of `don't`.
+- A wing is the one that is named. Python also takes `team_billing` for `billing` if no other ends like it.
+- A call without a command has to say what to do. Python guesses it from the arguments.
+
+Left out: `include_source_bytes` of `mempalace_get_drawer`, and `cli_compatible` and the code mode
+(`query_task`) of `mempalace_search`.
 
 ### For programs that mine
 
@@ -438,9 +482,12 @@ without it, so a narrow filter does not lose results. `rustypalace --help` lists
 
 Row-level security only protects against roles that are neither superusers nor marked `BYPASSRLS`.
 
-**TLS.** Remote connections check the server certificate; name a private authority with
+**TLS.** Remote connections to PostgreSQL check the server certificate; name a private authority with
 `--pg-ca-file`. `sslmode=prefer` still falls back to plain text if the server has no TLS, so use
 `sslmode=require` for remote servers. Connections to this machine skip TLS unless you set `sslmode`.
+
+**Local sockets and passwords.** `host=/var/run/postgresql dbname=mempalace` connects over a local socket.
+A password that the connection string leaves out is taken from `PGPASSWORD`.
 
 ## Share a database with Python MemPalace
 

@@ -734,6 +734,8 @@ async fn serve(p: &std::sync::Arc<Palace>, key: &str) -> String {
         read_key: None,
         allowed_hosts: vec![],
         allow_files: false,
+        tls: None,
+        plain_bind: None,
     };
     let app = rustypalace::http::router(p.clone(), options, Default::default()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

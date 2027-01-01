@@ -1,5 +1,7 @@
 //! Tool definitions and the MCP server.
 
+mod light;
+
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result, bail};
@@ -30,6 +32,11 @@ pub struct ToolSpec {
 }
 
 impl ToolSpec {
+    /// The name without `mempalace_`.
+    fn short(&self) -> &'static str {
+        self.name.split_once('_').map_or(self.name, |(_, name)| name)
+    }
+
     pub fn writes(&self) -> bool {
         self.effect != Read
     }
@@ -139,7 +146,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             Read,
             "Drawer counts for every room of every wing.",
             &[],
-            json!({}),
+            json!({"wing": text("Only this wing")}),
         ),
         spec(
             "mempalace_get_aaak_spec",
@@ -300,7 +307,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             "Search memories from past sessions by meaning and wording. For this conversation, use what is already in context.",
             &["query"],
             json!({
-                "query": json!({"type": "string", "maxLength": 250, "description": "A short question or keywords"}),
+                "query": text("A short question or keywords. A long text is cut to its last question, or to its end"),
                 "limit": int("Most results to return (default 5)", 1, Some(100)),
                 "wing": text("Only this wing"), "room": text("Only this room"),
                 "source_file": text("Only this file: the full source_path from an earlier result"),
@@ -706,11 +713,6 @@ fn fit(schema: &Value, value: &mut Value, path: &str, exact: bool) -> Result<()>
             bail!("{path} must be at most {max}, not {n}");
         }
     }
-    if let Some(max) = schema["maxLength"].as_u64()
-        && value.as_str().is_some_and(|s| s.chars().count() as u64 > max)
-    {
-        bail!("{path} must be at most {max} characters");
-    }
     if let Some(items) = value.as_array_mut().filter(|_| schema["items"].is_object()) {
         for item in items {
             fit(&schema["items"], item, &format!("each item of {path}"), exact)?;
@@ -783,11 +785,17 @@ pub async fn run(
 pub struct Server {
     palace: Arc<Palace>,
     access: Access,
+    light: bool,
 }
 
 impl Server {
     pub fn new(palace: Arc<Palace>, access: Access) -> Self {
-        Self { palace, access }
+        Self { palace, access, light: false }
+    }
+
+    /// The same palace behind three tools that take commands.
+    pub fn light(self) -> Self {
+        Self { light: true, ..self }
     }
 
     /// Access granted to this request's API key, or this server's own for stdio.
@@ -800,8 +808,9 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(PROTOCOL);
-        info.server_info = Implementation::new("rustypalace", env!("CARGO_PKG_VERSION"));
+            .with_instructions(if self.light { light::PROTOCOL } else { PROTOCOL });
+        let name = if self.light { "rustypalace-light" } else { "rustypalace" };
+        info.server_info = Implementation::new(name, env!("CARGO_PKG_VERSION"));
         info
     }
 
@@ -812,7 +821,8 @@ impl ServerHandler for Server {
     ) -> Result<ListToolsResult, ErrorData> {
         let access = self.access(&context);
         let files = |t: &ToolSpec| matches!(t.name, "mempalace_mine" | "mempalace_sync");
-        let tools = TOOLS
+        let tools = if self.light { &*light::LIGHT } else { &*TOOLS };
+        let tools = tools
             .iter()
             .filter(|t| (access.write || !t.writes()) && (access.files || !files(t)))
             .map(|t| {
@@ -833,13 +843,21 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if find(&request.name).is_none() {
-            return Err(ErrorData::invalid_params(format!("unknown tool {}", request.name), None));
+        let name = request.name.as_ref();
+        let tools = if self.light { &*light::LIGHT } else { &*TOOLS };
+        if !tools.iter().any(|t| t.name == name) {
+            return Err(ErrorData::invalid_params(format!("unknown tool {name}"), None));
         }
         let access = self.access(&context);
         let args = request.arguments.unwrap_or_default();
+        let call = async {
+            match self.light {
+                true => light::run(&self.palace, name, args, access).await,
+                false => run(&self.palace, name, args, access).await,
+            }
+        };
         let result = tokio::select! {
-            result = run(&self.palace, &request.name, args, access) => result,
+            result = call => result,
             _ = context.ct.cancelled() => Err(anyhow::anyhow!("cancelled")),
         };
         let result = match result {
@@ -867,7 +885,6 @@ mod tests {
         assert!(try_args(json!({"query": {}})).is_err());
         assert!(try_args(json!({"query": "x", "limit": 101})).is_err());
         assert!(try_args(json!({"query": "x", "wnig": "y"})).is_err());
-        assert!(try_args(json!({"query": "x".repeat(251)})).is_err());
         assert!(try_args(json!({"query": "x", "candidate_strategy": "magic"})).is_err());
         // Only a real `true` opens the search to other files.
         assert!(try_args(json!({"query": "x", "include_media": "true"})).is_err());

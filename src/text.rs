@@ -25,6 +25,34 @@ pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false)
 }
 
+/// Most characters of a search that are used.
+const QUERY: usize = 250;
+
+/// Shortens a long search to its last question or, if it asks none, to its end. What people write
+/// before the question, or a program puts there, would else outweigh it.
+pub fn focus(query: &str) -> &str {
+    static SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"[^\n。！？]*?(?:[.!?]+["')\]]*(?:\s|$)|[。！？\n]|$)"#).unwrap()
+    });
+    let asks = |s: &&str| {
+        let end = s.trim_end_matches(['"', '\'', ')', ']']);
+        end.ends_with(['?', '？']) && s.chars().count() >= 10
+    };
+    // Where the last characters of a text start.
+    let end = |text: &str| -> usize {
+        let Some((at, _)) = text.char_indices().rev().nth(QUERY - 1) else { return 0 };
+        // It may be in the middle of a word.
+        let whole = text[..at].is_empty() || text[..at].ends_with(char::is_whitespace);
+        at + if whole { 0 } else { text[at..].find(char::is_whitespace).unwrap_or(0) }
+    };
+    if end(query) == 0 {
+        return query;
+    }
+    let sentences = SENTENCE.find_iter(query).map(|s| s.as_str().trim());
+    let text = sentences.filter(asks).last().unwrap_or(query);
+    text[end(text)..].trim_start()
+}
+
 /// Whole-second UTC timestamp ending in `Z`, the canonical form for graph facts and events.
 pub fn now_z() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -393,6 +421,27 @@ pub fn preview(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn long_searches_are_cut_to_the_question() {
+        let long = "We moved billing to the new cluster, version 2.1, and it fails at night. ";
+        let before = long.repeat(5);
+        let is = |query: String, want: &str| assert_eq!(focus(&query), want);
+        is("short. Is it? Yes".into(), "short. Is it? Yes");
+        is("é".repeat(250), &"é".repeat(250));
+        is(format!("{before}How do we rotate the key?"), "How do we rotate the key?");
+        is(format!("What fails in v2.1? {before}Ok?"), "What fails in v2.1?");
+        is(
+            format!("{before}\nこれは何をするためのものですか？"),
+            "これは何をするためのものですか？",
+        );
+        is(format!("She asked: \"who did it?\" {before}"), "She asked: \"who did it?\"");
+        let end = focus(&before);
+        assert!(before.ends_with(&format!(" {end}")) || end.len() < 250, "{end}");
+        assert!((230..=250).contains(&end.len()) && end.ends_with("at night. "), "{end}");
+        assert_eq!(focus(&"é".repeat(400)).chars().count(), 250);
+        assert_eq!(focus(&format!("{}?", "why ".repeat(100))).chars().count(), 249);
+    }
 
     #[test]
     fn names_are_checked() {
