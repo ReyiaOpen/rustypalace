@@ -263,9 +263,14 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         spec(
             "mempalace_list_tunnels",
             Read,
-            "List links made with mempalace_create_tunnel.",
+            "List links between wings: those made with mempalace_create_tunnel first, then those \
+             found through shared names and topics.",
             &[],
-            json!({"wing": text("Only links that touch this wing")}),
+            json!({
+                "wing": text("Only links that touch this wing"),
+                "limit": int("Links per page (default 500)", 1, Some(1000)),
+                "offset": int("Links to skip", 0, None),
+            }),
         ),
         spec(
             "mempalace_delete_tunnel",

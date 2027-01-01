@@ -26,34 +26,25 @@ pub struct Document {
     pub drawers: i64,
     /// What the miner wants on each drawer.
     pub fields: Map<String, Value>,
-    /// The names in those drawers that were here before the first run, separated by `;`.
-    pub names: Vec<String>,
 }
 
-const COLUMNS: &str = "source, miner, wing, room, version, digest, drawers, fields, names";
+const COLUMNS: &str = "source, miner, wing, room, version, digest, drawers, fields";
 
-fn place(source: &str, part: &str) -> String {
-    format!("documents/{source}/{part}")
+fn place(source: &str) -> String {
+    format!("documents/{source}/fields")
 }
 
 impl Document {
-    /// The fields and the names in the form that is stored. Nothing is stored for empty ones.
-    fn hidden(&self, store: &Store) -> Result<[Option<Value>; 2]> {
-        let hide = |part, value| store.hide_value(&place(&self.source, part), &value);
-        Ok([
-            (!self.fields.is_empty()).then(|| hide("fields", json!(self.fields))).transpose()?,
-            (!self.names.is_empty()).then(|| hide("names", json!(self.names))).transpose()?,
-        ])
+    /// The fields in the form that is stored. Nothing is stored when there are none.
+    fn hidden(&self, store: &Store) -> Result<Option<Value>> {
+        let hide = || store.hide_value(&place(&self.source), &json!(self.fields));
+        (!self.fields.is_empty()).then(hide).transpose()
     }
 
     fn read(store: &Store, row: &Row) -> Result<Self> {
         let source: String = row.get("source");
-        let open = |part: &str| -> Result<Option<Value>> {
-            let value: Option<Value> = row.get(part);
-            value.map(|v| store.reveal_value(&place(&source, part), v)).transpose()
-        };
-        let fields = open("fields")?.map(serde_json::from_value).transpose()?.unwrap_or_default();
-        let names = open("names")?.map(serde_json::from_value).transpose()?.unwrap_or_default();
+        let fields: Option<Value> = row.get("fields");
+        let fields = fields.map(|v| store.reveal_value(&place(&source), v)).transpose()?;
         Ok(Self {
             miner: row.get("miner"),
             wing: row.get("wing"),
@@ -61,8 +52,7 @@ impl Document {
             version: row.get("version"),
             digest: row.get("digest"),
             drawers: row.get("drawers"),
-            fields,
-            names,
+            fields: fields.map(serde_json::from_value).transpose()?.unwrap_or_default(),
             source,
         })
     }
@@ -91,18 +81,17 @@ pub async fn save(store: &Store, documents: &[Document]) -> Result<()> {
     }
     let sql = format!(
         "INSERT INTO rustypalace.documents (palace, {COLUMNS})
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (palace, source) DO UPDATE SET miner = EXCLUDED.miner,
              wing = EXCLUDED.wing, room = EXCLUDED.room, version = EXCLUDED.version,
-             digest = EXCLUDED.digest, drawers = EXCLUDED.drawers, fields = EXCLUDED.fields,
-             names = EXCLUDED.names"
+             digest = EXCLUDED.digest, drawers = EXCLUDED.drawers, fields = EXCLUDED.fields"
     );
     let mut conn = store.conn().await?;
     let tx = conn.transaction().await?;
     let statement = tx.prepare(&sql).await?;
     for d in documents {
-        let [fields, names] = d.hidden(store)?;
-        let row: [&(dyn tokio_postgres::types::ToSql + Sync); 10] = [
+        let fields = d.hidden(store)?;
+        let row: [&(dyn tokio_postgres::types::ToSql + Sync); 9] = [
             &store.palace_key,
             &d.source,
             &d.miner,
@@ -112,7 +101,6 @@ pub async fn save(store: &Store, documents: &[Document]) -> Result<()> {
             &d.digest,
             &d.drawers,
             &fields,
-            &names,
         ];
         tx.execute(&statement, &row).await?;
     }
@@ -140,37 +128,18 @@ pub async fn sources(store: &Store, miner: &str, wing: &str) -> Result<Vec<Strin
     Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 
-/// The names that drawers of a wing do not hold themselves, and the room, for each such drawer.
-pub async fn names(store: &Store, wing: &str) -> Result<Vec<(String, String)>> {
-    let found: Vec<(Vec<String>, String)> = if let Some(chroma) = &store.chroma {
-        blocking(|| chroma.local.document_names(wing))?
-    } else {
-        let sql = format!(
-            "SELECT {COLUMNS} FROM rustypalace.documents
-             WHERE palace = $1 AND wing = $2 AND names IS NOT NULL"
-        );
-        let rows = store.conn().await?.query(&sql, &[&store.palace_key, &wing]).await?;
-        let read = |r| Document::read(store, r).map(|d| (d.names, d.room));
-        rows.iter().map(read).collect::<Result<_>>()?
-    };
-    let each = |(names, room): (Vec<String>, String)| {
-        names.into_iter().map(move |names| (names, room.clone()))
-    };
-    Ok(found.into_iter().flat_map(each).collect())
-}
-
 /// Encrypts what is kept of the documents of `old` again for `new`.
 pub(crate) async fn reseal(old: &Store, new: &Store, tx: &Transaction<'_>) -> Result<()> {
     let sql = format!(
         "SELECT {COLUMNS} FROM rustypalace.documents
-         WHERE palace = $1 AND (fields IS NOT NULL OR names IS NOT NULL)"
+         WHERE palace = $1 AND fields IS NOT NULL"
     );
     for row in tx.query(&sql, &[&old.palace_key]).await? {
         let document = Document::read(old, &row)?;
-        let [fields, names] = document.hidden(new)?;
-        let sql = "UPDATE rustypalace.documents SET fields = $3, names = $4
+        let fields = document.hidden(new)?;
+        let sql = "UPDATE rustypalace.documents SET fields = $3
                    WHERE palace = $1 AND source = $2";
-        tx.execute(sql, &[&old.palace_key, &document.source, &fields, &names]).await?;
+        tx.execute(sql, &[&old.palace_key, &document.source, &fields]).await?;
     }
     Ok(())
 }

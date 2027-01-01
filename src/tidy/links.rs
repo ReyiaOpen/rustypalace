@@ -1,17 +1,24 @@
 //! Proposes tunnels between wings that share names, and removes tunnels that are of no use.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{load_plan, save_plan};
 use crate::graph;
+use crate::mine;
 use crate::mine::spelling::{canonical, is_generic, stem};
 use crate::palace::Palace;
 use crate::text::{now_iso, wing_slug};
 
+/// What each wing was like when its names were last worked out.
+const SEEN: &str = "links:seen";
+/// How many wings are read side by side.
+const AT_ONCE: usize = 4;
 const PLAN: &str = "tunnels";
 const COMMAND: &str = "rustypalace tunnels propose";
 
@@ -192,6 +199,52 @@ impl Palace {
             }
         }
         Ok(json!({"created": created, "already_there": existing, "wing_is_gone": gone}))
+    }
+
+    /// Works out the names of all wings that changed since the last time, and then the tunnels
+    /// between all wings. This is for drawers that programs sent, because mining does it itself.
+    pub async fn refresh_tunnels(&self, everything: bool) -> Result<Value> {
+        let store = &self.store;
+        let _lock = store.links_lock().await?.context("the tunnels are being refreshed already")?;
+        let saved = self.setting(SEEN).await?.filter(|_| !everything);
+        let mut seen: BTreeMap<String, String> =
+            saved.map(serde_json::from_value).transpose()?.unwrap_or_default();
+        let marks = store.wing_marks().await?;
+        // The hallways of a wing that is gone go too.
+        let gone = seen.keys().filter(|wing| !marks.contains_key(*wing));
+        let changed = marks.iter().filter(|(wing, mark)| seen.get(*wing) != Some(*mark));
+        let changed: Vec<String> = changed.map(|(wing, _)| wing).chain(gone).cloned().collect();
+        let names = mine::names(&store.settings);
+        let build = async |wing: String| {
+            let built = graph::rebuild_hallways(store, &wing, &names).await;
+            built.map(|_| wing)
+        };
+        let mut done = std::pin::pin!(
+            futures_util::stream::iter(changed.iter().cloned().map(build))
+                .buffer_unordered(AT_ONCE)
+        );
+        let (mut count, mut saved) = (0, Instant::now());
+        while let Some(wing) = done.try_next().await? {
+            count += 1;
+            match marks.get(&wing) {
+                Some(mark) => seen.insert(wing, mark.clone()),
+                None => seen.remove(&wing),
+            };
+            if saved.elapsed() > Duration::from_secs(30) {
+                // So that a run that is stopped goes on from here.
+                self.set_setting(SEEN, json!(seen)).await?;
+                tracing::info!("{count} of {} wings done", changed.len());
+                saved = Instant::now();
+            }
+        }
+        let shared = graph::shared_entities(store).await?;
+        let wings: Vec<&str> = marks.keys().map(String::as_str).collect();
+        let tunnels = graph::link_entities(store, &wings, &shared).await?;
+        self.set_setting(SEEN, json!(seen)).await?;
+        Ok(json!({
+            "wings": marks.len(), "wings_changed": changed.len(), "shared_names": shared.len(),
+            "entity_tunnels": tunnels,
+        }))
     }
 
     /// Finds tunnels that lead nowhere, repeat another or are on a name that says nothing.

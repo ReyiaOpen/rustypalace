@@ -17,6 +17,7 @@ use crate::counts;
 use crate::filter::{Params, to_sql};
 use crate::held::{self, Held};
 use crate::ledger::{self, Ledger};
+use crate::local::lock::FileLock;
 use crate::local::{self, Local, blocking};
 use crate::memory::{self, Entry, Memory};
 use crate::pg::{self, quote_ident, quote_literal};
@@ -105,6 +106,7 @@ pub enum MiningLock {
     Postgres(deadpool_postgres::ClientWrapper),
     Files(local::Mining),
     Miner(local::Miner),
+    Links(FileLock),
 }
 
 /// A drawer and the vector it is closest to: its position in the list and the cosine similarity.
@@ -406,8 +408,8 @@ CREATE TABLE IF NOT EXISTS rustypalace.hallways (
     palace text NOT NULL, id text NOT NULL, wing text NOT NULL, entity_a text NOT NULL,
     entity_b text NOT NULL, count bigint NOT NULL, rooms jsonb NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (palace, id));
--- What miners sent with `mine-from`, one row for each document. `names` has those in drawers that
--- were here before, because writing them into the drawers would index every one of those again.
+-- What miners sent with `mine-from`, one row for each document. `names` is no longer used, and stays so that
+-- older backups fit.
 CREATE TABLE IF NOT EXISTS rustypalace.documents (
     palace text NOT NULL, source text NOT NULL, miner text NOT NULL, wing text NOT NULL,
     room text NOT NULL, version text, digest text NOT NULL, drawers bigint NOT NULL,
@@ -1573,7 +1575,13 @@ impl Store {
     /// costs the same however large the wing is, but only one wing at a time.
     async fn page(&self, query: &Query, limit: i64, offset: i64) -> Result<Vec<Drawer>> {
         let mut p = Params::default();
-        let filter = self.where_sql(query, &mut p)?;
+        let mut query = query.clone();
+        // Each part below names its wing. Saying it twice makes PostgreSQL expect few drawers, and
+        // then it reads and sorts the whole wing for every page.
+        if let Some(Value::Object(filter)) = &mut query.filter {
+            filter.remove("wing");
+        }
+        let filter = self.where_sql(&query, &mut p)?;
         let (most, limit, offset) = (p.push(limit + offset), p.push(limit), p.push(offset));
         let one = |wing: &String| {
             format!(
@@ -2226,6 +2234,33 @@ impl Store {
             return Ok(blocking(|| chroma.local.miner(name))?.map(MiningLock::Miner));
         }
         self.advisory_lock(&format!("mine:{}:{name}", self.palace_key)).await
+    }
+
+    /// Keeps a second refresh of the tunnels out. Nobody else has to wait for it.
+    pub async fn links_lock(&self) -> Result<Option<MiningLock>> {
+        if let Some(chroma) = &self.chroma {
+            return Ok(blocking(|| chroma.local.links_lock())?.map(MiningLock::Links));
+        }
+        self.advisory_lock(&format!("links:{}", self.palace_key)).await
+    }
+
+    /// For each wing, a text that changes when its drawers do.
+    pub async fn wing_marks(&self) -> Result<BTreeMap<String, String>> {
+        if let Some(chroma) = &self.chroma {
+            return blocking(|| chroma.wing_marks());
+        }
+        if !self.exists().await? {
+            return Ok(BTreeMap::new());
+        }
+        let mut p = Params::default();
+        let filter = self.where_sql(&Query::default(), &mut p)?;
+        let sql = format!(
+            "SELECT metadata->>'wing', concat(count(*), ' ', extract(epoch FROM max(updated_at)))
+             FROM {} WHERE {filter} AND metadata->>'wing' <> '' GROUP BY 1",
+            self.table
+        );
+        let rows = self.conn().await?.query(&sql, &p.refs()).await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
     async fn advisory_lock(&self, name: &str) -> Result<Option<MiningLock>> {

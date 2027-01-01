@@ -7,8 +7,9 @@ use rustypalace::backup::{self, Kind, Restore};
 use rustypalace::config::Settings;
 use rustypalace::create::Creation;
 use rustypalace::graph;
+use rustypalace::mcp;
 use rustypalace::mine::feed::{self, Options};
-use rustypalace::palace::Palace;
+use rustypalace::palace::{Access, Palace};
 use rustypalace::store::{Change, Drawer, NewDrawer, Query};
 use serde_json::{Map, Value, json};
 
@@ -355,4 +356,85 @@ async fn an_encrypted_palace_hides_what_a_miner_says() {
     let conn = p.store.conn().await.unwrap();
     let row: String = conn.query_one(sql, &[&p.store.palace_key]).await.unwrap().get(0);
     assert!(!row.contains("zanzibar") && !row.contains("Ada"), "{row}");
+}
+
+/// Tunnels for drawers that a program sent over MCP, which list no names.
+#[tokio::test]
+async fn names_in_sent_drawers_link_wings() {
+    let p = palace!("sent-names");
+    let access = Access { write: true, files: false };
+    let file = async |wing: &str, text: &str| {
+        let drawer = |i| {
+            json!({"drawer_id": format!("{wing}-{i}"), "wing": wing, "room": "pages",
+                "content": format!("{text} Letter {i}."), "source_file": format!("{wing}/{i}")})
+        };
+        let args = json!({"drawers": (0..4).map(drawer).collect::<Vec<_>>()});
+        let args = args.as_object().unwrap().clone();
+        let done = mcp::run(&p, "mempalace_batch_upsert", args, access).await.unwrap();
+        assert_eq!(done["success"], true, "{done:#}");
+    };
+    let linked = async |wing: &str| graph::list_tunnels(&p.store, Some(wing)).await.unwrap();
+    let text = "Lovelace met Hopper. Later Lovelace wrote to Hopper.";
+    file("wiki:One", text).await;
+    file("-two", text).await;
+    file("three", "nobody is named here").await;
+    graph::create_tunnel(&p.store, end("three"), end("-two"), "by hand").await.unwrap();
+
+    let done = p.refresh_tunnels(false).await.unwrap();
+    same(&done, json!({"wings": 3, "wings_changed": 3, "shared_names": 2, "entity_tunnels": 2}));
+    let found = linked("wiki:One").await;
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().all(|t| t["kind"] == "entity" && t.to_string().contains("-two")));
+    assert_eq!(drawers(&p, "wiki:One/1").await[0].meta("entities"), "", "drawers stay as they are");
+
+    let args = json!({"limit": 1}).as_object().unwrap().clone();
+    let first = mcp::run(&p, "mempalace_list_tunnels", args, access).await.unwrap();
+    assert_eq!((first.as_array().unwrap().len(), &first[0]["label"]), (1, &json!("by hand")));
+
+    // What did not change is not read again, and its tunnels stay.
+    let again = p.refresh_tunnels(false).await.unwrap();
+    same(&again, json!({"wings_changed": 0, "entity_tunnels": 2}));
+    assert_eq!(linked("wiki:One").await, found);
+    same(&p.refresh_tunnels(true).await.unwrap(), json!({"wings_changed": 3}));
+
+    // The same number of drawers with another text, and a wing that is gone.
+    file("-two", "all names were taken out").await;
+    let gone: Vec<String> = (0..4).map(|i| format!("three-{i}")).collect();
+    p.store.delete(&gone).await.unwrap();
+    let done = p.refresh_tunnels(false).await.unwrap();
+    same(&done, json!({"wings": 2, "wings_changed": 2, "entity_tunnels": 0}));
+    assert!(linked("wiki:One").await.is_empty());
+    assert_eq!(linked("-two").await[0]["label"], "by hand");
+}
+
+fn end(wing: &str) -> graph::End<'_> {
+    graph::End { wing, room: "pages", drawer: None }
+}
+
+/// Names that a drawer lists count once, also where the database cannot read them.
+#[tokio::test]
+async fn listed_names_of_an_encrypted_palace_count_once() {
+    let keys = tempfile::tempdir().unwrap();
+    let key = keys.path().join("key");
+    let Some(s) = settings("sealed-names", &["--palace-key-file", key.to_str().unwrap()]) else {
+        return;
+    };
+    if s.uses_chroma() {
+        return;
+    }
+    let creation = Creation { encrypt: true, ask: Box::new(|| Ok(None)) };
+    let (p, _) = Palace::create(&s, creation).await.unwrap();
+    let text = "Lovelace met Hopper. Later Lovelace wrote to Hopper.";
+    let row = |i: usize| {
+        let mut metadata = json!({"wing": "w", "room": "r"});
+        if i < 3 {
+            metadata["entities"] = "Hopper;Lovelace".into();
+        }
+        let metadata = metadata.as_object().unwrap().clone();
+        NewDrawer { id: i.to_string(), document: format!("{text} {i}"), metadata }
+    };
+    p.file((0..5).map(row).collect(), Change::default()).await.unwrap();
+    p.refresh_tunnels(false).await.unwrap();
+    let found = graph::list_hallways(&p.store, Some("w"), 10, 0).await.unwrap();
+    same(&found["hallways"][0], json!({"entity_a": "Hopper", "co_occurrence_count": 5}));
 }

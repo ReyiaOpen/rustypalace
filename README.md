@@ -280,13 +280,14 @@ names the command that helps with what it finds.
 | `rooms apply --wing W` | Moves each drawer to the room whose examples it is closest to. |
 | `wings split --wing W` | Gives each project whose chats landed in one wing its own wing. |
 | `wings normalize` | Renames wings such as `My-App` to `my_app`, joining spellings of one name. |
+| `tunnels refresh` | Links all wings whose drawers mention the same names, [also in drawers that other programs sent](docs/tunnels.md). For a timer. |
 | `tunnels propose` | Suggests links between wings that share people, files or ideas. |
 | `tunnels prune` | Deletes links to wings that are gone, repeated ones and ones on empty words. |
 | `hallways --rebuild` | Works out again which names go together in a wing. |
 | `kg normalize` | Has a language model reword facts so that they share a few predicates. |
 | `compress` | Stores a one-line summary beside each drawer, in the AAAK shorthand. |
 
-Except for `compress` and `hallways`, nothing changes until you add `--yes`. The proposals are saved
+Except for `compress`, `hallways` and `tunnels refresh`, nothing changes until you add `--yes`. The proposals are saved
 as JSON files that you can edit first, in the format of Python MemPalace, under `~/.mempalace/plans`.
 A move of drawers and closets is one transaction, so it happens fully or not at all, and mining a
 changed file later leaves drawers where they were moved. Facts keep their history: a question about

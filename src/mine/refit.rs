@@ -213,13 +213,6 @@ impl Cutter {
                 meta.insert("last_modified".into(), self.now.clone().into());
                 plan.restamp.push((drawer.id.clone(), meta));
             }
-            if known.is_none() && drawer.meta("entities").is_empty() {
-                plan.document.names.push(self.names.entities(&drawer.document));
-            }
-        }
-        plan.document.names.retain(|names| !names.is_empty());
-        if let Some(known) = known {
-            plan.document.names = known.names.clone();
         }
         let mut used: HashSet<String> = stored.iter().map(|d| d.id.clone()).collect();
         let last = stored.iter().map(Drawer::chunk_index).max().unwrap_or(0);

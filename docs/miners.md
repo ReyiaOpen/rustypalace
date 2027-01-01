@@ -149,8 +149,8 @@ their text. So send the `source` that they have in `source_file`.
 rustypalace mine-from wiki --dry-run --limit 1000 -- my-wiki-miner --space DOCS
 ```
 
-The names in drawers that stay are kept apart from them, because in PostgreSQL writing them into millions of
-drawers would index each of those again. They count for hallways and tunnels like the others.
+The names in drawers that stay are not written into them, because in PostgreSQL that would index each of
+those again. They are found in the text, and count for [hallways and tunnels](tunnels.md) like the others.
 
 In a test with 10,000 documents in 40,000 drawers, on 16 cores, the first run over drawers of another program
 took 15 seconds on PostgreSQL and 9 on Chroma, and a run without changes under 2 seconds on both.
