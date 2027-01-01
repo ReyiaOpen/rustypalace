@@ -143,6 +143,7 @@ async fn statusz(State(s): State<Arc<Shared>>) -> Json<Value> {
             "backend": if store.chroma.is_some() { "chroma" } else { "pgvector" },
         },
         "writer": {"read_only": false, "write_queue_depth": s.palace.write_queue_depth()},
+        "embedding": s.palace.embedding(),
         "event_streams": MAX_STREAMS - s.streams.available_permits(),
     });
     s.requests.lock().unwrap().describe(&mut out);
@@ -320,6 +321,13 @@ pub async fn serve(palace: Arc<Palace>, options: HttpOptions) -> Result<()> {
     if palace.store.settings.sync_interval > 0.0 {
         tokio::spawn(mesh::run(palace.clone(), stop.clone()));
     }
+    // So that the first search is as fast as the next, and the log says what the model runs on.
+    let model = palace.clone();
+    tokio::spawn(async move {
+        if let Err(error) = model.embedder().await {
+            tracing::warn!("cannot load the embedding model: {error:#}");
+        }
+    });
     // Counting the drawers takes long the first time in a large palace, so do not leave it to the
     // first client.
     tokio::spawn(async move {

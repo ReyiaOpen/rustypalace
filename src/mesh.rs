@@ -495,9 +495,10 @@ async fn profile(palace: &Palace) -> Result<Value> {
     if palace.log().version_vector().await?.contains_key(&own) {
         roles.push("agents");
     }
+    let provider = if palace.on_gpu() { "CUDA" } else { "CPU" };
     Ok(json!({
         "roles": roles, "drawers": drawers, "advertised_at": now_z(),
-        "accelerator": {"provider": "CPU", "embedder": palace.store.settings.embedder_name()},
+        "accelerator": {"provider": provider, "embedder": palace.store.settings.embedder_name()},
         "hardware": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
     }))
 }

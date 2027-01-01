@@ -1,9 +1,11 @@
 //! Turns text into vectors.
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
@@ -221,6 +223,8 @@ pub(crate) fn similarity(a: &[f32], b: &[f32]) -> f32 {
 /// One text on its way through the model.
 struct Job {
     tokens: Vec<u32>,
+    /// Whether somebody waits for it, so that it goes ahead of what is mined.
+    first: bool,
     reply: oneshot::Sender<Result<Vec<f32>>>,
 }
 
@@ -238,6 +242,11 @@ pub struct Local {
     tokenizer: Tokenizer,
     queue: Mutex<Queue>,
     more: Condvar,
+    /// Why a GPU that seems to be here is not used.
+    problem: Option<String>,
+    /// Texts that were embedded, and those of them that the GPU failed on.
+    done: AtomicUsize,
+    spared: AtomicUsize,
 }
 
 impl Local {
@@ -259,7 +268,11 @@ impl Local {
             tokenizer,
             queue: Mutex::default(),
             more: Condvar::new(),
+            problem: None,
+            done: AtomicUsize::new(0),
+            spared: AtomicUsize::new(0),
         };
+        let mut problem = None;
         if let Some(library) = library.filter(|l| l.cuda && device != Device::Cpu) {
             let on_gpu = || {
                 let model = on_onnx(kind, dir, library, true)?;
@@ -281,8 +294,15 @@ impl Local {
                 Err(e) if device == Device::Cuda => {
                     bail!("cannot use the GPU: {}", engine::gpu_problem(&e));
                 }
-                Err(e) => tracing::warn!("using the CPU: {}", engine::gpu_problem(&e)),
+                Err(e) => problem = Some(engine::gpu_problem(&e)),
             }
+        } else if device == Device::Auto && engine::has_driver() {
+            let missing = "this machine has an NVIDIA driver, but this user has no ONNX Runtime for \
+                        GPUs. Run: rustypalace engine install cuda, or cuda12 for older GPUs";
+            problem = Some(missing.into());
+        }
+        if let Some(problem) = &problem {
+            tracing::warn!("using the CPU: {problem}");
         }
         let engine = match library.map(|library| on_onnx(kind, dir, library, false)) {
             Some(Ok(model)) => Engine::Onnx { model: model.into(), gpu: false, spare: None },
@@ -292,7 +312,7 @@ impl Local {
             }
             None => Engine::BuiltIn(built_in(kind, dir)?),
         };
-        Ok(Arc::new(with(engine, tokenizer)))
+        Ok(Arc::new(Self { problem, ..with(engine, tokenizer) }))
     }
 
     fn on_gpu(&self) -> bool {
@@ -312,13 +332,13 @@ impl Local {
         Ok(ids)
     }
 
-    /// The vectors of several texts. What a GPU has no memory for is done in smaller parts, and
-    /// at last on the CPU.
+    /// The vectors of several texts.
     fn run(&self, texts: &[&[u32]]) -> Result<Vec<Vec<f32>>> {
-        let failed = match self.run_main(texts) {
-            Ok(vectors) => return Ok(vectors),
-            Err(e) => e,
-        };
+        self.run_main(texts).or_else(|e| self.run_parts(texts, e))
+    }
+
+    /// What a GPU has no memory for is done in smaller parts, and at last on the CPU.
+    fn run_parts(&self, texts: &[&[u32]], failed: anyhow::Error) -> Result<Vec<Vec<f32>>> {
         if texts.len() > 1 {
             let (first, second) = texts.split_at(texts.len() / 2);
             let mut vectors = self.run(first)?;
@@ -331,7 +351,10 @@ impl Local {
             on_onnx(self.kind, &spare.dir, &spare.library, false).map_err(|e| format!("{e:#}"))
         });
         match model {
-            Ok(model) => self.run_onnx(model, texts),
+            Ok(model) => {
+                self.spared.fetch_add(1, Ordering::Relaxed);
+                self.run_onnx(model, texts)
+            }
             Err(e) => bail!("{e}"),
         }
     }
@@ -404,47 +427,74 @@ impl Local {
         Ok(out)
     }
 
+    /// The next texts to do at once, or `None` when the queue is closed and empty. `taken` holds what
+    /// this thread took from the queue before, the longest first.
+    fn next(&self, taken: &mut Vec<Job>, tokens: usize) -> Option<Vec<Job>> {
+        // The CPU does texts one by one, because padding costs more than a batch saves.
+        let most = if self.on_gpu() { 128 } else { 1 };
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            // Somebody waits for these, and the ones that were taken are only mined.
+            if queue.jobs.front().is_some_and(|job| job.first)
+                && let Some(job) = queue.jobs.pop_front()
+            {
+                return Some(vec![job]);
+            }
+            if taken.is_empty() {
+                let n = queue.jobs.len().min(most);
+                taken.extend(queue.jobs.drain(..n));
+                // Texts of similar length need little padding.
+                taken.sort_by_key(|job| Reverse(job.tokens.len()));
+            }
+            // Nobody waits for the closed ones any more.
+            taken.retain(|job| !job.reply.is_closed());
+            let mut batch = Vec::new();
+            while let Some(job) = taken
+                .pop_if(|job| batch.is_empty() || (batch.len() + 1) * job.tokens.len() <= tokens)
+            {
+                batch.push(job);
+            }
+            if !batch.is_empty() {
+                return Some(batch);
+            }
+            if queue.jobs.is_empty() {
+                if queue.closed {
+                    return None;
+                }
+                queue = self.more.wait(queue).unwrap();
+            }
+        }
+    }
+
     /// Does what is in the queue until it is closed.
     fn work(&self) {
-        // The CPU does texts one by one, because padding costs more than a batch saves.
-        let (most, tokens) = if self.on_gpu() { (128, GPU_TOKENS) } else { (1, usize::MAX) };
-        loop {
-            let mut taken: Vec<Job> = {
-                let mut queue = self.queue.lock().unwrap();
-                while queue.jobs.is_empty() && !queue.closed {
-                    queue = self.more.wait(queue).unwrap();
-                }
-                if queue.jobs.is_empty() {
-                    return;
-                }
-                let n = queue.jobs.len().min(most);
-                queue.jobs.drain(..n).collect()
-            };
-            // Nobody waits for these any more.
-            taken.retain(|job| !job.reply.is_closed());
-            // Texts of similar length need little padding.
-            taken.sort_by_key(|job| job.tokens.len());
-            while !taken.is_empty() {
-                let mut n = 0;
-                while n < taken.len() && (n == 0 || (n + 1) * taken[n].tokens.len() <= tokens) {
-                    n += 1;
-                }
-                let batch: Vec<Job> = taken.drain(..n).collect();
-                let texts: Vec<&[u32]> = batch.iter().map(|job| job.tokens.as_slice()).collect();
-                let run = std::panic::AssertUnwindSafe(|| self.run(&texts));
-                let done = std::panic::catch_unwind(run)
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("the model stopped working")));
-                match done {
-                    Ok(vectors) => {
-                        for (job, vector) in batch.into_iter().zip(vectors) {
-                            let _ = job.reply.send(Ok(vector));
-                        }
+        let (mut taken, mut load) = (Vec::new(), Load::default());
+        while let Some(batch) = self.next(&mut taken, load.tokens) {
+            let texts: Vec<&[u32]> = batch.iter().map(|job| job.tokens.as_slice()).collect();
+            let (started, mut whole) = (Instant::now(), true);
+            let run = std::panic::AssertUnwindSafe(|| {
+                self.run_main(&texts).or_else(|e| {
+                    whole = false;
+                    self.run_parts(&texts, e)
+                })
+            });
+            let done = std::panic::catch_unwind(run)
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the model stopped working")));
+            if self.on_gpu() {
+                let used = texts.len() * texts.iter().map(|t| t.len()).max().unwrap_or(0);
+                load.adapt(used, started.elapsed(), whole || texts.len() == 1);
+            }
+            match done {
+                Ok(vectors) => {
+                    self.done.fetch_add(batch.len(), Ordering::Relaxed);
+                    for (job, vector) in batch.into_iter().zip(vectors) {
+                        let _ = job.reply.send(Ok(vector));
                     }
-                    Err(e) => {
-                        let why = format!("{e:#}");
-                        for job in batch {
-                            let _ = job.reply.send(Err(anyhow::anyhow!("{why}")));
-                        }
+                }
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    for job in batch {
+                        let _ = job.reply.send(Err(anyhow::anyhow!("{why}")));
                     }
                 }
             }
@@ -452,8 +502,36 @@ impl Local {
     }
 }
 
-/// Tokens in one batch on a GPU, with padding.
-const GPU_TOKENS: usize = 16_384;
+/// How many tokens a GPU gets in one batch, with padding. GPUs differ a hundredfold in speed, and a
+/// search waits for the batch that runs. So a batch grows and shrinks with the time it takes, and
+/// stays below what the GPU had no memory for.
+struct Load {
+    tokens: usize,
+    most: usize,
+}
+
+impl Default for Load {
+    fn default() -> Self {
+        Self { tokens: 4096, most: 16_384 }
+    }
+}
+
+impl Load {
+    /// One text of the greatest length.
+    const LEAST: usize = GEMMA_TOKENS;
+    const SLOW: Duration = Duration::from_millis(300);
+
+    fn adapt(&mut self, used: usize, took: Duration, whole: bool) {
+        if !whole {
+            self.most = (used / 2).clamp(Self::LEAST, self.most);
+            self.tokens = self.tokens.min(self.most);
+        } else if took > Self::SLOW {
+            self.tokens = (self.tokens / 2).max(Self::LEAST);
+        } else if took < Self::SLOW / 3 && used > self.tokens / 2 {
+            self.tokens = (self.tokens * 2).min(self.most);
+        }
+    }
+}
 
 /// A loaded model and its threads, which stop when this is dropped.
 pub struct Running(Arc<Local>);
@@ -478,7 +556,7 @@ impl Running {
             for tokens in texts {
                 let (reply, receiver) = oneshot::channel();
                 replies.push(receiver);
-                let job = Job { tokens, reply };
+                let job = Job { tokens, first, reply };
                 if first {
                     queue.jobs.push_front(job);
                 } else {
@@ -627,7 +705,9 @@ impl Embedder {
                     tracing::info!("`rustypalace engine install` makes EmbeddingGemma faster");
                 }
                 let load = move || Local::load(kind, &dir, library.as_ref(), device);
-                Self::Local(Running::start(tokio::task::spawn_blocking(load).await??))
+                let local = Self::Local(Running::start(tokio::task::spawn_blocking(load).await??));
+                tracing::info!("{} runs in {}", local.name(), local.engine());
+                local
             }
             EmbedderKind::Http => {
                 let url = s.embed_url.as_deref().context("the http embedder needs --embed-url")?;
@@ -664,6 +744,25 @@ impl Embedder {
             Self::Http { .. } => "a server",
             Self::Hash => "none",
         }
+    }
+
+    pub fn on_gpu(&self) -> bool {
+        matches!(self, Self::Local(running) if running.0.on_gpu())
+    }
+
+    /// What makes the vectors, for people who want to know whether the GPU is in use.
+    pub fn describe(&self) -> Value {
+        let mut out = json!({"model": self.name(), "engine": self.engine()});
+        if let Self::Local(Running(local)) = self {
+            out["texts"] = local.done.load(Ordering::Relaxed).into();
+            if local.on_gpu() {
+                out["texts_gpu_failed_on"] = local.spared.load(Ordering::Relaxed).into();
+            }
+            if let Some(problem) = &local.problem {
+                out["gpu_problem"] = problem.as_str().into();
+            }
+        }
+        out
     }
 
     pub async fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
@@ -753,6 +852,28 @@ mod tests {
     }
 
     #[test]
+    fn batches_fit_the_gpu() {
+        let (fast, slow) = (Duration::from_millis(20), Duration::from_secs(1));
+        let mut load = Load::default();
+        // Small batches say nothing about large ones.
+        load.adapt(100, fast, true);
+        assert_eq!(load.tokens, 4096);
+        for _ in 0..5 {
+            load.adapt(load.tokens, fast, true);
+        }
+        assert_eq!(load.tokens, 16_384);
+        // It has no memory for that many, so it does not get them again.
+        load.adapt(16_000, slow, false);
+        assert_eq!(load.tokens, 8000);
+        load.adapt(8000, fast, true);
+        assert_eq!(load.tokens, 8000);
+        for _ in 0..5 {
+            load.adapt(load.tokens, slow, true);
+        }
+        assert_eq!(load.tokens, Load::LEAST);
+    }
+
+    #[test]
     fn responses_are_put_back_in_order() {
         let body = json!({"data": [
             {"index": 1, "embedding": [2.0]}, {"index": 0, "embedding": [1.0]}]});
@@ -784,7 +905,32 @@ mod tests {
             assert!(vectors.iter().zip(&alone).all(|(a, b)| similarity(a, b) > 0.99999));
         };
         same(local.run(&tokens).unwrap());
+        assert!(local.spared.load(Ordering::Relaxed) == 0);
         assert!(similarity(&alone[1], &reference(kind)) > 0.99999);
+
+        // A search goes ahead of what is mined, also of what was taken from the queue already.
+        let job = |length: usize, first| {
+            let (reply, receiver) = oneshot::channel();
+            (Job { tokens: vec![1; length], first, reply }, receiver)
+        };
+        let (jobs, _receivers): (Vec<_>, Vec<_>) =
+            [30, 10, 20].map(|n| job(n, false)).into_iter().unzip();
+        let (search, _receiver) = job(5, true);
+        let Engine::Onnx { gpu, .. } = &mut Arc::get_mut(&mut local).unwrap().engine else {
+            panic!("ONNX Runtime is not used");
+        };
+        *gpu = true;
+        local.queue.lock().unwrap().jobs.extend(jobs);
+        let (mut taken, mut lengths) = (Vec::new(), Vec::new());
+        let mut next = || {
+            let batch = local.next(&mut taken, 40).unwrap();
+            lengths.push(batch.iter().map(|job| job.tokens.len()).collect::<Vec<_>>());
+        };
+        next();
+        local.queue.lock().unwrap().jobs.push_front(search);
+        next();
+        next();
+        assert_eq!(lengths, [vec![10, 20], vec![5], vec![30]]);
 
         // Stands in for a GPU that runs out of memory: every run fails.
         let graph = Graph::File(dir.join("model.onnx"));
@@ -797,5 +943,7 @@ mod tests {
         // The same through the queue, in the order that was asked for.
         let embedder = Embedder::Local(Running::start(local));
         same(embedder.embed(texts.map(str::to_owned).to_vec()).await.unwrap());
+        let said = embedder.describe();
+        assert_eq!((&said["texts"], &said["texts_gpu_failed_on"]), (&json!(3), &json!(6)));
     }
 }

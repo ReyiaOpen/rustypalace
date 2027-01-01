@@ -33,8 +33,8 @@ pub enum Build {
     /// For NVIDIA GPUs from the GTX 16 and RTX 20 series on, with driver 580 or later. Brings the
     /// CUDA 13 libraries (about 1.3 GB).
     Cuda,
-    /// The same with CUDA 12 (about 2 GB), for GPUs from the GTX 10 series on, with driver 525 or
-    /// later.
+    /// The same with CUDA 12 (about 2 GB), for GPUs from the GTX 10 series and the
+    /// Quadro P series on, with driver 525 or later.
     Cuda12,
 }
 
@@ -226,6 +226,12 @@ pub fn find(settings: &Settings) -> Result<Option<Library>> {
     Ok(builds.into_iter().map(|(_, build)| library(build)).find(|l| l.path.is_file()))
 }
 
+/// Whether this machine seems to have an NVIDIA GPU: its driver makes the first file, and WSL 2 the
+/// second.
+pub fn has_driver() -> bool {
+    ["/dev/nvidiactl", "/usr/lib/wsl/lib/libcuda.so.1"].iter().any(|p| Path::new(p).exists())
+}
+
 /// Why a GPU cannot be used, in words that say what to do.
 pub fn gpu_problem(e: &anyhow::Error) -> String {
     let why = format!("{e:#}");
@@ -240,7 +246,7 @@ pub fn gpu_problem(e: &anyhow::Error) -> String {
         "the NVIDIA driver finds no GPU".into()
     } else if has("no kernel image is available") {
         "the GPU is too old for this build. `rustypalace engine install cuda12` works from the \
-         GTX 10 series on"
+         GTX 10 and Quadro P series on"
             .into()
     } else {
         why.trim().to_owned()
