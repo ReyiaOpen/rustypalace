@@ -518,6 +518,13 @@ enum TunnelsCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Link wings whose drawers mention the same names, also in drawers that other programs sent.
+    /// Reads only wings that changed since the last time. Mining does this for what it files.
+    Refresh {
+        /// Read all wings again, for example after adding names with `init`.
+        #[arg(long)]
+        all: bool,
+    },
     /// Find tunnels to wings that are gone, repeated ones and ones on names that say nothing.
     /// Deletes them with --yes.
     Prune {
@@ -1051,6 +1058,9 @@ async fn start() -> Result<()> {
         }
         Command::Tunnels(TunnelsCommand::Propose { max, yes }) => {
             show(&palace.propose_tunnels(max, yes).await?);
+        }
+        Command::Tunnels(TunnelsCommand::Refresh { all }) => {
+            show(&palace.refresh_tunnels(all).await?);
         }
         Command::Tunnels(TunnelsCommand::Prune { yes }) => {
             show(&palace.prune_tunnels(yes).await?);

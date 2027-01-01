@@ -643,6 +643,7 @@ async fn connect(
     let (mut hallways, mut topics, mut entities) = (0, 0, 0);
     let mut out = Map::new();
     let known = Registry::load(&settings.state_dir()).topics();
+    let names = names(settings);
     for wing in wings.clone() {
         let size = store.count(&Query::filter(json!({"wing": wing}))).await?;
         if mode != Mode::Extract {
@@ -653,7 +654,7 @@ async fn connect(
                 );
                 out.insert("hallways_skipped".into(), note.into());
             } else {
-                hallways += graph::rebuild_hallways(store, wing).await?;
+                hallways += graph::rebuild_hallways(store, wing, &names).await?;
             }
         }
         if mode != Mode::Convos {
@@ -664,9 +665,8 @@ async fn connect(
     if mode == Mode::Projects {
         // Once for all wings, because this reads the hallways of the whole palace.
         let shared = graph::shared_entities(store).await?;
-        for wing in wings {
-            entities += graph::link_entities(store, wing, &shared).await?;
-        }
+        let wings: Vec<&str> = wings.map(String::as_str).collect();
+        entities = graph::link_entities(store, &wings, &shared).await?;
     }
     out.insert("hallways".into(), hallways.into());
     out.insert("topic_tunnels".into(), topics.into());

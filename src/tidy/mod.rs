@@ -19,8 +19,8 @@ use serde_json::{Map, Value, json};
 use crate::graph;
 use crate::local::links::rename_wings;
 use crate::local::{Retag, blocking};
-use crate::mine::Busy;
 use crate::mine::registry::write_json;
+use crate::mine::{self, Busy};
 use crate::palace::Palace;
 use crate::store::{Query, Rows, Store};
 
@@ -115,8 +115,9 @@ impl Palace {
             Some(_) => self.store.wing(wing).await?.map(|w| w.names).unwrap_or_default(),
             None => self.store.taxonomy().await?.into_keys().collect(),
         };
+        let names = mine::names(&self.store.settings);
         for wing in wings {
-            graph::rebuild_hallways(&self.store, &wing).await?;
+            graph::rebuild_hallways(&self.store, &wing, &names).await?;
         }
         Ok(())
     }
@@ -128,13 +129,14 @@ impl Palace {
         wings: impl IntoIterator<Item = &str>,
     ) -> Result<Value> {
         let most = self.store.settings.hallway_max_drawers;
+        let names = mine::names(&self.store.settings);
         let (mut built, mut skipped) = (Map::new(), Vec::new());
         for wing in wings {
             let size = self.store.count(&Query::filter(json!({"wing": wing}))).await?;
             if most > 0 && size > most {
                 skipped.push(wing);
             } else {
-                let count = graph::rebuild_hallways(&self.store, wing).await?;
+                let count = graph::rebuild_hallways(&self.store, wing, &names).await?;
                 built.insert(wing.to_owned(), count.into());
             }
         }

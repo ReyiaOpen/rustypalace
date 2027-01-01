@@ -2,7 +2,7 @@
 //! which Chroma brings its vector index up to date.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -1512,6 +1512,21 @@ impl Collection {
         let rows = self.local.counted(&r, fields.len(), &sql, &p)?;
         let text = |v: &[Option<String>]| v.iter().flatten().cloned().collect();
         Ok(rows.iter().map(|(values, n)| (text(values), *n)).collect())
+    }
+
+    /// For each wing, a text that changes when its drawers do.
+    pub fn wing_marks(&self) -> Result<BTreeMap<String, String>> {
+        let Some(r) = self.read()? else { return Ok(BTreeMap::new()) };
+        let mut p = Params::default();
+        let filter = r.covers(&Query::default(), Plan::Find, &mut p)?;
+        let wing = field("wing", &mut p);
+        let sql = format!(
+            "SELECT {wing}, count(*) || ' ' || max(e.seq_id) FROM embeddings e WHERE {filter}
+             GROUP BY 1 HAVING {wing} <> ''"
+        );
+        let mut find = r.db.prepare(&sql)?;
+        let marks = find.query_map(p.refs(), |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(marks.collect::<rusqlite::Result<_>>()?)
     }
 
     // ------------------------------------------------------------ search

@@ -1499,7 +1499,11 @@ impl Palace {
                 };
                 graph::create_tunnel(store, from, to, a.opt("label").unwrap_or("")).await?
             }
-            "mempalace_list_tunnels" => json!(graph::list_tunnels(store, a.opt("wing")).await?),
+            "mempalace_list_tunnels" => {
+                let (limit, offset) =
+                    (a.int("limit", 500, 1, 1000), a.int("offset", 0, 0, i64::MAX));
+                graph::page_of_tunnels(store, a.opt("wing"), limit, offset).await?
+            }
             "mempalace_delete_tunnel" => {
                 let id = a.str("tunnel_id")?;
                 ensure!(graph::delete_tunnel(store, id).await?, "Tunnel not found: {id}");

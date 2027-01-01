@@ -1133,7 +1133,7 @@ async fn tunnels_are_proposed_and_pruned() {
     assert_eq!(audit["scores"]["tunnels"], 100);
     // Mining works derived tunnels out again, and leaves approved ones alone.
     let shared = rustypalace::graph::shared_entities(&p.store).await.unwrap();
-    rustypalace::graph::link_entities(&p.store, "one", &shared).await.unwrap();
+    rustypalace::graph::link_entities(&p.store, &["one"], &shared).await.unwrap();
     let tunnels = rustypalace::graph::list_tunnels(&p.store, None).await.unwrap();
     assert_eq!(tunnels.iter().filter(|t| t["kind"] == "approved").count(), 1);
 
@@ -1297,7 +1297,7 @@ async fn an_encrypted_palace_shows_the_database_nothing() {
             rows.push(drawer(&format!("e{i}"), "both were there", meta));
         }
         p.file(rows, Change::default()).await.unwrap();
-        rustypalace::graph::rebuild_hallways(&p.store, "w").await.unwrap();
+        p.rebuild_hallways(Some("w")).await.unwrap();
         let halls = rustypalace::graph::list_hallways(&p.store, None, 9, 0).await.unwrap();
         assert_eq!(halls["hallways"][0]["co_occurrence_count"], 3);
         assert_eq!(halls["hallways"][0]["entity_a"], "Zebulon");
@@ -1616,7 +1616,7 @@ async fn fill(p: &Arc<Palace>) {
     let facts = kg.outside(&["none".to_owned()]).await.unwrap();
     let now = rustypalace::text::now_z();
     kg.rewrite(&facts[0].id, "is_friend_of", "Bo 5", &now).await.unwrap().unwrap();
-    rustypalace::graph::rebuild_hallways(&p.store, "w0").await.unwrap();
+    p.rebuild_hallways(Some("w0")).await.unwrap();
     let artifact = p.log().put_artifact("note", "a note", "x", &Map::new()).await.unwrap();
     p.log().put_artifact("note", "another", "x", &Map::new()).await.unwrap();
     p.log().drop_artifact(artifact["id"].as_str().unwrap()).await.unwrap();

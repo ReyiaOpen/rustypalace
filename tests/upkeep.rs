@@ -13,12 +13,12 @@ use rusqlite::Connection;
 use rustypalace::backup::{self, Kind, Restore};
 use rustypalace::config::Settings;
 use rustypalace::create::Creation;
+use rustypalace::export;
 use rustypalace::import::{Options, Source};
 use rustypalace::mcp;
 use rustypalace::palace::{Access, Palace};
 use rustypalace::store::{Change, NewDrawer, Query};
 use rustypalace::upkeep::{self, Repair};
-use rustypalace::{export, graph};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -486,7 +486,7 @@ async fn fill(p: &Palace) {
     assert!(rows.is_empty());
     p.store.save_revision("d1", "an earlier text", &json!({"wing": "App"})).await.unwrap();
     for wing in ["App", "Site"] {
-        graph::rebuild_hallways(&p.store, wing).await.unwrap();
+        p.rebuild_hallways(Some(wing)).await.unwrap();
     }
 }
 

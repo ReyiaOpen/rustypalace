@@ -24,7 +24,7 @@ const MESSAGES: &str = "logstream.sqlite3";
 const REVISIONS: &str = "drawer_revisions.jsonl";
 const TUNNELS: &str = "tunnels.json";
 const NEW_TUNNELS: &str =
-    "`rustypalace tunnels propose` suggests new ones between wings whose drawers share names";
+    "`rustypalace tunnels refresh` makes new ones between wings whose drawers share names";
 
 /// A column that older versions of MemPalace may not have.
 fn text(row: &Row<'_>, name: &str) -> Option<String> {

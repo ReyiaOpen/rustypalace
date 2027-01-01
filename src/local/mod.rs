@@ -157,6 +157,11 @@ impl Local {
         Ok(Some(Miner { local: self.clone(), at_work: Some(at_work), _own: own }))
     }
 
+    /// Keeps a second refresh of the tunnels out. Everybody can write meanwhile.
+    pub fn links_lock(&self) -> Result<Option<FileLock>> {
+        FileLock::get(&self.folder.join("links"), &self.state)
+    }
+
     /// The file that every miner at work has a shared lock on.
     fn miners(&self) -> Result<std::fs::File> {
         lock::file(&self.folder.join("miners"), &self.state)

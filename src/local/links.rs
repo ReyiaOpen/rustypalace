@@ -278,8 +278,18 @@ pub struct Tunnel<'a> {
 }
 
 impl Tunnel<'_> {
-    pub fn is_new(&self, all: &[Value]) -> bool {
-        all.iter().all(|t| t["id"] != self.id)
+    /// The tunnel as one that was just made.
+    pub fn made(&self) -> Value {
+        let now = now_iso();
+        let end = |(wing, room, drawer)| end_of(wing, room, drawer);
+        let mut new = json!({
+            "id": self.id, "source": end(self.source), "target": end(self.target),
+            "label": self.label, "kind": self.kind, "created_at": now,
+        });
+        if let Some(new) = new.as_object_mut() {
+            used(new, &now);
+        }
+        new
     }
 
     /// Adds the tunnel, or brings the one with its id up to date.
@@ -287,16 +297,7 @@ impl Tunnel<'_> {
         let now = now_iso();
         let ends = [("source", self.source), ("target", self.target)];
         let Some(old) = all.iter_mut().find(|t| t["id"] == self.id) else {
-            let mut new = json!({"id": self.id});
-            for (side, (wing, room, drawer)) in ends {
-                new[side] = end_of(wing, room, drawer);
-            }
-            new["label"] = self.label.as_str().into();
-            new["kind"] = self.kind.into();
-            new["created_at"] = now.as_str().into();
-            if let Some(new) = new.as_object_mut() {
-                used(new, &now);
-            }
+            let new = self.made();
             all.push(new.clone());
             return new;
         };

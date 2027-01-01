@@ -15,7 +15,7 @@ pub const FILE: &str = "documents.sqlite3";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS documents (
     source TEXT PRIMARY KEY, miner TEXT NOT NULL, wing TEXT NOT NULL, room TEXT NOT NULL,
-    version TEXT, digest TEXT NOT NULL, drawers INTEGER NOT NULL, fields TEXT, names TEXT);
+    version TEXT, digest TEXT NOT NULL, drawers INTEGER NOT NULL, fields TEXT);
 CREATE INDEX IF NOT EXISTS documents_wing ON documents (wing);";
 
 /// Reads a column that holds JSON, or nothing.
@@ -47,7 +47,6 @@ impl Local {
                 digest: r.get(5)?,
                 drawers: r.get(6)?,
                 fields: parse(r, 7)?,
-                names: parse(r, 8)?,
             })
         };
         let found = find.query_map([json!(sources).to_string()], read)?;
@@ -58,8 +57,10 @@ impl Local {
         let mut db = shared(&self.folder.join(FILE), SCHEMA)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let sql =
-                "INSERT OR REPLACE INTO documents VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+            // Files of an earlier version have one more column.
+            let sql = "INSERT OR REPLACE INTO documents
+                       (source, miner, wing, room, version, digest, drawers, fields)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
             let mut put = tx.prepare(sql)?;
             for d in documents {
                 put.execute(params![
@@ -71,7 +72,6 @@ impl Local {
                     d.digest,
                     d.drawers,
                     (!d.fields.is_empty()).then(|| json!(d.fields).to_string()),
-                    (!d.names.is_empty()).then(|| json!(d.names).to_string()),
                 ])?;
             }
         }
@@ -91,15 +91,6 @@ impl Local {
         let sql = "SELECT source FROM documents WHERE wing = ?1 AND miner = ?2 ORDER BY source";
         let mut find = db.prepare(sql)?;
         let found = find.query_map([wing, miner], |r| r.get(0))?;
-        Ok(found.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// The names kept for each document of a wing, and its room.
-    pub fn document_names(&self, wing: &str) -> Result<Vec<(Vec<String>, String)>> {
-        let Some(db) = self.known_documents()? else { return Ok(vec![]) };
-        let sql = "SELECT names, room FROM documents WHERE wing = ?1 AND names IS NOT NULL";
-        let mut find = db.prepare(sql)?;
-        let found = find.query_map([wing], |r| Ok((parse(r, 0)?, r.get(1)?)))?;
         Ok(found.collect::<rusqlite::Result<_>>()?)
     }
 }

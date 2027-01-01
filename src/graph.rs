@@ -1,14 +1,15 @@
 //! The palace graph: rooms shared between wings, explicit tunnels, and hallways inside a wing.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use anyhow::{Result, bail};
 use deadpool_postgres::Transaction;
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 
-use crate::documents;
 use crate::local::{blocking, links};
+use crate::mine::project::Names;
 use crate::mine::spelling::{canonical, is_generic};
 use crate::store::{Query, Store};
 use crate::text::{parse_instant, preview, sha256_hex, tunnel_id, wing_key, wing_slug};
@@ -294,6 +295,19 @@ pub async fn delete_tunnel(store: &Store, id: &str) -> Result<bool> {
     Ok(delete_tunnels(store, &[id.to_owned()]).await? > 0)
 }
 
+/// A page of tunnels for a client. Those that somebody made come before the derived ones, of
+/// which a large palace has tens of thousands.
+pub async fn page_of_tunnels(
+    store: &Store,
+    wing: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<Value> {
+    let mut all = list_tunnels(store, wing).await?;
+    all.sort_by_key(|t| t["kind"] == "entity" || t["kind"] == "topic");
+    Ok(all.into_iter().skip(offset.max(0) as usize).take(limit.max(0) as usize).collect())
+}
+
 fn ends(tunnel: &Value) -> impl Iterator<Item = &Value> {
     ["source", "target"].into_iter().map(|side| &tunnel[side])
 }
@@ -362,33 +376,39 @@ pub async fn follow(store: &Store, wing: &str, room: &str, record: bool) -> Resu
 
 /// A tunnel between two wings that share something, for `kind` "topic" or "entity".
 struct Link {
+    wing: String,
     other: String,
     name: String,
 }
 
-/// Replaces the derived tunnels of a wing. Tunnels that stay keep their crossings.
-async fn replace_links(store: &Store, wing: &str, kind: &str, links: &[Link]) -> Result<usize> {
-    let room = |name: &str| format!("{kind}:{name}");
-    let id = |l: &Link| tunnel_id((wing, &room(&l.name)), (&l.other, &room(&l.name)));
-    let ids: Vec<String> = links.iter().map(id).collect();
+/// Makes `links` all derived tunnels of `wings`. Tunnels that stay keep their crossings.
+async fn replace_links(store: &Store, wings: &[&str], kind: &str, links: &[Link]) -> Result<usize> {
+    let rooms: Vec<String> = links.iter().map(|l| format!("{kind}:{}", l.name)).collect();
+    let labels: Vec<String> = links.iter().map(|l| format!("shared {kind}: {}", l.name)).collect();
+    let id = |(l, room): (&Link, &String)| tunnel_id((&l.wing, room), (&l.other, room));
+    let ids: Vec<String> = links.iter().zip(&rooms).map(id).collect();
     if let Some(chroma) = &store.chroma {
         let replace = |all: &mut Vec<Value>| {
+            let stay: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            let own: HashSet<&str> = wings.iter().copied().collect();
+            let is = |v: &Value, set: &HashSet<&str>| v.as_str().is_some_and(|v| set.contains(v));
             all.retain(|t| {
-                let own = t["source"]["wing"] == wing || t["target"]["wing"] == wing;
-                let stays = t["id"].as_str().is_some_and(|i| ids.iter().any(|id| id == i));
-                t["kind"] != kind || !own || stays
+                t["kind"] != kind
+                    || !ends(t).any(|end| is(&end["wing"], &own))
+                    || is(&t["id"], &stay)
             });
-            for (link, id) in links.iter().zip(&ids) {
-                let room = room(&link.name);
+            let text = |t: &Value| t["id"].as_str().unwrap_or_default().to_owned();
+            let mut known: HashSet<String> = all.iter().map(text).collect();
+            for (i, link) in links.iter().enumerate() {
                 let new = links::Tunnel {
-                    id: id.clone(),
-                    source: (wing, &room, None),
-                    target: (&link.other, &room, None),
-                    label: format!("shared {kind}: {}", link.name),
+                    id: ids[i].clone(),
+                    source: (&link.wing, &rooms[i], None),
+                    target: (&link.other, &rooms[i], None),
+                    label: labels[i].clone(),
                     kind,
                 };
-                if new.is_new(all) {
-                    new.put(all);
+                if known.insert(new.id.clone()) {
+                    all.push(new.made());
                 }
             }
             Ok(())
@@ -399,19 +419,18 @@ async fn replace_links(store: &Store, wing: &str, kind: &str, links: &[Link]) ->
     let mut conn = store.conn().await?;
     let tx = conn.transaction().await?;
     let sql = "DELETE FROM rustypalace.tunnels WHERE palace = $1 AND kind = $2
-               AND (source_wing = $3 OR target_wing = $3) AND NOT id = ANY($4)";
-    tx.execute(sql, &[&store.palace_key, &kind, &wing, &ids]).await?;
-    let sql = "INSERT INTO rustypalace.tunnels (palace, id, source_wing, source_room, target_wing,
-                   target_room, label, kind) VALUES ($1, $2, $3, $4, $5, $4, $6, $7)
+               AND (source_wing = ANY($3) OR target_wing = ANY($3))
+               AND NOT EXISTS (SELECT 1 FROM unnest($4::text[]) AS stay (id) WHERE stay.id = tunnels.id)";
+    tx.execute(sql, &[&store.palace_key, &kind, &wings, &ids]).await?;
+    let sql = "INSERT INTO rustypalace.tunnels
+                   (palace, kind, id, source_wing, source_room, target_wing, target_room, label)
+               SELECT $1, $2, id, source, room, target, room, label
+               FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
+                   AS new (id, source, room, target, label)
                ON CONFLICT (palace, id) DO NOTHING";
-    let statement = tx.prepare(sql).await?;
-    for (link, id) in links.iter().zip(&ids) {
-        let label = format!("shared {kind}: {}", link.name);
-        let room = room(&link.name);
-        let row: [&(dyn tokio_postgres::types::ToSql + Sync); 7] =
-            [&store.palace_key, id, &wing, &room, &link.other, &label, &kind];
-        tx.execute(&statement, &row).await?;
-    }
+    let (from, to): (Vec<&str>, Vec<&str>) =
+        links.iter().map(|l| (l.wing.as_str(), l.other.as_str())).unzip();
+    tx.execute(sql, &[&store.palace_key, &kind, &ids, &from, &rooms, &to, &labels]).await?;
     tx.commit().await?;
     Ok(links.len())
 }
@@ -440,11 +459,12 @@ pub async fn link_topics(
         if shared.len() >= min.max(1) {
             for key in shared {
                 let name = if wing < other.as_str() { own[key] } else { theirs[key] };
-                links.push(Link { other: other.clone(), name: name.trim().to_owned() });
+                let (wing, other) = (wing.to_owned(), other.clone());
+                links.push(Link { wing, other, name: name.trim().to_owned() });
             }
         }
     }
-    replace_links(store, wing, "topic", &links).await
+    replace_links(store, &[wing], "topic", &links).await
 }
 
 /// The places of the names of a hallway, with everything else that it says.
@@ -522,25 +542,41 @@ pub async fn shared_entities(store: &Store) -> Result<BTreeMap<String, BTreeMap<
     Ok(entities)
 }
 
-/// Links a wing to others that have hallways with the same entity. `entities` are the shared ones.
+/// Links wings to others that have hallways with the same entity. `entities` are the shared ones.
+/// Returns how many tunnels there are.
 pub async fn link_entities(
     store: &Store,
-    wing: &str,
+    wings: &[&str],
     entities: &BTreeMap<String, BTreeMap<String, i64>>,
 ) -> Result<usize> {
     const MOST: usize = 25;
-    let mut links: Vec<(i64, &String, &String)> = Vec::new();
-    for (name, wings) in entities {
-        let Some(own) = wings.get(wing) else { continue };
-        for (other, count) in wings.iter().filter(|(w, _)| w.as_str() != wing) {
-            links.push((-(*own).min(*count), name, other));
+    let mut of: HashMap<&str, Vec<(&String, i64)>> = HashMap::new();
+    for (name, counts) in entities {
+        for (wing, count) in counts {
+            of.entry(wing).or_default().push((name, *count));
         }
     }
-    links.sort_unstable();
-    let links = links.into_iter().take(MOST);
-    let links: Vec<Link> =
-        links.map(|(_, n, o)| Link { other: o.clone(), name: n.clone() }).collect();
-    replace_links(store, wing, "entity", &links).await
+    let mut chosen = BTreeSet::new();
+    for wing in wings {
+        let mut links: Vec<(i64, &String, &String)> = Vec::new();
+        for (name, own) in of.get(wing).into_iter().flatten() {
+            let others = entities[*name].iter().filter(|(other, _)| other != wing);
+            links.extend(others.map(|(other, count)| (-own.min(count), *name, other)));
+        }
+        links.sort_unstable();
+        for (_, name, other) in links.into_iter().take(MOST) {
+            // Both wings can have chosen it.
+            let (a, b) = if *wing < other.as_str() { (*wing, &**other) } else { (&**other, *wing) };
+            chosen.insert((a, b, name));
+        }
+    }
+    let link = |(a, b, name): (&str, &str, &String)| Link {
+        wing: a.to_owned(),
+        other: b.to_owned(),
+        name: name.clone(),
+    };
+    let links: Vec<Link> = chosen.into_iter().map(link).collect();
+    replace_links(store, wings, "entity", &links).await
 }
 
 /// Makes a tunnel that the user approved from a list. Mining leaves it alone.
@@ -636,18 +672,48 @@ pub async fn rename_wings(
 
 // ---------------------------------------------------------------- hallways
 
+/// How many drawers of a wing mention a set of names, separated by `;`, in each room. The names
+/// of drawers that do not list them are found in their text, and only counted here: writing them
+/// into the drawers would make PostgreSQL index each of those again.
+async fn mentions(store: &Store, wing: &str, names: &Names) -> Result<HashMap<[String; 2], i64>> {
+    const PAGE: usize = 2_000;
+    let listed = store.group(&["entities", "room"], Some(json!({"wing": wing}))).await?;
+    let listed = listed.into_iter().map(|(key, n)| ([key[0].clone(), key[1].clone()], n));
+    let mut out: HashMap<[String; 2], i64> =
+        listed.filter(|(key, _)| key[0] != "unknown").collect();
+    let mut query = Query {
+        filter: Some(json!({"wing": wing, "entities": {"$exists": false}})),
+        wings: vec![wing.to_owned()],
+        ..Query::default()
+    };
+    loop {
+        let page = store.list(&query, Some(PAGE as i64), 0, false).await?;
+        let found: Vec<String> =
+            blocking(|| page.par_iter().map(|d| names.entities(&d.document)).collect());
+        for (drawer, found) in page.iter().zip(found) {
+            // The filter cannot see what an encrypted drawer lists.
+            if found.is_empty() || !drawer.meta("entities").is_empty() {
+                continue;
+            }
+            let room = if drawer.meta("room").is_empty() { "unknown" } else { drawer.meta("room") };
+            *out.entry([found, room.to_owned()]).or_default() += 1;
+        }
+        match page.last() {
+            Some(last) if page.len() == PAGE => query.after = Some(last.id.clone()),
+            _ => return Ok(out),
+        }
+    }
+}
+
 /// Rebuilds a wing's hallways: pairs of entities named together in at least two drawers.
-pub async fn rebuild_hallways(store: &Store, wing: &str) -> Result<usize> {
+pub async fn rebuild_hallways(store: &Store, wing: &str, names: &Names) -> Result<usize> {
     let mut pairs: HashMap<(String, String), (i64, BTreeSet<String>)> = HashMap::new();
-    let rows = store.group(&["entities", "room"], Some(json!({"wing": wing}))).await?;
     let split = |list: &str| -> Vec<String> {
         let names = list.split(';').map(str::trim).filter(|e| !e.is_empty() && *e != "unknown");
         names.map(str::to_owned).collect()
     };
-    let apart = documents::names(store, wing).await?;
-    let apart = apart.iter().map(|(names, room)| (split(names), room, 1));
-    let rows = rows.iter().map(|(key, n)| (split(&key[0]), &key[1], *n));
-    let rows: Vec<_> = rows.chain(apart).collect();
+    let rows = mentions(store, wing, names).await?;
+    let rows: Vec<_> = rows.iter().map(|([names, room], n)| (split(names), room, *n)).collect();
     let names = canonical(rows.iter().flat_map(|(names, ..)| names).map(String::as_str));
     for (entities, room, count) in rows {
         let entities: BTreeSet<&String> = entities.iter().filter_map(|e| names.get(e)).collect();
@@ -671,18 +737,25 @@ pub async fn rebuild_hallways(store: &Store, wing: &str) -> Result<usize> {
     let tx = conn.transaction().await?;
     let sql = "DELETE FROM rustypalace.hallways WHERE palace = $1 AND wing = $2";
     tx.execute(sql, &[&store.palace_key, &wing]).await?;
-    let sql =
-        "INSERT INTO rustypalace.hallways (palace, id, wing, entity_a, entity_b, count, rooms)
-               VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (palace, id) DO NOTHING";
-    let statement = tx.prepare(sql).await?;
+    let (mut ids, mut names, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut counts, mut all_rooms) = (Vec::new(), Vec::new());
     for ((a, b), (count, rooms)) in &found {
         let id = store.private(&format!("{wing}\0{a}\0{b}"));
         let id = sha256_hex(id.as_bytes())[..16].to_owned();
         let rooms = json!(rooms);
         let [place_a, place_b] = hallway_places(&id, wing, *count, &rooms);
-        let (a, b) = (store.hide(&place_a, a)?, store.hide(&place_b, b)?);
-        tx.execute(&statement, &[&store.palace_key, &id, &wing, &a, &b, count, &rooms]).await?;
+        names.push(store.hide(&place_a, a)?);
+        others.push(store.hide(&place_b, b)?);
+        ids.push(id);
+        counts.push(*count);
+        all_rooms.push(rooms);
     }
+    let sql = "INSERT INTO rustypalace.hallways (palace, wing, id, entity_a, entity_b, count, rooms)
+               SELECT $1, $2, * FROM unnest($3::text[], $4::text[], $5::text[], $6::int8[], $7::jsonb[])
+               ON CONFLICT (palace, id) DO NOTHING";
+    let row: [&(dyn tokio_postgres::types::ToSql + Sync); 7] =
+        [&store.palace_key, &wing, &ids, &names, &others, &counts, &all_rooms];
+    tx.execute(sql, &row).await?;
     tx.commit().await?;
     Ok(found.len())
 }
