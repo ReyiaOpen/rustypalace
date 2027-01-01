@@ -48,25 +48,44 @@ candidates by their full vectors. It took 36 minutes to build with `maintenance_
 
 ## Searching in one wing
 
-A search by meaning in a wing or room of up to 250,000 drawers compares all of them, so it misses none.
-From 10,000 drawers on, PostgreSQL uses several cores for that, as many as `max_parallel_workers_per_gather`
-allows. In a larger wing the search uses the vector index, and looks further in it than a search of the
-whole palace. All this depends on the counts that the triggers keep. Without them, PostgreSQL decides, and
-it can read a wing of any size.
+How many drawers the wing has, or the room if the search names one too, decides how a search by meaning
+finds the closest ones:
 
-With 8.4 million drawers in 1,600 wings and a `binary` index, 120 searches in wings of all sizes and 24
-in the whole palace took this long, without the time that a model needs for the question:
+| Drawers | How they are searched |
+| --- | --- |
+| Up to 10,000 | All are compared, so none is missed |
+| Up to 250,000 | All are compared, on several cores |
+| More | With the vector index, which looks further than in a search of the whole palace |
 
-| | Median | 95th percentile | Slowest |
-| --- | --- | --- | --- |
-| In a wing | 42 ms | 398 ms | 588 ms |
-| In a wing of 100,000 to 250,000 drawers | 335 ms | 566 ms | 588 ms |
-| In a wing, right after PostgreSQL started | 236 ms | 2.1 s | 4.7 s |
-| In the whole palace | 22 ms | 35 ms | 38 ms |
+This is how 120 searches in wings did, and 24 in the whole palace, with 8.4 million drawers in 1,600 wings
+and a `binary` index. The times leave out what a model needs for the question. The last column is how
+many of the 5 closest drawers were found.
 
-In wings they found 96% of the 5 closest drawers, and in the whole palace 53%. That is worse than in the
-table above, probably because these made-up vectors form groups that hardly touch. `--exact` shows how
-the index does with yours.
+| Drawers in the wing | Searches | Median | 95th percentile | Slowest | Found |
+| --- | --- | --- | --- | --- | --- |
+| under 10,000 | 48 | 8 ms | 30 ms | 34 ms | 100% |
+| 10,000 to 100,000 | 24 | 57 ms | 178 ms | 202 ms | 100% |
+| 100,000 to 250,000 | 21 | 335 ms | 566 ms | 588 ms | 100% |
+| 600,000 to 1.26 million, with the index | 27 | 81 ms | 131 ms | 145 ms | 83% |
+| All wings | 120 | 42 ms | 398 ms | 588 ms | 96% |
+| The whole palace | 24 | 22 ms | 35 ms | 38 ms | 53% |
+
+- **Why 250,000.** In wings of 100,000 to 250,000 drawers the index took at most 351 ms, but found only 55%
+  of the closest drawers. Most of what it comes across there is in other wings.
+- **Why RustyPalace decides, and not PostgreSQL.** PostgreSQL cannot tell how many drawers a wing has from
+  a filter on `metadata`. It expected 840 in a wing of 118,348, and read all of it on one core. Before, the
+  slowest of these searches took 682 ms, and 78% of the closest drawers were found.
+- **It needs the counts that the triggers keep.** Without them, as when the role may not create triggers,
+  PostgreSQL decides. It also does so in a wing above 250,000 when the search names a file or dates as well.
+- **`max_parallel_workers_per_gather` sets how many cores one search may use.** PostgreSQL's default of 2 adds
+  two to the first, and was used here. When no cores are free, the search runs on one. Wings of 100,000
+  to 250,000 drawers then took up to 0.8 seconds.
+- **`--ef-search` does not change a search in a larger wing**, which always uses 1,000, the most that
+  pgvector allows. `--exact` compares all drawers, also there.
+- **The first searches after PostgreSQL starts are slow**, because the drawers are read from the disk. The
+  median was 236 ms, and the slowest took 4.7 s.
+- **The index finds less here than in the table above**, probably because these made-up vectors form
+  groups that hardly touch. Compare some searches with and without `--exact` to see how it does with yours.
 
 ## Adding and deleting many drawers
 

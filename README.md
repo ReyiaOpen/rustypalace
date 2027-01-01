@@ -478,7 +478,8 @@ unencrypted database can sign in its name.
 Filters always run inside PostgreSQL. When an index returns too few rows, the search is repeated
 without it, so a narrow filter does not lose results. `rustypalace --help` lists every setting.
 
-[Large palaces](docs/scale.md) has figures for 10 million drawers, and which index to choose.
+[Large palaces](docs/scale.md) has figures for 10 million drawers, which index to choose, and
+how fast searches in one wing are.
 
 Row-level security only protects against roles that are neither superusers nor marked `BYPASSRLS`.
 
