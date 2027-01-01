@@ -132,7 +132,7 @@ pub async fn stats(store: &Store) -> Result<Value> {
     Ok(json!({
         "total_rooms": rooms.len(),
         "total_room_instances": rooms.values().map(|r| r.wings.len()).sum::<usize>(),
-        "tunnel_rooms": tunnel_rooms, "explicit_tunnels": explicit, "total_edges": edges,
+        "tunnel_rooms": tunnel_rooms, "passive_tunnel_rooms": tunnel_rooms, "explicit_tunnels": explicit, "total_edges": edges,
         "total_connections": edges as i64 + explicit, "rooms_per_wing": per_wing,
         "top_tunnels": top,
     }))
@@ -160,7 +160,7 @@ fn tunnel(row: &Row) -> Value {
     json!({
         "id": row.get::<_, String>("id"), "source": end("source"), "target": end("target"),
         "label": row.get::<_, String>("label"), "kind": row.get::<_, String>("kind"),
-        "traversals": row.get::<_, i64>("traversals"),
+        "access_count": row.get::<_, i64>("traversals"),
         "created_at": row.get::<_, chrono::DateTime<chrono::Utc>>("created_at").to_rfc3339(),
     })
 }
@@ -307,7 +307,7 @@ async fn tunnels_of(store: &Store, wings: &[String], room: &str) -> Result<Vec<V
         let mut found = blocking(|| chroma.local.tunnels())?;
         found.retain(|t| ends(t).any(|end| is_at(end, wings, room)));
         let mut found: Vec<Value> = found.iter().map(links::shown).collect();
-        found.sort_by_key(|t| std::cmp::Reverse(t["traversals"].as_i64()));
+        found.sort_by_key(|t| std::cmp::Reverse(t["access_count"].as_i64()));
         return Ok(found);
     }
     let sql = "SELECT * FROM rustypalace.tunnels WHERE palace = $1

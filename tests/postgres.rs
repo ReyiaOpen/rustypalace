@@ -445,10 +445,10 @@ async fn agents_hand_over_work() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     let made = call(&p, "mempalace_task_create", task.clone()).await;
     let (event, waited) = waiting.await.unwrap();
-    assert_eq!(event["events"][0]["id"], made["event"]["id"]);
+    assert_eq!(event["events"][0]["id"], made["task"]["id"]);
     assert!(waited < Duration::from_millis(1700), "the notification did not wake it: {waited:?}");
 
-    let id = made["event"]["id"].clone();
+    let id = made["task"]["id"].clone();
     let ack = json!({"event_id": id, "from_agent": "bo", "status": "claimed"});
     let ack = call(&p, "mempalace_event_ack", ack).await;
     assert_eq!(ack["event"]["to_agent"], "ana");
@@ -480,12 +480,13 @@ async fn sessions_are_saved_and_read_back() {
             {"wing": "app", "room": "db", "content": "use pgvector for search"},
             {"wing": "app", "room": "db", "content": "use pgvector for search!"},
             {"wing": "../x", "room": "db", "content": "bad wing here"},
+            {"wing": "app"},
         ],
         "diary": {"agent_name": "Claude", "entry": long},
     });
     let saved = call(&p, "mempalace_checkpoint", args).await;
-    let counts = ["filed", "duplicates", "errors"].map(|k| saved[k].as_i64().unwrap());
-    assert_eq!(counts, [1, 1, 1], "{saved}");
+    let counts = ["added", "duplicates", "errors"].map(|k| saved[k].as_array().unwrap().len());
+    assert_eq!(counts, [1, 1, 2], "{saved}");
     call(&p, "mempalace_diary_write", json!({"agent_name": "claude", "content": "day two"})).await;
     let read = call(&p, "mempalace_diary_read", json!({"agent_name": "CLAUDE"})).await;
     assert_eq!(read["entries"][0]["content"], "day two");
@@ -522,6 +523,7 @@ async fn rooms_are_linked_across_wings() {
                      "target_room": "garden"});
     assert!(fails(&p, "mempalace_create_tunnel", bad).await.contains("does not exist"));
     call(&p, "mempalace_delete_tunnel", json!({"tunnel_id": made["id"]})).await;
+    fails(&p, "mempalace_delete_tunnel", json!({"tunnel_id": made["id"]})).await;
     assert_eq!(call(&p, "mempalace_list_tunnels", json!({})).await, json!([]));
 }
 
@@ -633,9 +635,10 @@ async fn mining_follows_the_files() {
 
     std::fs::remove_file(root.join("notes.md")).unwrap();
     let report = call(&p, "mempalace_sync", json!({"project_dir": root})).await;
-    assert_eq!((&report["matching_drawers"], &report["deleted"]), (&json!(1), &json!(0)));
+    assert_eq!((&report["missing"], &report["removed_drawers"]), (&json!(1), &json!(0)));
+    assert_eq!(report["by_source"][root.join("notes.md").to_str().unwrap()], 1, "{report}");
     let report = call(&p, "mempalace_sync", json!({"project_dir": root, "apply": true})).await;
-    assert_eq!(report["deleted"], 1);
+    assert_eq!(report["removed_drawers"], 1);
     let missing = json!({"project_dir": "/no/such/disk", "apply": true});
     fails(&p, "mempalace_sync", missing).await;
 }
@@ -657,7 +660,7 @@ async fn transcripts_are_mined() {
     std::fs::remove_file(&file).unwrap();
     let report =
         call(&p, "mempalace_sync", json!({"project_dir": dir.path(), "apply": true})).await;
-    assert_eq!(report["deleted"], 0, "transcripts outlive their files");
+    assert_eq!(report["removed_drawers"], 0, "transcripts outlive their files");
 }
 
 #[tokio::test]

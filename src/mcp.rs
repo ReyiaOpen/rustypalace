@@ -60,6 +60,7 @@ fn list(description: &str, items: Value) -> Value {
 
 const BATCH: &str = "mempalace_batch_upsert";
 const REPLACE: &str = "mempalace_replace_source";
+const CHECKPOINT: &str = "mempalace_checkpoint";
 
 const STATUSES: &[&str] =
     &["open", "claimed", "ready", "applied", "blocked", "failed", "superseded"];
@@ -102,7 +103,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             "status": choice("Only this status", STATUSES),
             "since_event_id": text("Only events after this one. Use it to resume"),
             "since_created_at": text("Only events created at or after this UTC time"),
-            "limit": int("Most events to return (default 50)", 1, Some(500)),
+            "limit": json!({"type": "integer", "minimum": 1, "description": "Most events to return, up to 500 (default 50)"}),
         })
     };
     let with = |mut base: Value, extra: Value| {
@@ -220,7 +221,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             &["start_room"],
             json!({
                 "start_room": text("Room to start from"),
-                "max_hops": int("Steps to take (default 2)", 0, Some(10)),
+                "max_hops": json!({"type": "integer", "description": "Steps to take, up to 10 (default 2)"}),
             }),
         ),
         spec(
@@ -307,6 +308,8 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "before": text(&format!("Only drawers filed before this {when}")),
                 "max_distance": number("Drop results further than this cosine distance (0 is identical, 2 is opposite)"),
                 "candidate_strategy": choice("vector searches by meaning (default), lexical by words, and union by both", &["vector", "union", "lexical"]),
+                "query_task": choice("What the query looks for. Searches are general", &["search"]),
+                "context": text("Background of the search. It does not change the results"),
                 "include_media": flag("Also find images, audio and video that were mined, by their meaning"),
             }),
         ),
@@ -334,7 +337,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             }),
         ),
         spec(
-            "mempalace_checkpoint",
+            CHECKPOINT,
             Write,
             "Save a session in one call: files each item that is not a duplicate, then writes a diary entry.",
             &["items"],
@@ -495,7 +498,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             &["agent_name"],
             json!({
                 "agent_name": text("Your name"),
-                "last_n": int("Entries to read (default 10)", 1, Some(100)),
+                "last_n": json!({"type": "integer", "description": "Entries to read, up to 100 (default 10)"}),
                 "wing": text("Wing to read from (default: all)"),
             }),
         ),
@@ -583,7 +586,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             with(
                 event_filters(),
                 json!({
-                    "timeout_ms": int("Longest wait in milliseconds (default 60000)", 0, Some(300_000)),
+                    "timeout_ms": json!({"type": "integer", "description": "Longest wait in milliseconds, up to 300000 (default 60000)"}),
                 }),
             ),
         ),
@@ -643,33 +646,78 @@ pub fn find(name: &str) -> Option<&'static ToolSpec> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
-/// Checks arguments against a schema, for the keywords the tools use.
-fn check(schema: &Value, value: &Value, path: &str) -> Result<()> {
-    let matches = match schema["type"].as_str() {
-        Some("string") => value.is_string(),
-        Some("boolean") => value.is_boolean(),
-        Some("number") => value.is_number(),
-        Some("integer") => value.is_i64() || value.is_u64(),
-        Some("array") => value.is_array(),
-        Some("object") => value.is_object(),
+/// Switches that widen what is read. A sloppy value must not turn them on.
+const STRICT: &[&str] =
+    &["include_media", "include_subagents", "include_ignored", "keep_wing", "no_gitignore"];
+
+/// Reads a value that a client sent in another type, such as "5" or 5.0 for 5.
+fn convert(kind: &str, value: &Value) -> Option<Value> {
+    let text = value.as_str().map(str::trim);
+    match kind {
+        "integer" => match text {
+            Some(text) => text.parse::<i64>().ok().map(Value::from),
+            // Up to 2^53 every whole number has a float of its own.
+            None => value
+                .as_f64()
+                .filter(|f| f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0)
+                .map(|f| Value::from(f as i64)),
+        },
+        "number" => text?.parse::<f64>().ok().filter(|f| f.is_finite()).map(Value::from),
+        "boolean" => match text.map(str::to_ascii_lowercase).as_deref() {
+            Some("true" | "yes" | "on" | "1") => Some(true.into()),
+            Some("false" | "no" | "off" | "0") => Some(false.into()),
+            Some(_) => None,
+            None => value.as_i64().filter(|n| matches!(n, 0 | 1)).map(|n| (n == 1).into()),
+        },
+        "string" => value.is_i64().then(|| value.to_string().into()),
+        "array" | "object" => serde_json::from_str(text?).ok(),
+        _ => None,
+    }
+}
+
+/// Checks a value against a schema, for the keywords the tools use, and turns what was sent in
+/// another type into the right one, unless it has to be `exact`.
+fn fit(schema: &Value, value: &mut Value, path: &str, exact: bool) -> Result<()> {
+    let kind = schema["type"].as_str().unwrap_or_default();
+    let matches = |value: &Value| match kind {
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "number" => value.is_number(),
+        "integer" => value.is_i64(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
         _ => true,
     };
-    if !matches {
-        bail!("{path} must be of type {}", schema["type"].as_str().unwrap_or("any"));
+    if !matches(value) {
+        let converted = if exact || STRICT.contains(&path) { None } else { convert(kind, value) };
+        *value = converted
+            .filter(|v| matches(v))
+            .with_context(|| format!("{path} must be of type {kind}"))?;
     }
     if let Some(allowed) = schema["enum"].as_array().filter(|a| !a.contains(value)) {
         let names: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
         bail!("{path} must be one of: {}", names.join(", "));
+    }
+    if let Some(n) = value.as_i64() {
+        if let Some(min) = schema["minimum"].as_i64().filter(|min| n < *min) {
+            bail!("{path} must be at least {min}, not {n}");
+        }
+        if let Some(max) = schema["maximum"].as_i64().filter(|max| n > *max) {
+            bail!("{path} must be at most {max}, not {n}");
+        }
     }
     if let Some(max) = schema["maxLength"].as_u64()
         && value.as_str().is_some_and(|s| s.chars().count() as u64 > max)
     {
         bail!("{path} must be at most {max} characters");
     }
-    for item in value.as_array().filter(|_| schema["items"].is_object()).into_iter().flatten() {
-        check(&schema["items"], item, &format!("each item of {path}"))?;
+    if let Some(items) = value.as_array_mut().filter(|_| schema["items"].is_object()) {
+        for item in items {
+            fit(&schema["items"], item, &format!("each item of {path}"), exact)?;
+        }
     }
-    let (Some(object), Some(properties)) = (value.as_object(), schema["properties"].as_object())
+    let (Some(object), Some(properties)) =
+        (value.as_object_mut(), schema["properties"].as_object())
     else {
         return Ok(());
     };
@@ -680,7 +728,7 @@ fn check(schema: &Value, value: &Value, path: &str) -> Result<()> {
     }
     for (key, value) in object {
         match properties.get(key) {
-            Some(s) => check(s, value, key)?,
+            Some(s) => fit(s, value, key, exact)?,
             None if schema["additionalProperties"] == false => bail!("unknown argument {key}"),
             None => {}
         }
@@ -688,25 +736,31 @@ fn check(schema: &Value, value: &Value, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_call(tool: &ToolSpec, args: &Map<String, Value>) -> Result<()> {
+fn fit_call(tool: &ToolSpec, mut args: Map<String, Value>) -> Result<Map<String, Value>> {
+    // Some clients send null for arguments they leave out.
+    args.retain(|_, v| !v.is_null());
     let mut schema = Value::Object(tool.schema.clone());
-    if [BATCH, REPLACE].contains(&tool.name) {
-        // They check each drawer by itself, so that a bad one does not keep out the others.
-        schema["properties"]["drawers"]["items"] = Value::Null;
+    for (name, list) in [(BATCH, "drawers"), (REPLACE, "drawers"), (CHECKPOINT, "items")] {
+        if tool.name == name {
+            // It checks each drawer by itself, so that a bad one does not keep out the others.
+            schema["properties"][list]["items"] = Value::Null;
+        }
     }
-    check(&schema, &Value::Object(args.clone()), "arguments")
+    let mut args = Value::Object(args);
+    fit(&schema, &mut args, "arguments", false)?;
+    let Value::Object(args) = args else { bail!("arguments must be of type object") };
+    Ok(args)
 }
 
-/// Checks one drawer of a batch.
-pub fn check_drawer(drawer: &Value) -> Result<()> {
+/// Checks one drawer of a batch. A program sent it, so a value of another type is a mistake.
+pub fn check_drawer(drawer: &mut Value) -> Result<()> {
     let batch = find(BATCH).context("there is no such tool")?;
-    check(&batch.schema["properties"]["drawers"]["items"], drawer, "a drawer")
+    fit(&batch.schema["properties"]["drawers"]["items"], drawer, "a drawer", true)
 }
 
 /// What is wrong with a tool's arguments, if anything. Tools that do not exist are not checked.
-pub fn explain(name: &str, mut args: Map<String, Value>) -> Option<String> {
-    args.retain(|_, v| !v.is_null());
-    check_call(find(name)?, &args).err().map(|e| format!("{e:#}"))
+pub fn explain(name: &str, args: Map<String, Value>) -> Option<String> {
+    fit_call(find(name)?, args).err().map(|e| format!("{e:#}"))
 }
 
 /// Checks access and arguments, then runs a tool.
@@ -720,9 +774,7 @@ pub async fn run(
     if tool.writes() && !access.write {
         bail!("this key can only read, and {name} writes");
     }
-    // Some clients send null for arguments they leave out.
-    let args: Map<String, Value> = args.into_iter().filter(|(_, v)| !v.is_null()).collect();
-    check_call(tool, &args)?;
+    let args = fit_call(tool, args)?;
     let _writing = tool.writes().then(|| palace.writing());
     palace.call(name, args, access).await
 }
@@ -794,7 +846,7 @@ impl ServerHandler for Server {
             Ok(value) => CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
             Err(error) => {
                 tracing::warn!(tool = %request.name, "{error:#}");
-                let body = json!({"error": format!("{error:#}")});
+                let body = json!({"success": false, "error": format!("{error:#}")});
                 CallToolResult::error(vec![ContentBlock::text(body.to_string())])
             }
         };
@@ -809,12 +861,38 @@ mod tests {
     #[test]
     fn schemas_are_checked() {
         let schema = Value::Object(find("mempalace_search").unwrap().schema.clone());
-        let try_args = |v: Value| check(&schema, &v, "arguments");
+        let try_args = |mut v: Value| fit(&schema, &mut v, "arguments", false).map(|()| v);
         assert!(try_args(json!({"query": "x", "limit": 3})).is_ok());
         assert!(try_args(json!({})).is_err());
-        assert!(try_args(json!({"query": 1})).is_err());
+        assert!(try_args(json!({"query": {}})).is_err());
+        assert!(try_args(json!({"query": "x", "limit": 101})).is_err());
         assert!(try_args(json!({"query": "x", "wnig": "y"})).is_err());
         assert!(try_args(json!({"query": "x".repeat(251)})).is_err());
         assert!(try_args(json!({"query": "x", "candidate_strategy": "magic"})).is_err());
+        // Only a real `true` opens the search to other files.
+        assert!(try_args(json!({"query": "x", "include_media": "true"})).is_err());
+    }
+
+    #[test]
+    fn values_of_another_type_are_converted() {
+        let fits = |kind: &str, value: Value| {
+            let mut value = value;
+            fit(&json!({"type": kind}), &mut value, "x", false).ok().map(|()| value)
+        };
+        for five in [json!(5), json!(5.0), json!("5"), json!(" 5 ")] {
+            assert_eq!(fits("integer", five), Some(json!(5)));
+        }
+        for bad in [json!(5.5), json!("5.5"), json!(true), json!(""), json!(u64::MAX), json!(1e300)]
+        {
+            assert_eq!(fits("integer", bad), None);
+        }
+        assert_eq!(fits("number", json!("0.5")), Some(json!(0.5)));
+        assert_eq!(fits("number", json!("NaN")), None);
+        assert_eq!(fits("boolean", json!("False")), Some(json!(false)));
+        assert_eq!(fits("boolean", json!(1)), Some(json!(true)));
+        assert_eq!(fits("boolean", json!("perhaps")), None);
+        assert_eq!(fits("string", json!(7)), Some(json!("7")));
+        assert_eq!(fits("array", json!("[\"a\"]")), Some(json!(["a"])));
+        assert_eq!(fits("object", json!("[1]")), None);
     }
 }

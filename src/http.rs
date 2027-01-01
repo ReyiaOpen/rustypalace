@@ -8,14 +8,16 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Response, Sse, sse};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use futures_util::StreamExt;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::mcp::{self, Server};
@@ -33,8 +35,13 @@ pub struct HttpOptions {
     pub allow_files: bool,
 }
 
+/// Event streams that may be open at once. Each holds a connection and looks for news.
+const MAX_STREAMS: usize = 64;
+
 struct Shared {
     palace: Arc<Palace>,
+    streams: Arc<Semaphore>,
+    stop: CancellationToken,
     options: HttpOptions,
     hosts: Vec<String>,
 }
@@ -123,6 +130,37 @@ async fn sync(
     }
 }
 
+/// Sends events as they are added, as server-sent events.
+async fn events(
+    State(s): State<Arc<Shared>>,
+    headers: HeaderMap,
+    Query(mut filters): Query<Map<String, Value>>,
+) -> Response {
+    let Ok(place) = s.streams.clone().try_acquire_owned() else {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "too many event streams are open");
+    };
+    // A client that lost its connection says where it was, and asks for the same address again.
+    if let Some(last) = headers.get("last-event-id").and_then(|h| h.to_str().ok()) {
+        filters.insert("since_event_id".into(), last.into());
+    }
+    // As in Python MemPalace, this names the writer here, unlike in the tools.
+    if let Some(from) = filters.remove("from_agent") {
+        filters.entry("writer").or_insert(from);
+    }
+    let found = match s.palace.clone().follow_events(filters).await {
+        Ok(found) => found,
+        Err(error) => return refuse(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+    };
+    let frames = found.map(move |event| {
+        let _open = &place;
+        // A line break would end the field.
+        let id = event["id"].as_str().unwrap_or_default().replace(['\r', '\n', '\0'], " ");
+        sse::Event::default().id(id).event("logstream").json_data(&event)
+    });
+    let frames = frames.take_until(s.stop.clone().cancelled_owned());
+    Sse::new(frames).keep_alive(sse::KeepAlive::default()).into_response()
+}
+
 async fn tool(
     State(s): State<Arc<Shared>>,
     Extension(access): Extension<Access>,
@@ -169,18 +207,25 @@ pub fn router(
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_max_request_body_bytes(MAX_BODY)
-        .with_cancellation_token(stop);
+        .with_cancellation_token(stop.clone());
     let server = Server::new(palace.clone(), Access { write: false, files: false });
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
         config,
     );
-    let shared = Arc::new(Shared { palace, options, hosts });
+    let shared = Arc::new(Shared {
+        palace,
+        streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+        stop,
+        options,
+        hosts,
+    });
     Ok(Router::new()
         .route_service("/mcp", service)
         .route("/api/tools/{name}", post(tool))
         .route("/sync/{path}", get(sync))
+        .route("/logstream/stream", get(events))
         .layer(from_fn_with_state(shared.clone(), guard))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .route("/healthz", get(health))

@@ -91,7 +91,7 @@ pub(super) fn judge<'a>(
     let mut seen = HashSet::new();
     // Of tunnels that link the same things, the one that was followed most stays.
     let mut order: Vec<&Value> = tunnels.iter().collect();
-    order.sort_by_key(|t| std::cmp::Reverse(t["traversals"].as_i64()));
+    order.sort_by_key(|t| std::cmp::Reverse(t["access_count"].as_i64()));
     for tunnel in order {
         let sides = sides(tunnel);
         if sides.iter().any(|(_, r)| r.strip_prefix("entity:").is_some_and(is_generic)) {
@@ -228,7 +228,7 @@ mod tests {
     use super::*;
 
     fn tunnel(a: (&str, &str), b: (&str, &str), traversals: i64) -> Value {
-        json!({"id": format!("{a:?}{b:?}"), "traversals": traversals,
+        json!({"id": format!("{a:?}{b:?}"), "access_count": traversals,
                "source": {"wing": a.0, "room": a.1}, "target": {"wing": b.0, "room": b.1}})
     }
 
