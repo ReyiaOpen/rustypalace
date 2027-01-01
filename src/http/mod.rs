@@ -5,6 +5,7 @@ mod tls;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use axum::body::Body;
@@ -288,6 +289,9 @@ pub fn router(
         .with_state(shared))
 }
 
+/// How long requests may still take when the server is asked to stop.
+const GRACE: Duration = Duration::from_secs(5);
+
 /// Answers the clients of one address until the server stops.
 async fn answer<L>(listener: L, app: Router, stop: CancellationToken) -> Result<()>
 where
@@ -296,7 +300,13 @@ where
     // A wrapped listener is one whose clients' addresses axum passes on, whatever it is.
     let listener = listener.tap_io(|_| {});
     let app = app.into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app).with_graceful_shutdown(stop.cancelled_owned()).await?;
+    let serving = axum::serve(listener, app).with_graceful_shutdown(stop.clone().cancelled_owned());
+    tokio::select! {
+        done = serving => done?,
+        () = async { stop.cancelled().await; tokio::time::sleep(GRACE).await } => {
+            tracing::info!("stopped before every request was answered");
+        }
+    }
     Ok(())
 }
 

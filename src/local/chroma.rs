@@ -13,9 +13,9 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use super::filter::{Params, Plan, to_sql};
+use super::filter::{Params, Plan, leads, to_sql};
 use super::index::{Index, floats};
-use super::{Local, lock::Turn, sync};
+use super::{Local, counts, lock::Turn, sync};
 use crate::cache::Cache;
 use crate::embed::{GEMMA_NAME, MINILM_NAME};
 use crate::held::{Changes, Fresh};
@@ -29,7 +29,7 @@ pub const DOCUMENT: &str = "chroma:document";
 /// Chroma cannot store a drawer without metadata, so MemPalace writes this instead.
 const EMPTY: &str = "_repaired_empty_meta";
 /// Rows that mark a mined file. Not memories.
-const BOOKKEEPING: &str = "EXISTS (SELECT 1 FROM embedding_metadata b WHERE b.id = e.id
+pub const BOOKKEEPING: &str = "EXISTS (SELECT 1 FROM embedding_metadata b WHERE b.id = e.id
     AND b.key IN ('ingest_mode', 'is_sentinel') AND CASE b.key
         WHEN 'ingest_mode' THEN b.string_value = 'registry'
         ELSE COALESCE(b.bool_value, 0) <> 0 OR COALESCE(b.int_value, 0) <> 0
@@ -80,6 +80,8 @@ pub struct Parts {
     pub dimension: Option<usize>,
     /// Whether this version of the database has a table for lists.
     lists: bool,
+    /// Whether counts of its rows are kept.
+    counted: bool,
 }
 
 impl Parts {
@@ -173,7 +175,7 @@ impl Local {
         let (mut db, lists) = self.create()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let done = work(&tx, lists)?;
-        tx.commit()?;
+        self.commit(tx)?;
         drop(writing);
         Ok((done, turn))
     }
@@ -185,6 +187,7 @@ fn prepare(db: &Connection) -> Result<()> {
     db.execute_batch(
         "PRAGMA foreign_keys = OFF; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;",
     )?;
+    db.execute_batch(counts::PENDING)?;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     db.create_scalar_function("instant", 1, flags, |f| {
         let text = f.get_raw(0).as_str_or_null().unwrap_or_default().unwrap_or_default();
@@ -279,6 +282,8 @@ pub fn put_right(db: &Connection, parts: &Parts) -> Result<bool> {
 }
 
 pub fn set_applied(db: &Connection, segment: &str, number: i64) -> Result<()> {
+    db.prepare_cached("INSERT OR IGNORE INTO begun VALUES (?1, ?2)")?
+        .execute((segment, applied(db, segment)?))?;
     let sql = "INSERT INTO max_seq_id (segment_id, seq_id) VALUES (?1, ?2)
                ON CONFLICT (segment_id) DO UPDATE SET seq_id = excluded.seq_id";
     db.execute(sql, (segment, number))?;
@@ -298,6 +303,7 @@ pub fn find(db: &Connection, name: &str, lists: bool) -> Result<Option<Parts>> {
             table: r.get(2)?,
             vectors: r.get(3)?,
             lists,
+            counted: holds_drawers(name),
         })
     };
     Ok(db.query_row(sql, [name], parts).optional()?)
@@ -349,8 +355,9 @@ fn create(tx: &Connection, name: &str, function: Option<&Value>, lists: bool) ->
             }}}},
         },
     });
-    let id = uuid;
-    let parts = Parts { collection: id(), table: id(), vectors: id(), dimension: None, lists };
+    let (id, counted) = (uuid, holds_drawers(name));
+    let parts =
+        Parts { collection: id(), table: id(), vectors: id(), dimension: None, lists, counted };
     tx.execute(
         "INSERT INTO collections (id, name, dimension, database_id, config_json_str, schema_str)
          SELECT ?1, ?2, NULL, id, '{}', ?3 FROM databases WHERE name = 'default_database' LIMIT 1",
@@ -412,6 +419,12 @@ fn storable(value: &Value, lists: bool) -> Value {
     }
 }
 
+/// The number of a stored drawer.
+fn row_of(db: &Connection, parts: &Parts, id: &str) -> Result<Option<i64>> {
+    let sql = "SELECT id FROM embeddings WHERE segment_id = ?1 AND embedding_id = ?2";
+    Ok(db.prepare_cached(sql)?.query_row((&parts.table, id), |r| r.get(0)).optional()?)
+}
+
 /// Carries out one queued write in Chroma's tables, as Chroma does.
 fn apply(
     db: &Connection,
@@ -440,6 +453,16 @@ fn apply(
              RETURNING id"
         }
     };
+    // Chroma ignores an addition of a drawer that is there.
+    let old = if kind_ == Kind::Add { None } else { row_of(db, parts, id)? };
+    // Whether the counts can change.
+    let moves = parts.counted
+        && (old.is_none()
+            || kind_ == Kind::Delete
+            || counts::KEYS.iter().any(|key| changes.contains_key(*key)));
+    if let Some(old) = old.filter(|_| moves) {
+        counts::note(db, &parts.table, old, -1)?;
+    }
     let row: Option<i64> =
         db.prepare_cached(sql)?.query_row((&parts.table, id, number), |r| r.get(0)).optional()?;
     let Some(row) = row else { return Ok(false) };
@@ -491,6 +514,9 @@ fn apply(
                 .execute((row, text))?;
             }
         }
+    }
+    if moves {
+        counts::note(db, &parts.table, row, 1)?;
     }
     Ok(true)
 }
@@ -608,13 +634,7 @@ impl<'a> Writer<'a> {
 
     /// The keys that a stored drawer has, or `None` when it is not stored.
     fn keys(&self, id: &str) -> Result<Option<Vec<String>>> {
-        let sql = "SELECT id FROM embeddings WHERE segment_id = ?1 AND embedding_id = ?2";
-        let row: Option<i64> = self
-            .db
-            .prepare_cached(sql)?
-            .query_row((&self.parts.table, id), |r| r.get(0))
-            .optional()?;
-        let Some(row) = row else { return Ok(None) };
+        let Some(row) = row_of(self.db, &self.parts, id)? else { return Ok(None) };
         let sql = match self.parts.lists {
             true => {
                 "SELECT key FROM embedding_metadata WHERE id = ?1
@@ -719,8 +739,8 @@ impl Collection {
         Ok(())
     }
 
-    fn holds_drawers(&self) -> bool {
-        ![SUMMARIES, "mempalace_closets", "mempalace_assets"].contains(&self.name.as_str())
+    pub fn holds_drawers(&self) -> bool {
+        holds_drawers(&self.name)
     }
 
     /// Brings the vector index up to date when enough writes wait for it.
@@ -857,6 +877,11 @@ impl Collection {
                 };
                 let mut p = Params::default();
                 let segment = p.push(writer.parts.table.clone());
+                let inside = match change.rows {
+                    Rows::Sources(_) => found_in(&segment),
+                    Rows::All if !leads(change.filter).is_empty() => found_in(&segment),
+                    _ => format!("e.segment_id = {segment}"),
+                };
                 let mut filter = to_sql(change.filter, Plan::Find, &mut p)?;
                 match change.rows {
                     Rows::All => {}
@@ -871,7 +896,7 @@ impl Collection {
                 }
                 let sql = format!(
                     "SELECT e.embedding_id, NOT {BOOKKEEPING} FROM embeddings e
-                     WHERE e.segment_id = {segment} AND {filter}"
+                     WHERE {inside} AND {filter}"
                 );
                 let mut find = tx.prepare(&sql)?;
                 let found: Vec<(String, bool)> = find
@@ -907,6 +932,10 @@ fn embedding_function(model: &str) -> Option<Value> {
     })
 }
 
+fn holds_drawers(collection: &str) -> bool {
+    ![SUMMARIES, "mempalace_closets", "mempalace_assets"].contains(&collection)
+}
+
 /// Compares the names that the two programs have for the same models.
 fn same_model(a: &str, b: &str) -> bool {
     let common = |name: &str| match name {
@@ -915,6 +944,13 @@ fn same_model(a: &str, b: &str) -> bool {
         other => other.to_owned(),
     };
     common(a) == common(b)
+}
+
+/// Whether drawer `e`, which another condition finds by its number, is in a segment. Without the
+/// `+`, SQLite goes through the ids of the whole segment instead, to have them in order or because
+/// it takes that for quicker.
+fn found_in(segment: &str) -> String {
+    format!("+e.segment_id = {segment}")
 }
 
 fn from_sources(sources: &[String], p: &mut Params) -> String {
@@ -941,9 +977,9 @@ fn value_of(row: &Row<'_>, at: usize) -> rusqlite::Result<Value> {
 }
 
 /// A collection as it is at one moment.
-struct Reader {
-    db: Connection,
-    parts: Parts,
+pub struct Reader {
+    pub db: Connection,
+    pub parts: Parts,
 }
 
 impl Reader {
@@ -951,7 +987,12 @@ impl Reader {
     fn covers(&self, query: &Query, plan: Plan, p: &mut Params) -> Result<String> {
         let segment = p.push(self.parts.table.clone());
         let mut sql = match plan {
-            Plan::Find => format!("e.segment_id = {segment} AND NOT {}", bookkeeping(&segment)),
+            Plan::Find if query.filter.as_ref().is_some_and(|f| !leads(f).is_empty()) => {
+                format!("{} AND NOT {}", found_in(&segment), bookkeeping(&segment))
+            }
+            Plan::Find | Plan::Page => {
+                format!("e.segment_id = {segment} AND NOT {}", bookkeeping(&segment))
+            }
             Plan::Check => format!("e.segment_id = {segment} AND NOT {BOOKKEEPING}"),
         };
         if let Some(filter) = &query.filter {
@@ -967,6 +1008,20 @@ impl Reader {
             sql += &format!(" AND e.embedding_id > {}", p.push(after.clone()));
         }
         Ok(sql)
+    }
+
+    /// Whether a filter covers so few drawers that to sort them takes no time.
+    fn is_narrow(&self, query: &Query) -> Result<bool> {
+        let mut find = self.db.prepare(
+            "SELECT count(*) < ?2 FROM (SELECT 1 FROM json_each(?1) v CROSS JOIN embedding_metadata m
+                 WHERE m.key = v.value ->> 0 AND m.string_value = v.value ->> 1 LIMIT ?2)",
+        )?;
+        for any in query.filter.iter().flat_map(leads) {
+            if find.query_row((serde_json::to_string(&any)?, FEW as i64 / 10), |r| r.get(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The wings and rooms of the memories under `filter`, by id.
@@ -1181,7 +1236,7 @@ fn counted(drawers: Vec<Drawer>, tokens: &[String]) -> Vec<(usize, Drawer)> {
 }
 
 /// The text of a drawer's metadata value.
-fn field(key: &str, p: &mut Params) -> String {
+pub fn field(key: &str, p: &mut Params) -> String {
     let key = p.push(key.to_owned());
     format!(
         "(SELECT CAST(COALESCE(f.string_value, CASE f.bool_value WHEN 1 THEN 'true'
@@ -1192,7 +1247,7 @@ fn field(key: &str, p: &mut Params) -> String {
 
 impl Collection {
     /// Opens the collection for reading. `None` when nothing was ever filed there.
-    fn read(&self) -> Result<Option<Reader>> {
+    pub fn read(&self) -> Result<Option<Reader>> {
         let Some((mut db, lists)) = self.local.chroma()? else { return Ok(None) };
         let Some(parts) = find(&db, &self.name, lists)? else { return Ok(None) };
         let waiting = "SELECT EXISTS (SELECT 1 FROM embeddings_queue
@@ -1201,7 +1256,7 @@ impl Collection {
         if db.query_row(waiting, (parts.topic(), done), |r| r.get(0))? {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             catch_up(&tx, &parts)?;
-            tx.commit()?;
+            self.local.commit(tx)?;
         }
         // Everything that is read sees the database as it is now.
         db.execute_batch("BEGIN")?;
@@ -1286,10 +1341,11 @@ impl Collection {
         let mut p = Params::default();
         let (segment, source) = (p.push(r.parts.table.clone()), p.push(source.to_owned()));
         let sql = format!(
-            "SELECT e.id, e.embedding_id FROM embeddings e WHERE e.segment_id = {segment}
+            "SELECT e.id, e.embedding_id FROM embeddings e WHERE {}
              AND e.id IN (SELECT m.id FROM embedding_metadata m
                           WHERE m.key = 'source_file' AND m.string_value = {source})
-             ORDER BY e.embedding_id"
+             ORDER BY e.embedding_id",
+            found_in(&segment)
         );
         r.drawers(&sql, &p)
     }
@@ -1302,7 +1358,7 @@ impl Collection {
         let Some(r) = self.read()?.filter(|_| !sources.is_empty()) else { return Ok(vec![]) };
         let mut p = Params::default();
         let segment = p.push(r.parts.table.clone());
-        let filter = format!("e.segment_id = {segment} AND {}", from_sources(sources, &mut p));
+        let filter = format!("{} AND {}", found_in(&segment), from_sources(sources, &mut p));
         let sql = r.group(fields, &filter, &mut p, |f| f);
         r.count(fields.len(), &sql, &p)
     }
@@ -1329,7 +1385,8 @@ impl Collection {
             return r.drawers(&sql, &p);
         }
         let mut p = Params::default();
-        let filter = r.covers(query, Plan::Find, &mut p)?;
+        let page = limit.is_some() && !recent && !r.is_narrow(query)?;
+        let filter = r.covers(query, if page { Plan::Page } else { Plan::Find }, &mut p)?;
         let order = match recent {
             true => format!("instant({}) DESC NULLS LAST, ", field("filed_at", &mut p)),
             false => String::new(),

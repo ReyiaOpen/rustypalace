@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use clap::Parser;
 use rand::{Rng, SeedableRng};
@@ -169,6 +170,117 @@ async fn the_vector_index_follows_the_writes() {
     let left: Vec<_> = std::fs::read_dir(folder.join(".mempalace")).unwrap().collect();
     let is_index = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with("index-");
     assert!(!left.iter().any(|f| is_index(&f.as_ref().unwrap().file_name())), "{left:?}");
+}
+
+/// Counts every drawer, as the kept counts should have it.
+async fn truth(p: &Palace) -> BTreeMap<String, BTreeMap<String, i64>> {
+    let mut out: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    for (k, n) in p.store.group(&["wing", "room"], None).await.unwrap() {
+        out.entry(k[0].clone()).or_default().insert(k[1].clone(), n);
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_kept_counts_stay_true() {
+    let (_old, folder) = unpack();
+    let s = settings(&folder, &["--embedder", "hash"]);
+    let p = Arc::new(Palace::open(&s).await.unwrap());
+    let filed = |i: usize| {
+        let row = |k: usize| {
+            json!({"drawer_id": format!("{i}-{k}"), "wing": format!("w{}", k % 3),
+                   "room": format!("r{}", i % 2), "content": format!("text {i} {k}")})
+        };
+        json!({"drawers": (0..30).map(row).collect::<Vec<_>>()})
+    };
+    // Writers go on while the counting starts, also through another copy of the palace.
+    let mut writers = Vec::new();
+    for i in 0..8 {
+        let p = if i % 2 == 0 { p.clone() } else { Arc::new(Palace::open(&s).await.unwrap()) };
+        let rows = filed(i);
+        writers.push(tokio::spawn(async move {
+            call(&p, "mempalace_batch_upsert", rows).await;
+            for k in 0..3 {
+                let id = json!({"drawer_id": format!("{i}-{k}")});
+                call(&p, "mempalace_delete_drawer", id).await;
+            }
+            let moved = json!({"drawer_id": format!("{i}-7"), "wing": "Moved"});
+            call(&p, "mempalace_update_drawer", moved).await;
+        }));
+    }
+    for _ in 0..5 {
+        p.store.taxonomy().await.unwrap();
+    }
+    for w in writers {
+        w.await.unwrap();
+    }
+    let counted = p.store.taxonomy().await.unwrap();
+    assert_eq!(counted, truth(&p).await);
+    assert_eq!(counted["Moved"].values().sum::<i64>(), 8);
+
+    // Whether the counts include the last write without a new count.
+    let open = |path: &str| rusqlite::Connection::open(folder.join(path)).unwrap();
+    let segment: String = open("chroma.sqlite3")
+        .query_row(
+            "SELECT s.id FROM segments s JOIN collections c ON c.id = s.collection
+             WHERE c.name = 'mempalace_drawers' AND s.scope = 'METADATA'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let is_current = || {
+        let last: i64 = open("chroma.sqlite3")
+            .query_row("SELECT seq_id FROM max_seq_id WHERE segment_id = ?1", [&segment], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let (seen, upto): (i64, i64) = open(".mempalace/rustypalace-counts.sqlite3")
+            .query_row("SELECT seen, upto FROM counted WHERE segment = ?1", [&segment], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        (seen, upto) == (last, i64::MAX)
+    };
+    // A long entry has several rows, and lists count it once.
+    let long = json!({"wing": "w0", "room": "r0", "content": "long ".repeat(500)});
+    call(&p, "mempalace_add_drawer", long).await;
+    let same = filed(0)["drawers"][5].clone();
+    call(&p, "mempalace_batch_upsert", json!({"drawers": [same]})).await;
+    assert!(is_current());
+    assert_eq!(p.store.taxonomy().await.unwrap(), truth(&p).await);
+    for filter in [json!({}), json!({"wing": "W0"}), json!({"wing": "w0", "room": "r0"})] {
+        let mut all = filter.clone();
+        all["limit"] = 1000.into();
+        let all = call(&p, "mempalace_list_drawers", all).await;
+        assert_eq!(all["total"], all["count"], "{filter}");
+    }
+    let backup = folder.join("../backup");
+    p.store.chroma.as_ref().unwrap().local.copy_to(&backup).unwrap();
+    let before = p.store.taxonomy().await.unwrap();
+
+    // Another program queues a write, and carries out a second one itself.
+    let db = open("chroma.sqlite3");
+    let queue = "INSERT INTO embeddings_queue (operation, topic, id, metadata)
+                 SELECT ?1, topic, ?2, ?3 FROM embeddings_queue ORDER BY seq_id DESC LIMIT 1";
+    db.execute(queue, (1, "1-10", r#"{"wing": "queued"}"#)).unwrap();
+    let counted = p.store.taxonomy().await.unwrap();
+    assert_eq!(counted["queued"]["r1"], 1);
+    assert!(is_current());
+    db.execute_batch(&format!(
+        "UPDATE embedding_metadata SET string_value = 'theirs' WHERE key = 'wing'
+             AND id = (SELECT id FROM embeddings WHERE embedding_id = '1-11');
+         UPDATE max_seq_id SET seq_id = seq_id + 1 WHERE segment_id = '{segment}'"
+    ))
+    .unwrap();
+    assert!(!is_current());
+    let counted = p.store.taxonomy().await.unwrap();
+    assert_eq!(counted["theirs"]["r1"], 1);
+    assert_eq!(counted, truth(&p).await);
+    drop(db);
+
+    p.store.chroma.as_ref().unwrap().local.restore_from(&backup).unwrap();
+    assert_eq!(p.store.taxonomy().await.unwrap(), before);
+    assert_eq!(truth(&p).await, before);
 }
 
 #[tokio::test]

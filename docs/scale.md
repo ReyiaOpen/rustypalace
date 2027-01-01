@@ -160,7 +160,8 @@ and with Chroma. The same searches as above, with 8.4 million drawers:
   8.4 million drawers took 12.8 GB. It grows in small blocks, so it never needs room for a second copy.
 - **When memory gets short, it gives some back.** A tenth of the machine's memory, or of the limit of the
   container, stays free for other programs. `--keep-free GB` sets another size. Blocks of vectors then go, and
-  the storage compares the few of their drawers that come into question. They return when there is room. While
+  the storage compares the few of their drawers that come into question. They return when there is room. What
+  goes, the system gets back at once. The ids and one bit for each dimension stay. While
   another program took 5 GB within 8 seconds, the server went from 12 to 7 GB, and searches in a wing took
   129 ms at the median and 275 ms at most.
 - **It is ready soon.** 8.4 million drawers took 45 seconds when PostgreSQL's files were in memory. Until

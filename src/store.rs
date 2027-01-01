@@ -1677,6 +1677,11 @@ impl Store {
 
     pub async fn count(&self, query: &Query) -> Result<i64> {
         if let Some(chroma) = &self.chroma {
+            if !query.is_filtered()
+                && let Some((drawers, _)) = self.sums(None, None).await?
+            {
+                return Ok(drawers);
+            }
             return blocking(|| chroma.count(query));
         }
         if !self.exists().await? {
