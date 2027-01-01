@@ -130,7 +130,8 @@ pub struct Settings {
     pub pg_ca_file: Option<PathBuf>,
 
     /// HNSW candidate list size. pgvector's default is 40. A palace in Chroma uses four times as
-    /// many, because they cost little there.
+    /// many, because they cost little there. In PostgreSQL, a search in one wing of more than 250,000
+    /// drawers always uses 1000.
     #[arg(long, global = true, env = "RUSTYPALACE_EF_SEARCH", default_value_t = 100)]
     pub ef_search: u32,
     /// IVFFlat lists to visit. Unset uses the square root of the list count.

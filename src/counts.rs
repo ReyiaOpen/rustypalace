@@ -275,16 +275,27 @@ impl Store {
         wings: Option<&[String]>,
         room: Option<&str>,
     ) -> Result<Option<i64>> {
+        Ok(self.sums(wings, room).await?.map(|(_, entries)| entries))
+    }
+
+    /// How many drawers and entries some wings and a room have, or `None` where that is not kept.
+    pub(crate) async fn sums(
+        &self,
+        wings: Option<&[String]>,
+        room: Option<&str>,
+    ) -> Result<Option<(i64, i64)>> {
         if !self.is_counted().await? {
             return Ok(None);
         }
-        let sql = "SELECT COALESCE(sum(entries), 0)::bigint FROM rustypalace.drawer_counts
+        let sql = "SELECT COALESCE(sum(n), 0)::bigint, COALESCE(sum(entries), 0)::bigint
+                   FROM rustypalace.drawer_counts
                    WHERE palace = $1 AND collection = $2
                        AND ($3::text[] IS NULL OR wing = ANY($3)) AND ($4::text IS NULL OR room = $4)";
         let conn = self.conn().await?;
         let mine: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
             [&self.palace_key, &self.settings.collection, &wings, &room];
-        Ok(Some(conn.query_one(sql, &mine).await?.get(0)))
+        let row = conn.query_one(sql, &mine).await?;
+        Ok(Some((row.get(0), row.get(1))))
     }
 
     pub(crate) async fn counted_wings(&self) -> Result<Option<Vec<String>>> {

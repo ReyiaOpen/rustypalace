@@ -33,6 +33,12 @@ const FTS_VECTOR: &str =
 /// Most drawers to rank by their words in one search.
 const RANKED: i64 = 2_000;
 
+/// Most drawers of a wing or room that a search by meaning compares on one core.
+const FEW: i64 = 10_000;
+/// Most that it compares one by one, on several cores. That takes up to about 0.6 seconds. The
+/// vector index can miss most of the closest drawers in a wing that is a small part of the palace.
+const SEVERAL: i64 = 250_000;
+
 const STOP_WORDS: &[&str] = &[
     "about", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does", "for", "from",
     "had", "has", "have", "how", "if", "in", "is", "it", "its", "me", "my", "of", "on", "or",
@@ -118,8 +124,18 @@ pub struct Query {
     pub before: Option<DateTime<Utc>>,
     /// Only drawers whose ids come after this one.
     pub after: Option<String>,
-    /// The wings the filter names. Lists read each in the order of its index.
+    /// The wings the filter names. Lists read each in the order of its index, and a search by
+    /// meaning looks up how large they are.
     pub wings: Vec<String>,
+}
+
+/// How many drawers a search by meaning is about.
+#[derive(Clone, Copy, PartialEq)]
+enum Size {
+    Few,
+    Several,
+    Many,
+    Unknown,
 }
 
 /// A wing that a read is about, under every name it is stored with.
@@ -1839,16 +1855,39 @@ impl Store {
             drop(memory);
             return self.fetch(found.into_iter().map(|(id, d)| (id, Some(d))).collect()).await;
         }
-        if !self.settings.exact {
-            let index = self.vector_indexes().await?.into_iter().find(|i| i.valid);
-            if let Some(index) = index {
-                let rows = self.scan(vector, limit, query, Some(&index), dim).await?;
-                if rows.len() as i64 >= limit {
-                    return Ok(rows);
-                }
+        let size = if self.settings.exact { Size::Unknown } else { self.size(query).await? };
+        if !self.settings.exact
+            && matches!(size, Size::Many | Size::Unknown)
+            && let Some(index) = self.vector_indexes().await?.into_iter().find(|i| i.valid)
+        {
+            let rows = self.scan(vector, limit, query, Some(&index), size, dim).await?;
+            if rows.len() as i64 >= limit {
+                return Ok(rows);
             }
         }
-        self.scan(vector, limit, query, None, dim).await
+        self.scan(vector, limit, query, None, size, dim).await
+    }
+
+    /// PostgreSQL cannot tell how many drawers a filter on `metadata` lets through. It takes the
+    /// largest wing for a small one, and reads all of it. The kept counts know better.
+    async fn size(&self, query: &Query) -> Result<Size> {
+        let Some(Value::Object(filter)) = query.filter.as_ref().filter(|_| !query.wings.is_empty())
+        else {
+            return Ok(Size::Unknown);
+        };
+        let room = filter.get("room").and_then(Value::as_str);
+        let Some((drawers, _)) = self.sums(Some(&query.wings), room).await? else {
+            return Ok(Size::Unknown);
+        };
+        let narrower = filter.len() > 1 + usize::from(room.is_some())
+            || query.since.is_some()
+            || query.before.is_some();
+        Ok(match drawers {
+            n if n <= FEW => Size::Few,
+            n if n <= SEVERAL => Size::Several,
+            _ if narrower => Size::Unknown,
+            _ => Size::Many,
+        })
     }
 
     async fn scan(
@@ -1857,6 +1896,7 @@ impl Store {
         limit: i64,
         query: &Query,
         index: Option<&VectorIndex>,
+        size: Size,
         dim: usize,
     ) -> Result<Vec<Drawer>> {
         let mut p = Params::default();
@@ -1873,7 +1913,8 @@ impl Store {
             Some(Precision::Binary) => {
                 let expr = self.index_expr(Precision::Binary, dim);
                 let order = format!("{expr} <~> binary_quantize({q}::vector)::bit({dim})");
-                (order, (limit * 20).clamp(200, 1000).max(limit))
+                let each = if size == Size::Many { 40 } else { 20 };
+                (order, (limit * each).clamp(200, 1000).max(limit))
             }
         };
         let (fetch_p, limit_p) = (p.push(fetch), p.push(limit));
@@ -1889,9 +1930,22 @@ impl Store {
         let tx = conn.build_transaction().read_only(true).start().await?;
         let mut options = String::new();
         match index {
-            None => options += "SET LOCAL enable_indexscan = off;",
+            None => {
+                options += "SET LOCAL enable_indexscan = off;";
+                if matches!(size, Size::Several | Size::Many) {
+                    // PostgreSQL uses several cores only for what it takes for a lot of work.
+                    options += "SET LOCAL min_parallel_table_scan_size = 0;
+                                SET LOCAL parallel_setup_cost = 0;
+                                SET LOCAL parallel_tuple_cost = 0;
+                                SET LOCAL cpu_tuple_cost = 1;";
+                }
+            }
             Some(i) if i.kind == IndexKind::Hnsw => {
-                let ef = (self.settings.ef_search as i64).max(fetch).clamp(1, 1000);
+                let ef = match size {
+                    // Most of what the index finds is in other wings, so it has to look further.
+                    Size::Many => 1000,
+                    _ => (self.settings.ef_search as i64).max(fetch).clamp(1, 1000),
+                };
                 options += &format!("SET LOCAL hnsw.ef_search = {ef};");
                 if iterative {
                     options += "SET LOCAL hnsw.iterative_scan = strict_order;";
@@ -1905,6 +1959,11 @@ impl Store {
                     options += "SET LOCAL ivfflat.iterative_scan = relaxed_order;";
                 }
             }
+        }
+        if index.is_some() && size == Size::Many {
+            // Only the index has the drawers in order already. Without a sort PostgreSQL has to use
+            // it, at a cost that it overstates so much that it would compile the query first.
+            options += "SET LOCAL enable_sort = off; SET LOCAL jit = off;";
         }
         // pgvector registers its settings when its library loads, which this first call forces.
         tx.execute("SELECT '[1]'::vector", &[]).await?;

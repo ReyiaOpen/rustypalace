@@ -267,6 +267,66 @@ async fn the_planner_uses_each_index() {
 }
 
 #[tokio::test]
+async fn the_size_of_a_wing_decides_how_it_is_searched() {
+    needs_postgres!();
+    let p = palace!("sizes", "--pool-max", "1");
+    let vectors = scattered(200);
+    let first = [drawer("first", "x", json!({"wing": "large", "room": "r"}))];
+    p.store.upsert("test", &first, vectors[..1].to_vec(), Change::default()).await.unwrap();
+    let conn = p.store.conn().await.unwrap();
+    let sql = "SELECT relation::regclass::text FROM rustypalace.counted_palaces WHERE palace = $1";
+    let table: String = conn.query_one(sql, &[&p.store.palace_key]).await.unwrap().get(0);
+    // The wings are only counted as larger than they are, so that the test is quick. Without
+    // statistics PostgreSQL would take the index for every wing.
+    let palace = &p.store.palace_key;
+    let fill = format!(
+        "ALTER TABLE {table} ALTER metadata SET STATISTICS 0;
+         INSERT INTO {table} (id, document, metadata, embedding)
+         SELECT 'd' || i, 'x', jsonb_build_object('room', CASE WHEN i % 100 = 2 THEN 'rare' ELSE 'r' END,
+                    'wing', CASE i % 20 WHEN 0 THEN 'small' WHEN 1 THEN 'middle' ELSE 'large' END),
+                (SELECT array_agg(random() - 0.5) FROM generate_series(1, 32) WHERE i > 0)::vector
+         FROM generate_series(1, 6000) i;
+         INSERT INTO rustypalace.drawer_counts VALUES
+             ('{palace}', 'mempalace_drawers', 'large', 'r', 300000, 300000),
+             ('{palace}', 'mempalace_drawers', 'middle', 'r', 100000, 100000);"
+    );
+    conn.batch_execute(&fill).await.unwrap();
+    drop(conn);
+    let o = IndexOptions {
+        kind: IndexKind::Hnsw,
+        precision: Precision::Full,
+        m: 8,
+        ef_construction: 32,
+        lists: None,
+    };
+    let index = p.store.create_vector_index(&o).await.unwrap();
+    let scans = || async {
+        // One pooled connection, so this flushes the statistics of the last search.
+        let conn = p.store.conn().await.unwrap();
+        conn.execute("SELECT pg_stat_force_next_flush()", &[]).await.unwrap();
+        let sql = "SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = $1";
+        conn.query_one(sql, &[&index]).await.unwrap().get::<_, i64>(0)
+    };
+    for (wing, room, uses_index) in [
+        ("large", None, true),
+        ("middle", None, false),
+        ("small", None, false),
+        ("large", Some("rare"), false),
+    ] {
+        let mut filter = json!({"wing": wing});
+        if let Some(room) = room {
+            filter["room"] = room.into();
+        }
+        let query = Query { wings: vec![wing.into()], ..Query::filter(filter) };
+        let before = scans().await;
+        let found = p.store.nearest(&vectors[7], 5, &query).await.unwrap();
+        assert_eq!(found.len(), 5, "{wing} {room:?}");
+        assert!(found.iter().all(|d| d.meta("wing") == wing), "{wing} {room:?}");
+        assert_eq!(scans().await > before, uses_index, "{wing} {room:?}");
+    }
+}
+
+#[tokio::test]
 async fn word_search_works_both_ways() {
     for mode in ["fts", "trgm", "auto"] {
         let p = palace!("lexical", "--lexical", mode);
