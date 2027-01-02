@@ -14,6 +14,7 @@ use tokio::sync::{Notify, OnceCell};
 use crate::config::{Fusion, Settings};
 use crate::create::{self, Creation};
 use crate::embed::Embedder;
+use crate::encoding::Encoding;
 use crate::graph::{self, End};
 use crate::kg::{Graph, Provenance};
 use crate::logstream::{EventFilter, Logstream, NewEvent, shorten};
@@ -1591,6 +1592,7 @@ impl Palace {
                         .get("max_chunks_per_file")
                         .and_then(Value::as_u64)
                         .map(|n| n as usize),
+                    encoding: a.opt("encoding").map(Encoding::named).transpose()?,
                 };
                 mine::mine(self, a.str("source")?, options).await?
             }

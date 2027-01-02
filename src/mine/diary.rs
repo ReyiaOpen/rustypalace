@@ -63,7 +63,7 @@ impl Palace {
                 skipped.push(format!("{file}: the name does not start with a date"));
                 continue;
             };
-            let read = match source::read(&path) {
+            let read = match source::read(&path, None) {
                 Ok(read) => read,
                 Err(e) => {
                     skipped.push(format!("{file}: {e:#}"));

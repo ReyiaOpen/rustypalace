@@ -1,7 +1,7 @@
 //! Looks for damage in a palace in files: in Chroma's database, in its index of words, and in the
 //! vector indexes. Nothing is changed.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::chroma::{Collection, DOCUMENT, Parts, applied, check_version, find, impossible};
 use super::index::{Index, bloat, is_quiet, traces};
 use super::{Local, MODELS, SETTINGS};
+use crate::encoding::mend;
 
 /// How long to wait until nobody writes the files of an index any more.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -58,6 +59,43 @@ impl Problem {
         };
         out["fix"] = fix.into();
         out
+    }
+}
+
+/// The texts of a collection that were read with the wrong encoding.
+#[derive(Default)]
+pub struct Garbled {
+    /// The drawers whose text `repair` can read again.
+    pub ids: Vec<String>,
+    /// How many texts hold null bytes.
+    pub nulls: usize,
+    /// How many of those are not UTF-16.
+    pub others: usize,
+}
+
+impl Garbled {
+    pub fn add(&mut self, id: String, text: &str) {
+        let (null, mended) = (text.contains('\0'), mend(text).is_some());
+        self.nulls += usize::from(null);
+        self.others += usize::from(null && !mended);
+        self.ids.extend(mended.then_some(id));
+    }
+
+    pub fn report(&self, name: &str, health: &mut Health) {
+        if let [first, ..] = self.ids.as_slice() {
+            let what = format!(
+                "{} texts are UTF-16 that was read with the wrong encoding, such as that of {first}",
+                self.ids.len()
+            );
+            health.problems.push(Problem::new(name, what, Fix::Repair));
+        }
+        if self.others > 0 {
+            health.notes.push(format!(
+                "{} texts of {name} hold null bytes, but are not UTF-16. `repair` leaves them as \
+                 they are",
+                self.others
+            ));
+        }
     }
 }
 
@@ -132,6 +170,21 @@ pub fn words(db: &Connection) -> Result<(i64, i64)> {
     ))
 }
 
+/// The texts of each collection that were read with the wrong encoding.
+fn garbled(db: &Connection) -> Result<BTreeMap<String, Garbled>> {
+    let sql = "SELECT c.name, e.embedding_id, m.string_value FROM embedding_metadata m
+               JOIN embeddings e ON e.id = m.id JOIN segments s ON s.id = e.segment_id
+               JOIN collections c ON c.id = s.collection
+               WHERE m.key = ?1 AND m.string_value IS NOT NULL AND is_suspect(m.string_value)
+                   AND c.name <> 'mempalace_assets'";
+    let (mut find, mut out) = (db.prepare(sql)?, BTreeMap::<String, Garbled>::new());
+    let mut rows = find.query([DOCUMENT])?;
+    while let Some(row) = rows.next()? {
+        out.entry(row.get(0)?).or_default().add(row.get(1)?, row.get_ref(2)?.as_str()?);
+    }
+    Ok(out)
+}
+
 /// What SQLite itself finds wrong with a database: with the index of words, and with the rest.
 pub fn integrity(db: &Connection) -> Result<(Vec<String>, Vec<String>)> {
     let (mut words, mut rest) = (Vec::new(), Vec::new());
@@ -185,6 +238,11 @@ fn first(lines: &[String]) -> String {
 }
 
 impl Local {
+    /// The texts of each collection that were read with the wrong encoding.
+    pub fn garbled(&self) -> Result<BTreeMap<String, Garbled>> {
+        self.chroma()?.map_or(Ok(BTreeMap::new()), |(db, _)| garbled(&db))
+    }
+
     /// The databases beside Chroma's, and the other files that belong to the palace.
     pub fn side_files(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let databases = vec![
@@ -254,12 +312,20 @@ impl Local {
             return Ok(());
         }
         let (db, lists) = self.chroma()?.context("the palace is gone")?;
+        let garbled = garbled(&db)?;
+        garbled.iter().for_each(|(name, texts)| texts.report(name, health));
+        let nulls: usize = garbled.values().map(|texts| texts.nulls).sum();
         let words = match broken_words.as_slice() {
             [] => words(&db).map(|(missing, extra)| match (missing, extra) {
                 (0, 0) => None,
                 (0, extra) => Some(format!("holds {extra} texts that no drawer has")),
                 (missing, _) => Some(format!("lacks the texts of {missing} drawers")),
             }),
+            lines if nulls > 0 => Ok(Some(format!(
+                "does not match the texts, which need not be damage: Chroma stops at the first \
+                 null byte of a text, and {nulls} texts have some ({})",
+                first(lines)
+            ))),
             lines => Ok(Some(format!("is damaged: {}", first(lines)))),
         };
         if let Some(what) = words.unwrap_or_else(|e| Some(format!("cannot be read: {e:#}"))) {

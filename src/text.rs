@@ -12,6 +12,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::encoding::mend;
+
 pub const MAX_NAME: usize = 128;
 pub const MAX_CONTENT: usize = 100_000;
 pub const ID_RECIPE: &str = "v3";
@@ -146,7 +148,8 @@ pub fn sanitize_content(value: &str) -> Result<()> {
         bail!("content exceeds maximum length of {MAX_CONTENT} characters");
     }
     if value.contains('\0') {
-        bail!("content contains null bytes");
+        let wide = "; it looks like UTF-16 that was read with the wrong encoding";
+        bail!("content contains null bytes{}", if mend(value).is_some() { wide } else { "" });
     }
     Ok(())
 }
@@ -261,7 +264,7 @@ pub fn predicate_key(p: &str) -> String {
 // ---------------------------------------------------------------- stored text
 
 pub const ESCAPE_FLAG: &str = "_mempalace_escaped";
-const ESCAPE_PREFIX: &str = "\u{1}mpesc:";
+pub const ESCAPE_PREFIX: &str = "\u{1}mpesc:";
 
 fn escape(text: &str, changed: &mut bool) -> String {
     // PostgreSQL text cannot hold NUL. Rust strings cannot hold lone surrogates, so only NUL

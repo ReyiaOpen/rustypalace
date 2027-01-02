@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::transcript::python_json;
 use super::{map, project, source};
+use crate::encoding;
 use crate::palace::Palace;
 use crate::store::{Change, NewDrawer, Query};
 use crate::text::now_iso;
@@ -52,8 +53,7 @@ fn flatten(content: &Value) -> String {
     }
 }
 
-fn message(raw: &[u8]) -> Option<Message> {
-    let (line, encoding) = source::decode(raw);
+fn message(line: &str, encoding: &'static str) -> Option<Message> {
     let record: Value = serde_json::from_str(line.trim()).ok()?;
     let known =
         |v: &Value| v.as_str().filter(|r| matches!(*r, "user" | "assistant")).map(str::to_owned);
@@ -85,7 +85,8 @@ impl Palace {
         let file = path.to_owned();
         let messages: Vec<Message> = tokio::task::spawn_blocking(move || {
             let (raw, _) = source::read_bytes(&file, source::MAX_FILE)?;
-            anyhow::Ok(raw.split(|b| *b == b'\n').filter_map(message).collect())
+            let (text, encoding) = encoding::decode(&raw, None)?;
+            anyhow::Ok(text.split('\n').filter_map(|line| message(line, encoding)).collect())
         })
         .await??;
         let name = path.to_string_lossy();
@@ -187,13 +188,13 @@ mod tests {
 
     #[test]
     fn messages_keep_tool_calls() {
-        let line = br#"{"type":"assistant","uuid":"u","sessionId":"s","timestamp":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"hi"},{"type":"tool_use","name":"Bash","input":{"b":1,"a":"x"}},{"type":"tool_result","content":"ok"}]}}"#;
-        let m = message(line).unwrap();
+        let line = r#"{"type":"assistant","uuid":"u","sessionId":"s","timestamp":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"hi"},{"type":"tool_use","name":"Bash","input":{"b":1,"a":"x"}},{"type":"tool_result","content":"ok"}]}}"#;
+        let m = message(line, "utf-8").unwrap();
         assert_eq!(
             m.content,
             "hi\n[tool_use: Bash input={\"b\": 1, \"a\": \"x\"}]\n[tool_result: \"ok\"]"
         );
-        assert!(message(br#"{"type":"system","uuid":"u"}"#).is_none());
-        assert!(message(b"{broken").is_none());
+        assert!(message(r#"{"type":"system","uuid":"u"}"#, "utf-8").is_none());
+        assert!(message("{broken", "utf-8").is_none());
     }
 }

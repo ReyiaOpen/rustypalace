@@ -1,5 +1,5 @@
-//! Repairs a palace in files. The drawers themselves are never changed: what is made again is all
-//! made from them, or from what is left of the old files.
+//! Repairs the files of a palace. The drawers themselves are not changed here: what is made again is
+//! all made from them, or from what is left of the old files.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;

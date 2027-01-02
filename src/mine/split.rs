@@ -10,6 +10,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
 use super::source;
+use crate::encoding;
 
 pub struct Options {
     /// A folder whose `.txt` files are looked at, or one file.
@@ -193,9 +194,19 @@ pub fn split(o: &Options, state: &Path) -> Result<Value> {
                 continue;
             }
         };
-        // The parts are cut from the bytes, so nothing in them changes.
-        let bytes: Vec<&[u8]> = raw.split_inclusive(|b| *b == b'\n').collect();
-        let lines: Vec<String> = bytes.iter().map(|l| source::decode(l).0).collect();
+        let text = match encoding::decode(&raw, None) {
+            Ok((text, _)) => text,
+            Err(e) => {
+                skipped.push(format!("{}: {e:#}", path.display()));
+                continue;
+            }
+        };
+        let lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+        // The parts are cut from the bytes, so nothing in them changes. Lines of UTF-16 and of
+        // mainframes do not end with one known byte, so those parts are written in UTF-8.
+        let plain = raw.contains(&b'\n') && !raw.contains(&0);
+        let bytes = if plain { &raw } else { text.as_bytes() };
+        let bytes: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
         let starts = starts(&lines);
         if starts.len() < o.min_sessions.max(2) {
             continue;
@@ -257,6 +268,13 @@ mod tests {
         assert_eq!(joined, text);
         assert!(folder.join("big.mega_backup").exists());
         assert_eq!(split(&options(false), &folder).unwrap()["files_split"], 0);
+        // Parts of UTF-16 are written in UTF-8.
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(folder.join("wide.txt"), wide).unwrap();
+        let out = split(&options(false), &folder).unwrap();
+        let parts = out["split"][0]["parts"].as_array().unwrap();
+        let parts = parts.iter().map(|p| std::fs::read_to_string(p["file"].as_str().unwrap()));
+        assert_eq!(parts.map(Result::unwrap).collect::<String>(), text);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

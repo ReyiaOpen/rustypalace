@@ -1,18 +1,24 @@
-//! Finds out whether a palace is in order, and repairs one in Chroma's files.
+//! Finds out whether a palace is in order, and repairs it.
 
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::TryStreamExt;
 use serde_json::{Value, json};
 
 use crate::backup::{self, Kind};
 use crate::config::Settings;
-use crate::local::{DATABASE, Fix, Health, Local, Problem, blocking, disk};
+use crate::encoding::{STAND_INS, mend};
+use crate::local::{DATABASE, Fix, Garbled, Health, Local, Problem, blocking, disk};
+use crate::mine::project::hall;
 use crate::palace::Palace;
-use crate::store::Store;
+use crate::store::{Change, MiningLock, NewDrawer, Store};
+use crate::text::{ESCAPE_PREFIX, now_iso};
 
 /// From this many drawers on, a search without an index takes noticeably long.
 const LARGE: i64 = 50_000;
 /// How many texts are turned into vectors at once.
 const PART: usize = 256;
+/// Pictures and sounds, which have no text of their own.
+const ASSETS: &str = "mempalace_assets";
 
 fn report(store: &Store, health: &Health) -> Value {
     let storage = if store.chroma.is_some() { "chroma" } else { "postgresql" };
@@ -52,7 +58,7 @@ pub async fn check(settings: &Settings) -> Result<Value> {
 impl Store {
     async fn check_postgres(&self) -> Result<Health> {
         let mut health = Health::default();
-        let names = [&self.settings.collection, "mempalace_closets", "mempalace_assets"];
+        let names = [&self.settings.collection, "mempalace_closets", ASSETS];
         for name in names {
             let store = self.sibling(name);
             if !store.exists().await? {
@@ -110,6 +116,9 @@ impl Store {
                     );
                 }
             }
+            if name != ASSETS {
+                store.garbled().await?.report(name, &mut health);
+            }
             health.collections.insert(name.to_owned(), about);
         }
         // Counted only when the server keeps checksums of its files.
@@ -131,6 +140,30 @@ impl Store {
         Ok(health)
     }
 
+    /// The texts of a table in PostgreSQL that were read with the wrong encoding.
+    async fn garbled(&self) -> Result<Garbled> {
+        // What is encrypted can only be looked at here. All else with a null byte is escaped.
+        let sql = format!(
+            "SELECT id, document, metadata, NULL::float8 FROM {} WHERE {} AND ({}
+                 OR starts_with(document, $1) OR strpos(document, $2) > 0
+                 OR strpos(document, $3) > 0)",
+            self.table,
+            self.scope,
+            self.seal.is_some()
+        );
+        let [_, lost, symbol] = STAND_INS.map(String::from);
+        let conn = self.conn().await?;
+        let found = conn.query_raw(&sql, [ESCAPE_PREFIX, &lost, &symbol]).await?;
+        let (mut rows, mut out) = (std::pin::pin!(found), Garbled::default());
+        while let Some(row) = rows.try_next().await? {
+            // A row that cannot be decrypted is a matter for `check_encryption`.
+            if let Ok(drawer) = self.row(&row) {
+                out.add(drawer.id, &drawer.document);
+            }
+        }
+        Ok(out)
+    }
+
     /// What PostgreSQL noted about the table, which is quick to ask and nearly right.
     async fn table_state(&self) -> Result<Value> {
         let sql = "SELECT GREATEST(c.reltuples, s.n_live_tup)::bigint, s.n_dead_tup,
@@ -150,7 +183,7 @@ impl Store {
     /// Builds the indexes again that were not finished. Returns their names.
     async fn repair_indexes(&self) -> Result<Vec<String>> {
         let mut done = Vec::new();
-        for name in [&self.settings.collection, "mempalace_closets", "mempalace_assets"] {
+        for name in [&self.settings.collection, "mempalace_closets", ASSETS] {
             let store = self.sibling(name);
             if !store.exists().await? {
                 continue;
@@ -195,18 +228,20 @@ pub async fn repair(settings: &Settings, options: &Repair) -> Result<Value> {
         .into();
         return Ok(out);
     }
-    if store.chroma.is_none() {
+    let mut built = Vec::new();
+    let (done, backup) = if store.chroma.is_some() {
+        repair_files(&store, settings, options).await?
+    } else {
         let palace = Palace::open(settings).await?;
-        let done = palace.store.repair_indexes().await?;
-        let mut out = check(settings).await?;
-        out["changed"] = (!done.is_empty()).into();
-        out["built_again"] = json!(done);
-        return Ok(out);
-    }
-    let (done, backup) = repair_files(&store, settings, options).await?;
+        built = palace.store.repair_indexes().await?;
+        repair_rows(&palace, options).await?
+    };
     let mut out = check(settings).await?;
-    out["changed"] = (!done.is_empty()).into();
+    out["changed"] = (!done.is_empty() || !built.is_empty()).into();
     out["repaired"] = json!(done);
+    if store.chroma.is_none() {
+        out["built_again"] = json!(built);
+    }
     if let Some(backup) = backup {
         out["backup"] = backup;
     }
@@ -228,22 +263,73 @@ fn finish_indexes(store: &Store) -> Result<bool> {
     Ok(any)
 }
 
+/// Keeps other mines out, and makes a backup if that is wanted.
+async fn prepare(store: &Store, options: &Repair) -> Result<(MiningLock, Option<Value>)> {
+    let lock = store
+        .mining_lock()
+        .await?
+        .context("another program is writing this palace. Stop it, or wait until it is done")?;
+    if !options.backup {
+        return Ok((lock, None));
+    }
+    let made = backup::make(store, Kind::BeforeRepair, None).await;
+    let made = made.context("nothing was repaired. Add --no-backup to do it without one")?;
+    Ok((lock, Some(made["path"].clone())))
+}
+
+/// Reads garbled text in PostgreSQL again.
+async fn repair_rows(palace: &Palace, options: &Repair) -> Result<(Vec<String>, Option<Value>)> {
+    let mut garbled = Vec::new();
+    for name in [&palace.store.settings.collection, "mempalace_closets"] {
+        let store = palace.store.sibling(name);
+        if store.exists().await? {
+            garbled.push((store.garbled().await?.ids, store, name));
+        }
+    }
+    garbled.retain(|(ids, ..)| !ids.is_empty());
+    if garbled.is_empty() {
+        return Ok((vec![], None));
+    }
+    let (_mining, kept) = prepare(&palace.store, options).await?;
+    let mut done = Vec::new();
+    for (ids, store, name) in garbled {
+        done.push(mend_texts(palace, &store, name, &ids).await?);
+    }
+    Ok((done, kept))
+}
+
+/// Reads garbled text again, and makes new vectors for it. Returns what was done.
+async fn mend_texts(palace: &Palace, store: &Store, name: &str, ids: &[String]) -> Result<String> {
+    tracing::info!("{name}: {} garbled texts are read again", ids.len());
+    let mut count = 0;
+    for (number, part) in ids.chunks(PART).enumerate() {
+        let mut rows = Vec::new();
+        for drawer in store.get(part).await? {
+            let Some(text) = mend(&drawer.document) else { continue };
+            let (document, mut metadata) = (text.replace("\r\n", "\n"), drawer.metadata);
+            if metadata.contains_key("hall") {
+                metadata.insert("hall".into(), hall(&document).into());
+            }
+            metadata.insert("source_encoding".into(), "utf-16".into());
+            metadata.insert("last_modified".into(), now_iso().into());
+            rows.push(NewDrawer { id: drawer.id, document, metadata });
+        }
+        count += rows.len();
+        palace.file_in(store, rows, Change::default()).await?;
+        if number % 20 == 19 {
+            tracing::info!("{name}: {} of {}", (number + 1) * PART, ids.len());
+        }
+    }
+    Ok(format!("{name}: read {count} garbled texts again, and made new vectors for them"))
+}
+
 async fn repair_files(
     store: &Store,
     settings: &Settings,
     options: &Repair,
 ) -> Result<(Vec<String>, Option<Value>)> {
     let local = &store.chroma.as_ref().context("this palace is not in files")?.local;
-    let _mining = store
-        .mining_lock()
-        .await?
-        .context("another program is writing this palace. Stop it, or wait until it is done")?;
-    let mut kept = None;
-    if options.backup {
-        let made = backup::make(store, Kind::BeforeRepair, None).await;
-        let made = made.context("nothing was repaired. Add --no-backup to do it without one")?;
-        kept = Some(made["path"].clone());
-    }
+    let (_mining, kept) = prepare(store, options).await?;
     let health = blocking(|| local.check())?;
     let has = |part: &str| health.problems.iter().any(|p| p.part == part);
     let mut done = Vec::new();
@@ -271,11 +357,31 @@ async fn repair_files(
         let texts = blocking(|| local.repair_words())?;
         done.push(format!("made the word index again, with {texts} texts"));
     }
+    let mut palace = None;
     local.set_repairing(true);
-    let vectors = repair_vectors(store, settings, options, &mut done).await;
+    let vectors = repair_vectors(store, settings, options, &mut palace, &mut done).await;
     local.set_repairing(false);
     vectors?;
+    // Last, because this changes the word index and the vector index too.
+    for (name, texts) in blocking(|| local.garbled())? {
+        if texts.ids.is_empty() {
+            continue;
+        }
+        let own = store.sibling(&name);
+        let palace = opened(&mut palace, settings).await?;
+        done.push(mend_texts(palace, &own, &name, &texts.ids).await?);
+        let collection = own.chroma.as_ref().context("this palace is not in files")?;
+        blocking(|| collection.finish_index())?;
+    }
     Ok((done, kept))
+}
+
+/// Opens the palace for the first repair that needs its model.
+async fn opened<'a>(palace: &'a mut Option<Palace>, settings: &Settings) -> Result<&'a Palace> {
+    Ok(match palace {
+        Some(palace) => palace,
+        None => palace.insert(Palace::open(settings).await?),
+    })
 }
 
 fn repair_database(local: &Local) -> Result<String> {
@@ -301,10 +407,10 @@ async fn repair_vectors(
     store: &Store,
     settings: &Settings,
     options: &Repair,
+    palace: &mut Option<Palace>,
     done: &mut Vec<String>,
 ) -> Result<()> {
     let local = &store.chroma.as_ref().context("this palace is not in files")?.local;
-    let mut palace = None;
     for name in blocking(|| local.collections())? {
         let own = store.sibling(&name);
         let collection = own.chroma.as_ref().context("this palace is not in files")?;
@@ -319,7 +425,7 @@ async fn repair_vectors(
         if lost.is_empty() {
             continue;
         }
-        if name == "mempalace_assets" {
+        if name == ASSETS {
             done.push(format!(
                 "{name}: {} pictures and sounds lost their vectors. Those come from the files, so \
                  mine them again",
@@ -327,10 +433,7 @@ async fn repair_vectors(
             ));
             continue;
         }
-        if palace.is_none() {
-            palace = Some(Palace::open(settings).await?);
-        }
-        let embedder = palace.as_ref().context("the palace was just opened")?.embedder().await?;
+        let embedder = opened(palace, settings).await?.embedder().await?;
         tracing::info!("{name}: {} drawers need a new vector", lost.len());
         for (number, ids) in lost.chunks(PART).enumerate() {
             let drawers = own.get(ids).await?;

@@ -13,6 +13,7 @@ use regex::Regex;
 use roxmltree::{Document, Node};
 
 use super::source;
+use crate::encoding::{self, Encoding};
 use crate::ocr::{Pages, Reader};
 
 const EXTENSIONS: &[&str] = &["pdf", "docx", "pptx", "xlsx", "rtf", "epub"];
@@ -74,7 +75,7 @@ pub fn extract(path: &Path, reader: GetReader) -> Result<Extracted> {
             "pptx" => pptx(&raw),
             "xlsx" => xlsx(&raw),
             "epub" => epub(&raw),
-            "rtf" => Ok(rtf(&source::decode(&raw).0)),
+            "rtf" => encoding::decode(&raw, None).map(|(text, _)| rtf(&text)),
             _ => bail!("is not a kind of document that can be read"),
         }
         .with_context(|| format!("cannot read the {extension} file"))?
@@ -207,7 +208,7 @@ impl<'a> Package<'a> {
         let size = raw.len() as u64;
         ensure!(size <= MAX_PART, "{name} is too large");
         self.left = self.left.checked_sub(size).context("it unpacks to too much text")?;
-        Ok(source::decode(&raw).0)
+        Ok(encoding::decode(&raw, None)?.0)
     }
 
     /// The targets of a part's relationships, by id, with the last word of their type.
@@ -946,15 +947,18 @@ fn rtf(source: &str) -> String {
     }
     let mut state = Group { hidden: false, skip: 1, field: false };
     let (mut stack, mut out): (Vec<Group>, String) = (Vec::new(), String::new());
-    let (mut codepage, mut pending, mut bytes) = (encoding_rs::WINDOWS_1252, 0, Vec::new());
+    let page = |number: Option<i64>| {
+        let named = Encoding::named(&number.unwrap_or(1252).to_string());
+        named.unwrap_or(Encoding::Web(encoding_rs::WINDOWS_1252))
+    };
+    let (mut codepage, mut pending, mut bytes) = (page(None), 0, Vec::new());
     let (mut instruction, mut link, mut high) = (String::new(), None::<(usize, String)>, None);
-    let flush =
-        |bytes: &mut Vec<u8>, codepage: &'static encoding_rs::Encoding, out: &mut String| {
-            if !bytes.is_empty() {
-                out.push_str(&codepage.decode_without_bom_handling(bytes).0);
-                bytes.clear();
-            }
-        };
+    let flush = |bytes: &mut Vec<u8>, codepage: Encoding, out: &mut String| {
+        if !bytes.is_empty() {
+            out.push_str(&codepage.text(bytes));
+            bytes.clear();
+        }
+    };
     for c in TOKEN.captures_iter(source) {
         if let Some(code) = c.get(3) {
             if pending > 0 {
@@ -1014,7 +1018,7 @@ fn rtf(source: &str) -> String {
         match word.as_str() {
             "fldinst" => state = Group { hidden: true, field: true, ..state },
             word if HIDDEN.contains(&word) => state.hidden = true,
-            "ansicpg" => codepage = page(number.unwrap_or(1252)),
+            "ansicpg" => codepage = page(number),
             "uc" => state.skip = number.unwrap_or(1).max(0) as usize,
             _ if state.hidden => {}
             "par" | "sect" | "page" | "line" | "row" | "softline" => out.push('\n'),
@@ -1044,20 +1048,6 @@ fn rtf(source: &str) -> String {
     }
     flush(&mut bytes, codepage, &mut out);
     out
-}
-
-fn page(number: i64) -> &'static encoding_rs::Encoding {
-    let label = match number {
-        932 => "shift_jis".into(),
-        936 => "gbk".into(),
-        949 => "euc-kr".into(),
-        950 => "big5".into(),
-        10000 => "macintosh".into(),
-        65001 => "utf-8".into(),
-        874 | 1250..=1258 => format!("windows-{number}"),
-        _ => "windows-1252".to_owned(),
-    };
-    encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::WINDOWS_1252)
 }
 
 #[cfg(test)]

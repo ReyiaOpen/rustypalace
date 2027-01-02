@@ -10,6 +10,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::{Detected, Found};
+use crate::encoding;
 use crate::mine::project::SKIP_DIRS;
 use crate::mine::source;
 
@@ -158,7 +159,7 @@ fn repositories(root: &Path) -> Vec<PathBuf> {
 
 fn read(path: &Path) -> Option<String> {
     let (raw, _) = source::read_bytes(path, MAX_MANIFEST).ok()?;
-    Some(source::decode(&raw).0)
+    Some(encoding::decode(&raw, None).ok()?.0)
 }
 
 fn gradle_name(path: &Path) -> Option<String> {

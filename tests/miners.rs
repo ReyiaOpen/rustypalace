@@ -141,6 +141,17 @@ async fn only_what_changed_is_filed() {
 }
 
 #[tokio::test]
+async fn null_bytes_do_not_get_in() {
+    let p = palace!("miner-nulls");
+    let text = "Die Straße bleibt bis Freitag gesperrt.";
+    let garbled: String = text.encode_utf16().flat_map(u16::to_le_bytes).map(char::from).collect();
+    let lines = [page(1, &garbled), page(2, "one\0two")];
+    same(&send(&p, &lines, options()).await, json!({"documents_filed": 2}));
+    assert_eq!(drawers(&p, "wiki:DOCS/1").await[0].document, text);
+    assert_eq!(drawers(&p, "wiki:DOCS/2").await[0].document, "onetwo");
+}
+
+#[tokio::test]
 async fn a_listing_cut_short_removes_nothing() {
     let p = palace!("miner-complete");
     let pages: Vec<Value> = (0..40).map(|n| page(n, &format!("page {n}"))).collect();

@@ -10,6 +10,7 @@ use anyhow::Result;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use crate::encoding::Encoding;
 use crate::ocr;
 use crate::palace::Palace;
 use crate::store::{Change, Drawer, NewDrawer, Store};
@@ -463,6 +464,7 @@ impl Mined {
         owner: Producer,
         mode: Option<&str>,
         ocr: bool,
+        encoding: Option<Encoding>,
     ) -> Result<Self> {
         const FIELDS: &[&str] = &[
             "source_file",
@@ -481,6 +483,7 @@ impl Mined {
             "id_recipe",
             "is_sentinel",
             "ocr_version",
+            "source_encoding",
         ];
         let mut mined = Self::default();
         let mut drawers: HashMap<String, BTreeMap<String, i64>> = HashMap::new();
@@ -517,6 +520,12 @@ impl Mined {
             // A PDF without text may be a scan from before this program could read those.
             let scan = !text("is_sentinel").is_empty() && source.to_lowercase().ends_with(".pdf");
             if ocr && scan && !current("ocr_version", ocr::VERSION) {
+                continue;
+            }
+            // The user says now what was not recognised before.
+            let read_as = text("source_encoding");
+            let old = !read_as.is_empty() && !read_as.starts_with("utf");
+            if old && encoding.is_some_and(|e| e.name() != read_as) {
                 continue;
             }
             let state =

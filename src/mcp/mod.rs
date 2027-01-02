@@ -479,6 +479,7 @@ pub static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
                 "related_drawer_id": text("In media mode, the drawer that the files belong to"),
                 "include_ignored": list("Paths to read even if .gitignore excludes them", json!({"type": "string"})),
                 "max_chunks_per_file": int("Skip a file that would make more drawers than this (0 for no limit)", 0, None),
+                "encoding": text("Encoding of text files that are not in UTF-8, UTF-16 or UTF-32, such as shift_jis or cp850 (default: found out for each file)"),
             }),
         ),
         spec(

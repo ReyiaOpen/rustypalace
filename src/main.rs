@@ -163,6 +163,10 @@ enum Command {
         /// Skip a file that would make more drawers than this. 0 means no limit.
         #[arg(long)]
         max_chunks_per_file: Option<usize>,
+        /// Encoding of text files that are not in UTF-8, UTF-16 or UTF-32, such as shift_jis or
+        /// cp850. Found out for each file if not given.
+        #[arg(long, value_name = "NAME")]
+        encoding: Option<String>,
         /// First find out again whether the files are conversations with an AI.
         #[arg(long)]
         redetect_origin: bool,
@@ -364,9 +368,10 @@ enum Command {
     ///
     /// Exits with an error when something is wrong, so that a timer can call it.
     Check,
-    /// Repair what `check` finds: indexes that are damaged, incomplete or were not finished.
+    /// Repair what `check` finds: indexes that are damaged, incomplete or were not finished, and
+    /// text that was read with the wrong encoding.
     ///
-    /// Without --yes, it only says what is wrong. Drawers are never changed.
+    /// Without --yes, it only says what is wrong. No other drawers are changed.
     Repair {
         #[arg(long)]
         yes: bool,
@@ -892,6 +897,7 @@ async fn start() -> Result<()> {
             no_gitignore,
             include_ignored,
             max_chunks_per_file,
+            encoding,
             redetect_origin,
             related_drawer_id,
         } => {
@@ -905,7 +911,7 @@ async fn start() -> Result<()> {
                 "keep_wing": keep_wing, "agent": agent, "limit": limit, "dry_run": dry_run,
                 "include_subagents": include_subagents, "no_gitignore": no_gitignore,
                 "include_ignored": include_ignored, "max_chunks_per_file": max_chunks_per_file,
-                "related_drawer_id": related_drawer_id,
+                "related_drawer_id": related_drawer_id, "encoding": encoding,
             });
             show(&call("mempalace_mine", args).await?);
         }

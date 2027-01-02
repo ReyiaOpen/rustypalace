@@ -704,6 +704,62 @@ async fn mining_follows_the_files() {
 }
 
 #[tokio::test]
+async fn files_are_read_in_any_encoding() {
+    let p = palace!("encodings");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let german = "Die Straße bleibt bis Freitag gesperrt, so steht es im Plan der Stadt.";
+    let russian = "Резервная копия идёт каждую ночь, и сервер работает медленно.";
+    let utf16 = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let dos: Vec<u8> = german.chars().map(|c| if c == 'ß' { 0xe1 } else { c as u8 }).collect();
+    let picture = [b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\0\0\0\x01\0\x08\x06\0", &[7; 99][..]];
+    let files = [
+        ("marked.md", "utf-16le", german, [&b"\xff\xfe"[..], &utf16(german)].concat()),
+        ("unmarked.md", "utf-16le", russian, utf16(russian)),
+        ("old.md", "koi8-u", russian, encoding_rs::KOI8_U.encode(russian).0.into_owned()),
+        ("dos/old.md", "windows-1252", &german.replace('ß', "á"), dos),
+    ];
+    std::fs::create_dir(root.join("dos")).unwrap();
+    for (name, .., bytes) in &files {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    std::fs::write(root.join("picture.md"), picture.concat()).unwrap();
+    let args = json!({"source": root, "wing": "w"});
+    let done = call(&p, "mempalace_mine", args.clone()).await;
+    assert_eq!(done["files_filed"], 4, "{done}");
+    let skipped = done["skipped"][0].as_str().unwrap();
+    assert!(skipped.contains("picture.md") && skipped.contains("not look like text"), "{skipped}");
+    for (name, encoding, text, _) in &files {
+        let source = root.join(name);
+        let rows = p.store.source_rows(source.to_str().unwrap()).await.unwrap();
+        let row = &rows[0];
+        assert_eq!((row.document.as_str(), row.meta("source_encoding")), (*text, *encoding));
+    }
+    // Only the user can say what the last one is, and then it is read again.
+    let named = json!({"source": root.join("dos"), "wing": "w", "encoding": "IBM850"});
+    assert_eq!(call(&p, "mempalace_mine", named.clone()).await["files_filed"], 1);
+    let old = root.join("dos/old.md");
+    let rows = p.store.source_rows(old.to_str().unwrap()).await.unwrap();
+    assert_eq!((rows.len(), rows[0].document.as_str()), (1, german));
+    assert_eq!(call(&p, "mempalace_mine", named).await["files_unchanged"], 1);
+    assert_eq!(call(&p, "mempalace_mine", args).await["files_unchanged"], 4);
+    let hits = call(&p, "mempalace_search", json!({"query": "Резервная копия"})).await;
+    assert_eq!(hits["results"][0]["text"], russian);
+    let args = json!({"source": root, "encoding": "klingon"});
+    assert!(fails(&p, "mempalace_mine", args).await.contains("these are: utf-8"));
+
+    // Text that another program has read wrongly is refused.
+    let garbled: String = utf16(german).into_iter().map(char::from).collect();
+    let args = json!({"wing": "w", "room": "r", "content": garbled});
+    assert!(fails(&p, "mempalace_add_drawer", args.clone()).await.contains("looks like UTF-16"));
+    let batch = json!({"drawers": [{"drawer_id": "1", "wing": "w", "room": "r", "content": garbled},
+                                   {"drawer_id": "2", "wing": "w", "room": "r", "content": "a\0b"}]});
+    let done = call(&p, "mempalace_batch_upsert", batch).await;
+    let why = |i: usize| done["failed"][i]["error"].as_str().unwrap();
+    assert!(why(0).contains("looks like UTF-16") && why(1).ends_with("null bytes"), "{done}");
+}
+
+#[tokio::test]
 async fn transcripts_are_mined() {
     let p = palace!("convos");
     let dir = tempfile::tempdir().unwrap();
