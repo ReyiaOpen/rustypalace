@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use super::Mode;
 use super::refit::{Cutter, Plan, Sent};
 use crate::documents::{self, Document};
+use crate::encoding::mend;
 use crate::palace::Palace;
 use crate::store::{Change, Drawer, Query};
 use crate::text::{now_iso, sanitize_name, sanitize_wing, sha256_hex};
@@ -146,8 +147,12 @@ fn parse(line: &[u8]) -> Result<Line> {
                     ensure!(plain, "metadata {key:?} is not a string, a number, true or false");
                 }
                 let version = raw.version.map(|v| v.replace('\0', ""));
-                // No storage can search for a null byte, and no text needs one.
-                let text = raw.text.map(|t| t.replace('\0', ""));
+                // No storage can search for a null byte, and no text needs one. UTF-16 that was
+                // read with the wrong encoding is full of them.
+                let text = raw.text.map(|t| match t.contains('\0') {
+                    true => mend(&t).unwrap_or_else(|| t.replace('\0', "")),
+                    false => t,
+                });
                 anyhow::Ok(Sent { source: source.clone(), wing, room, text, version, fields })
             };
             Ok(Line::Document(document().with_context(|| source.clone())?))

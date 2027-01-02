@@ -7,6 +7,7 @@ mod counts;
 pub mod create;
 pub mod documents;
 pub mod embed;
+pub mod encoding;
 pub mod engine;
 pub mod export;
 pub mod filter;

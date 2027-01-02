@@ -45,7 +45,7 @@ standard error, which is passed on. Lines count in their order.
 | --- | --- |
 | `source` | What identifies the document, the same in every run. It becomes `source_file` of its drawers. If it ends like the name of a source file (`repo://shop/src/Cart.cs`), the text is cut as code. |
 | `wing` | The wing to file in, kept as it is written. |
-| `text` | The whole text, and not only what changed. An empty text leaves the document without drawers. Without `text`, the line only says that the document is still there as it was. |
+| `text` | The whole text, and not only what changed. Null bytes are dropped. If they come from UTF-16 that your program read in the wrong encoding, the text is put right. An empty text leaves the document without drawers. Without `text`, the line only says that the document is still there as it was. |
 | `room` | Optional. Without it, drawers stay in the room they are in, and new documents go to `general`. |
 | `version` | Optional. Anything that changes with the document, such as a number or a commit. It is compared when a line has no `text`. |
 | `metadata` | Optional. Fields to put on every drawer of the document: strings, numbers, `true` or `false`. |

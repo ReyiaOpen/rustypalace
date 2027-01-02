@@ -19,6 +19,7 @@ use super::index::{Index, floats};
 use super::{Local, counts, lock::Turn, sync};
 use crate::cache::Cache;
 use crate::embed::{GEMMA_NAME, MINILM_NAME};
+use crate::encoding::is_suspect;
 use crate::held::{Changes, Fresh};
 use crate::store::{Change, Closest, Drawer, NewDrawer, Query, Rows, SUMMARIES};
 use crate::text::{self, sha256_hex};
@@ -208,6 +209,9 @@ fn prepare(db: &Connection) -> Result<()> {
     })?;
     db.create_scalar_function("is_plain", 1, flags, |f| {
         Ok(is_plain(f.get_raw(0).as_bytes_or_null().unwrap_or_default().unwrap_or_default()))
+    })?;
+    db.create_scalar_function("is_suspect", 1, flags, |f| {
+        Ok(is_suspect(f.get_raw(0).as_str_or_null().unwrap_or_default().unwrap_or_default()))
     })?;
     db.create_scalar_function("shuffled", 1, flags, |f| {
         Ok(sha256_hex(f.get_raw(0).as_str_or_null().unwrap_or_default().unwrap_or("").as_bytes()))

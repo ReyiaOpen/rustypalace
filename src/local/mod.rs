@@ -29,7 +29,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
-pub use check::{Fix, Health, Problem, integrity, read_only};
+pub use check::{Fix, Garbled, Health, Problem, integrity, read_only};
 pub use chroma::FILE as DATABASE;
 pub use chroma::{Collection, Retag};
 pub use counts::Tally;

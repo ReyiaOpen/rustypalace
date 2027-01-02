@@ -32,6 +32,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 
+use crate::encoding::Encoding;
 use crate::graph;
 use crate::ocr::{self, Scans};
 use crate::palace::Palace;
@@ -78,6 +79,8 @@ pub struct Options {
     pub related_drawer: Option<String>,
     /// Overrides the setting of the same name.
     pub max_chunks: Option<usize>,
+    /// For text files that are not in UTF-8, UTF-16 or UTF-32.
+    pub encoding: Option<Encoding>,
 }
 
 /// Two mines of one palace would replace each other's drawers.
@@ -117,6 +120,7 @@ struct Shared {
     min: Option<usize>,
     split_code: bool,
     max_chunks: usize,
+    encoding: Option<Encoding>,
     scans: Scans,
 }
 
@@ -166,7 +170,7 @@ fn map(value: Value) -> Map<String, Value> {
 
 impl Shared {
     fn conversation(&self, path: &Path, name: &str, wing: &str) -> Result<Ready> {
-        let file = source::read(path)?;
+        let file = source::read(path, self.encoding)?;
         let mut reading =
             transcript::Reading { correct: self.speller.clone(), ..Default::default() };
         let content = transcript::conversations(path, &file.text, &mut reading)?.join("\n\n");
@@ -235,7 +239,7 @@ impl Shared {
         if self.mode == Mode::Extract {
             return self.office(path, name, wing);
         }
-        let file = source::read(path)?;
+        let file = source::read(path, self.encoding)?;
         let notebook = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
         let content = if notebook {
             let cells = code::notebook(&file.text)?.into_iter().map(|(_, text)| text);
@@ -442,6 +446,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
         min: settings.min_chunk_size.map(|n| n as usize),
         split_code: !settings.plain_code,
         max_chunks: o.max_chunks.unwrap_or(settings.max_chunks_per_file),
+        encoding: o.encoding,
         scans: Scans::new(settings),
     });
     let (mode, subagents) = (o.mode, o.include_subagents);
@@ -466,7 +471,7 @@ pub async fn mine(palace: &Palace, from: &str, o: Options) -> Result<Value> {
         Mode::Convos if o.general => (Producer::Convo, Some("general")),
         Mode::Convos => (Producer::Convo, Some("exchange")),
     };
-    let mined = Mined::read(store, &sources, owner, extract, !settings.no_ocr).await?;
+    let mined = Mined::read(store, &sources, owner, extract, !settings.no_ocr, o.encoding).await?;
     let sticky = o.keep_wing || o.wing.as_deref().is_none_or(|w| w.trim().is_empty());
     // Files are read and filed side by side, so that the model gets text of several at once. With
     // a limit they go one by one, because only filed ones count.

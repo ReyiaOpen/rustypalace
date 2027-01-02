@@ -54,6 +54,75 @@ fn drawer(id: &str, text: &str, meta: Value) -> NewDrawer {
     NewDrawer { id: id.into(), document: text.into(), metadata: meta.as_object().unwrap().clone() }
 }
 
+/// What is left of UTF-16 after a program read it with a character for each byte.
+fn garbled(text: &str) -> String {
+    text.encode_utf16().flat_map(u16::to_le_bytes).map(char::from).collect()
+}
+
+#[tokio::test]
+async fn garbled_texts_are_read_again() {
+    let folder = tempfile::tempdir().unwrap();
+    let key = folder.path().join("palace.key").to_string_lossy().into_owned();
+    for encrypt in [false, true] {
+        if encrypt && common::on_chroma() {
+            return;
+        }
+        let extra = ["--palace-key-file", key.as_str()];
+        let extra = if encrypt { &extra[..] } else { &[] };
+        let Some(s) = settings("garbled", extra) else { return };
+        let creation = Creation { encrypt, ask: Box::new(|| Ok(None)) };
+        let (p, _) = Palace::create(&s, creation).await.unwrap();
+        let street = "Die Straße über den Fluß bleibt gesperrt.\r\nBis Freitag – mindestens.";
+        let server = "Сервер работает медленно, потому что идёт резервная копия.";
+        let good = (0..6).map(|i| (format!("good{i}"), format!("Invoice {i} is sent on Monday.")));
+        let bad = [
+            ("first", garbled(street)),
+            ("second", garbled(server).replace('\0', "\u{fffd}")),
+            ("other", "one\0two\0three".to_owned()),
+        ];
+        let meta = json!({"wing": "w", "room": "r", "hall": "general", "source_file": "/a"});
+        let texts = good.chain(bad.map(|(id, text)| (id.to_owned(), text)));
+        let rows = texts.map(|(id, text)| drawer(&id, &text, meta.clone())).collect();
+        p.file(rows, Change::default()).await.unwrap();
+
+        let report = upkeep::check(&s).await.unwrap();
+        assert_eq!(report["success"], false, "{report}");
+        assert!(problems(&report).contains("2 texts are UTF-16"), "{report}");
+        assert!(report["notes"].to_string().contains("1 texts of"), "{report}");
+        let plan = Repair { yes: false, ..REPAIR };
+        assert_eq!(upkeep::repair(&s, &plan).await.unwrap()["changed"], false);
+        let done = upkeep::repair(&s, &REPAIR).await.unwrap();
+        assert_eq!((&done["success"], &done["changed"]), (&json!(true), &json!(true)), "{done}");
+        assert!(done["repaired"].to_string().contains("read 2 garbled texts again"), "{done}");
+
+        let p = Palace::open(&s).await.unwrap();
+        for (id, text, encoding) in [
+            ("good1", "Invoice 1 is sent on Monday.", ""),
+            ("first", &street.replace('\r', ""), "utf-16"),
+            ("second", server, "utf-16"),
+            ("other", "one\0two\0three", ""),
+        ] {
+            let row = p.store.get(&[id.into()]).await.unwrap().remove(0);
+            let about = (row.meta("source_encoding"), row.meta("wing"), row.meta("source_file"));
+            assert_eq!((row.document.as_str(), about), (text, (encoding, "w", "/a")));
+        }
+        for (words, way) in [("резервная копия", "lexical"), (server, "vector")] {
+            let args = json!({"query": words, "candidate_strategy": way, "limit": 1});
+            let hits = call(&p, "mempalace_search", args).await;
+            assert_eq!(hits["results"][0]["drawer_id"], "second", "{way}: {hits}");
+        }
+        assert_eq!(upkeep::repair(&s, &REPAIR).await.unwrap()["changed"], false);
+        if encrypt {
+            // Rows that were changed from outside do not get in the way.
+            let table = p.store.describe().await.unwrap()["table"].as_str().unwrap().to_owned();
+            let sql = format!("UPDATE {table} SET document = 'changed' WHERE id = 'good1'");
+            p.store.conn().await.unwrap().batch_execute(&sql).await.unwrap();
+            let report = upkeep::check(&s).await.unwrap();
+            assert!(problems(&report).contains("changed outside"), "{report}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------- damaged palaces in Chroma
 
 /// The palace in the folder `chroma` of the tests, with 49 drawers. Its index is written after

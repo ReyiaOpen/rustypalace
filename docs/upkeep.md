@@ -70,6 +70,7 @@ by their words as long as that lasts, and does not start new files over the old 
 | The index of words is damaged or incomplete | Makes it again from the texts |
 | The database is damaged | Makes its indexes again. If that is not enough, takes every row that can still be read into a new database, and says how many drawers are lost |
 | The file with facts, messages or hallways is damaged | The same |
+| Texts are UTF-16 that was read in the wrong encoding | Reads them again, and makes new vectors for them. [More about that](#garbled-text) |
 
 - `repair` makes a backup first, unless you add `--no-backup`. When a database is damaged, look at your
   older backups before you repair: they may have what the repair cannot save.
@@ -106,12 +107,28 @@ rustypalace import ~/.mempalace/palace --storage chroma --palace ~/.mempalace/ne
 ## Upkeep in PostgreSQL
 
 PostgreSQL looks after its own files, so there is less to do. `check` reports pages with wrong checksums,
-index builds that were stopped, and encrypted rows that were changed from outside. `repair --yes` builds
-those indexes again, without keeping others from the table. An index that is still being built is no
-problem, and `repair` leaves it alone. `check` also notes when an index would help,
-or when `rustypalace pg analyze` would: it counts the rows again, so that PostgreSQL plans searches well.
-Autovacuum does this too, but later. After many drawers were deleted or changed, it suggests
-[`rustypalace pg reindex`](scale.md#adding-and-deleting-many-drawers).
+index builds that were stopped, encrypted rows that were changed from outside, and [garbled
+text](#garbled-text). `repair --yes` builds those indexes again, without keeping others from the table, and
+puts the text right. An index that is still being built is no problem, and `repair` leaves it alone. `check`
+also notes when an index would help, or when `rustypalace pg analyze` would: it counts the rows again, so
+that PostgreSQL plans searches well. Autovacuum does this too, but later. After many drawers were deleted or
+changed, it suggests [`rustypalace pg reindex`](scale.md#adding-and-deleting-many-drawers).
+
+## Garbled text
+
+UTF-16 has two bytes for most letters. A program that reads such a file as if every byte were a letter
+leaves a null byte after each one, or a `�` in its place. No search for words finds that text, and a search
+by meaning hardly does. `check` counts such drawers in both storages, and `repair --yes` reads their text
+again, and makes new vectors and index entries. Their ids, wings and other fields stay, and
+`source_encoding` is set to `utf-16`, so that they can be found.
+
+- Correct the program that filed them first, or the next run brings them back.
+- Only the garbled part of a text is changed, and not a title in front of it, for example. Text that has
+  null bytes for another reason, or that lost its accented letters (`caf�`), stays as it is. So does garbled
+  Japanese and Chinese text in which null bytes are too rare to be sure.
+- In Chroma, text with null bytes makes the index of words look damaged, although nothing is lost: when
+  Chroma fills the index it stops at the first null byte of a text, and newer versions of SQLite expect the
+  rest as well. `repair` makes the index again before it changes the texts.
 
 ## Export
 

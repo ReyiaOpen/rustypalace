@@ -138,6 +138,25 @@ in an answer, is filed as `\>`, so that nobody else's words pass for the user's.
 
 Files that did not change are skipped. When a chat changes, its earlier text is kept as a revision.
 
+### Encodings
+
+Text files can be in UTF-8, UTF-16 or UTF-32, with or without a byte-order mark, and in about 70 older
+encodings: those of Windows, ISO 8859, DOS and old Macs, Shift-JIS, EUC-JP, GB18030, Big5, EUC-KR, KOI8, and
+EBCDIC of mainframes. A file is recognised by what it says itself, such as `charset` in a web page, or by
+how well its letters fit together. One with only a few letters outside ASCII can leave doubt, and is then
+read as Windows-1252. If files come out wrong, name their encoding:
+
+```sh
+rustypalace mine FOLDER --encoding cp850
+```
+
+That counts for every file in the folder that is not in UTF-8, UTF-16 or UTF-32, and reads those again that
+were mined before. `source_encoding` in the metadata of a drawer says in which encoding the file was, if not
+in UTF-8. Files that are not text are skipped, and the report names them.
+
+Chats, daily notes and project files are read in the same way. UTF-7, HZ, ISO-2022-KR and Johab are not
+supported.
+
 ## Mine a database
 
 `mine-query` puts a palace on top of data in PostgreSQL. You choose the query, and each row it returns

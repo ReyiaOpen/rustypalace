@@ -1,4 +1,4 @@
-//! Reads source files: safely, whole, and without losing bytes that are not valid UTF-8.
+//! Reads source files: safely, whole, and as text whatever their encoding is.
 
 use std::fs::{File, Metadata};
 use std::io::Read;
@@ -8,11 +8,13 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
+use crate::encoding::{self, Encoding};
+
 pub const MAX_FILE: u64 = 500 * 1024 * 1024;
 
 pub struct Source {
     pub text: String,
-    /// `utf-8` unless the file had a byte-order mark or bytes that are not UTF-8.
+    /// The name of the encoding that the file was in.
     pub encoding: &'static str,
     pub mtime: f64,
     pub fingerprint: String,
@@ -90,40 +92,16 @@ pub fn head(path: &Path, most: usize) -> Result<String> {
     let (file, _) = open(path)?;
     let mut raw = Vec::new();
     file.take(most as u64 * 4).read_to_end(&mut raw)?;
-    Ok(String::from_utf8_lossy(&raw).chars().take(most).collect())
+    Ok(encoding::decode(&raw, None)?.0.chars().take(most).collect())
 }
 
-pub fn read(path: &Path) -> Result<Source> {
+/// Reads a text file. `named` is the encoding of those that are not in UTF-8, UTF-16 or UTF-32.
+pub fn read(path: &Path, named: Option<Encoding>) -> Result<Source> {
     let (raw, meta) = read_bytes(path, MAX_FILE)?;
-    let (text, encoding) = decode(&raw);
+    let (text, encoding) = encoding::decode(&raw, named)?;
     let text =
         if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text };
     Ok(Source { text, encoding, mtime: mtime(&meta), fingerprint: fingerprint(&meta) })
-}
-
-/// Decodes UTF-8, and reads bytes that are not UTF-8 as Windows-1252, which maps every byte.
-///
-/// A file whose valid multi-byte characters outnumber its stray bytes is UTF-8 with a few bad
-/// bytes. Python keeps those as lone surrogates, which neither Rust nor PostgreSQL text can
-/// hold, so here only the stray bytes are read as Windows-1252.
-pub fn decode(raw: &[u8]) -> (String, &'static str) {
-    let marked = raw.strip_prefix(b"\xef\xbb\xbf");
-    let body = marked.unwrap_or(raw);
-    if let Ok(text) = std::str::from_utf8(body) {
-        return (text.to_owned(), if marked.is_some() { "utf-8-sig" } else { "utf-8" });
-    }
-    let (mut mixed, mut stray, mut wide) = (String::with_capacity(body.len()), 0, 0);
-    for chunk in body.utf8_chunks() {
-        mixed.push_str(chunk.valid());
-        wide += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
-        stray += chunk.invalid().len();
-        mixed.push_str(&encoding_rs::WINDOWS_1252.decode_without_bom_handling(chunk.invalid()).0);
-    }
-    if marked.is_some() || wide > stray {
-        let name = if marked.is_some() { "utf-8-sig+windows-1252" } else { "utf-8+windows-1252" };
-        return (mixed, name);
-    }
-    (encoding_rs::WINDOWS_1252.decode_without_bom_handling(raw).0.into_owned(), "windows-1252")
 }
 
 /// What is known about the whole file, to store on each of its drawers.
@@ -140,26 +118,14 @@ pub fn stamp(meta: &mut Map<String, Value>, path: &Path, encoding: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn no_byte_is_lost() {
-        assert_eq!(decode("héllo".as_bytes()), ("héllo".into(), "utf-8"));
-        assert_eq!(decode(b"\xef\xbb\xbfhi"), ("hi".into(), "utf-8-sig"));
-        assert_eq!(
-            decode(b"caf\xe9 \x93x\x94"),
-            ("caf\u{e9} \u{201c}x\u{201d}".into(), "windows-1252")
-        );
-        let mixed = ["ééé ".as_bytes(), b"\xe9"].concat();
-        assert_eq!(decode(&mixed), ("ééé é".into(), "utf-8+windows-1252"));
-    }
-
     #[cfg(unix)]
     #[test]
     fn links_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a"), "x").unwrap();
         std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("b")).unwrap();
-        assert_eq!(read(&dir.path().join("a")).unwrap().text, "x");
-        assert!(read(&dir.path().join("b")).is_err());
-        assert!(read(dir.path()).is_err());
+        assert_eq!(read(&dir.path().join("a"), None).unwrap().text, "x");
+        assert!(read(&dir.path().join("b"), None).is_err());
+        assert!(read(dir.path(), None).is_err());
     }
 }
