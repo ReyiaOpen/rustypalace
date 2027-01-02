@@ -12,13 +12,14 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use hnswlib::{HnswDistanceFunction, HnswIndex, HnswIndexInitConfig, HnswIndexLoadConfig};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
 use super::chroma::{HIGHEST, Kind, Parts, applied, find, set_applied};
-use super::index::{self, NOTES, Notes, Rest, floats, space, stamp};
+use super::graph::{Graph, Measure};
+use super::index::{self, NOTES, Rest, floats, space, stamp};
 use super::lock::Turn;
+use super::names::Names;
 use super::{Local, disk};
 
 /// Milliseconds between the signs that tell MemPalace of an update.
@@ -53,29 +54,11 @@ impl Options {
             threshold: number("sync_threshold", "sync_threshold", 1_000)?,
         })
     }
-}
 
-impl Options {
-    fn distance(&self) -> HnswDistanceFunction {
-        match self.space.as_str() {
-            "cosine" => HnswDistanceFunction::Cosine,
-            "ip" => HnswDistanceFunction::InnerProduct,
-            _ => HnswDistanceFunction::Euclidean,
-        }
-    }
-
-    /// A new index in the folder `fresh`, with room for `count` vectors.
-    fn empty(&self, dimension: usize, count: usize, fresh: &Path) -> Result<HnswIndex> {
-        Ok(HnswIndex::init(HnswIndexInitConfig {
-            distance_function: self.distance(),
-            dimensionality: dimension as i32,
-            max_elements: count.max(100).next_power_of_two(),
-            m: self.neighbours,
-            ef_construction: self.construction,
-            ef_search: 100,
-            random_seed: 0,
-            persist_path: Some(fresh.to_owned()),
-        })?)
+    /// Begins an index in the folder `fresh`.
+    fn begin(&self, dimension: usize, fresh: &Path) -> Result<Graph> {
+        let measure = Measure::of(&self.space);
+        Graph::create(fresh, dimension, measure, self.neighbours, self.construction)
     }
 }
 
@@ -87,12 +70,14 @@ struct Fate {
     dropped: bool,
     /// The write with its newest vector.
     vector: Option<i64>,
-    last: i64,
 }
 
-/// How many writes wait before a large index is updated. An update copies all of its files and
-/// holds them in memory. Searches compare with the waiting ones one by one, which takes a few
-/// hundredths of a second for the most that there can be.
+/// How many vectors are read and written together.
+const PART: usize = 2_000;
+
+/// How many writes wait before a large index is updated, which copies all of its files. Searches
+/// compare with the waiting ones one by one, which takes a few hundredths of a second for the most
+/// that there can be.
 const MOST: i64 = 100_000;
 
 /// Whether so many writes wait that the index must be updated.
@@ -210,10 +195,10 @@ pub fn update(
     if from >= to {
         return Ok(()); // Another task of this process did it while this one waited.
     }
-    let (mut notes, listed) = match Notes::read(&folder) {
-        Ok(notes) => (notes, Ok(())),
-        Err(_) if !folder.join(NOTES).exists() => (Notes::default(), Ok(())),
-        Err(e) => (Notes::default(), Err(e)),
+    let (mut names, listed) = match Names::read(&folder) {
+        Ok(names) => (names, Ok(())),
+        Err(_) if !folder.join(NOTES).exists() => (Names::default(), Ok(())),
+        Err(e) => (Names::default(), Err(e)),
     };
 
     let mut fates: HashMap<String, Fate> = HashMap::new();
@@ -227,7 +212,7 @@ pub fn update(
             let (number, kind, id): (i64, _, String) =
                 (row.get(0)?, Kind::of(row.get(1)?)?, row.get(2)?);
             let fate = fates.entry(id).or_insert_with_key(|id| {
-                let known = notes.id_to_label.contains_key(id);
+                let known = names.label(id).is_some();
                 Fate { known, ..Fate::default() }
             });
             let stored = fate.vector.is_some() || (fate.known && !fate.dropped);
@@ -241,7 +226,6 @@ pub fn update(
                 _ if row.get(3)? => fate.vector = Some(number),
                 _ => {}
             }
-            fate.last = number;
         }
     }
     let had = can_grow(local, &db, parts, &folder, listed, &fates).inspect_err(|_| {
@@ -249,7 +233,7 @@ pub fn update(
     })?;
     if !had {
         // Nothing is known of the vectors that were there.
-        notes = Notes::default();
+        names = Names::default();
         fates.values_mut().for_each(|fate| (fate.known, fate.dropped) = (false, false));
     }
     fates.retain(|_, fate| fate.vector.is_some() || fate.dropped);
@@ -267,12 +251,12 @@ pub fn update(
             }
         }
         std::fs::create_dir_all(&fresh)?;
-        let done =
-            build(&db, options, dimension, &mut notes, &fates, had.then_some(&folder), &fresh)
-                .and_then(|()| {
-                    writing = turn.map(Turn::write).transpose()?;
-                    exchange(&fresh, &folder, &old)
-                });
+        let done = build(&db, options, dimension, names, &fates, had.then_some(&folder), &fresh)
+            .and_then(|(graph, names)| {
+                save(graph, dimension, &names, &fresh, to)?;
+                writing = turn.map(Turn::write).transpose()?;
+                exchange(&fresh, &folder, &old)
+            });
         if done.is_err() {
             let _ = std::fs::remove_dir_all(&fresh);
         }
@@ -351,113 +335,60 @@ fn build(
     db: &Connection,
     options: &Options,
     dimension: usize,
-    notes: &mut Notes,
+    mut names: Names,
     fates: &HashMap<String, Fate>,
     now: Option<&PathBuf>,
     fresh: &Path,
-) -> Result<()> {
+) -> Result<(Graph, Names)> {
     // The library only marks a vector as deleted, and never uses its place again. So the places of
     // deleted drawers go to new ones: those of now, and then those of earlier.
-    let mut free: Vec<u32> = Vec::new();
-    for (id, _) in fates.iter().filter(|(_, fate)| fate.dropped && fate.vector.is_none()) {
-        notes.id_to_seq_id.remove(id);
-        if let Some(label) = notes.id_to_label.remove(id) {
-            notes.label_to_id.remove(&label);
-            free.push(label);
-        }
-    }
-    let new = |(id, fate): &(&String, &Fate)| {
-        fate.vector.is_some() && !notes.id_to_label.contains_key(*id)
-    };
-    let wanted = fates.iter().filter(new).count().saturating_sub(free.len());
-    let mut more = 0;
-    let mut index = match now {
+    let gone = fates.iter().filter(|(_, fate)| fate.dropped && fate.vector.is_none());
+    let mut free: Vec<u32> = gone.filter_map(|(id, _)| names.label(id)).collect();
+    names.remove(&free);
+    let mut vectors: Vec<(i64, &String, Option<u32>)> =
+        fates.iter().filter_map(|(id, fate)| Some((fate.vector?, id, names.label(id)))).collect();
+    vectors.sort_unstable();
+    let wanted = vectors.iter().filter(|v| v.2.is_none()).count().saturating_sub(free.len());
+    let mut graph = match now {
         Some(now) => {
             for file in std::fs::read_dir(now)? {
                 let file = file?;
-                if file.file_type()?.is_file() {
+                if file.file_type()?.is_file() && file.file_name() != NOTES {
                     std::fs::copy(file.path(), fresh.join(file.file_name()))?;
                 }
             }
-            free.extend(index::revive(fresh, dimension, wanted, &notes.label_to_id, &free)?);
-            HnswIndex::load(HnswIndexLoadConfig {
-                distance_function: options.distance(),
-                dimensionality: dimension as i32,
-                persist_path: fresh.to_owned(),
-                ef_search: 100,
-            })?
+            free.extend(index::free(fresh, dimension, wanted, &names, &free)?);
+            Graph::open(fresh, dimension, Measure::of(&options.space), names.highest)?
         }
-        None => options.empty(dimension, fates.len(), fresh)?,
+        None => options.begin(dimension, fresh)?,
     };
-    // In a damaged index, some that the list has may not be in the files.
-    let listed = notes.id_to_label.len() + free.len();
-    more += listed.saturating_sub(index.len());
     let mut writes: Vec<(i64, u32)> = Vec::new();
-    let mut order: Vec<(&String, &Fate)> = fates.iter().collect();
-    order.sort_by_key(|(_, fate)| fate.last);
-    for (id, fate) in order {
-        let Some(vector) = fate.vector else { continue };
-        let label = *notes.id_to_label.entry(id.clone()).or_insert_with(|| {
-            free.pop().unwrap_or_else(|| {
-                more += 1;
-                notes.total_elements_added += 1;
-                notes.total_elements_added
-            })
-        });
-        notes.label_to_id.insert(label, id.clone());
-        notes.id_to_seq_id.insert(id.clone(), fate.last as u64);
+    for (vector, id, label) in vectors {
+        let label = match label {
+            Some(label) => label,
+            None => {
+                let label = free.pop().unwrap_or(names.highest + 1);
+                names.add(id, label)?;
+                label
+            }
+        };
         writes.push((vector, label));
     }
-    for label in free {
-        index.delete(label as usize)?;
-    }
-    let needed = index.len_with_deleted() + more;
-    if needed > index.capacity() {
-        index.resize(needed.next_power_of_two())?;
-    }
+    graph.delete(&free)?;
     let mut find = db.prepare("SELECT vector FROM embeddings_queue WHERE seq_id = ?1")?;
-    for part in writes.chunks(2_000) {
-        let mut vectors = Vec::with_capacity(part.len());
-        for (number, label) in part {
+    for part in writes.chunks(PART) {
+        let vector = |(number, label): &(i64, u32)| -> Result<_> {
             let vector = find.query_row([number], |r| Ok(floats(r.get_ref(0)?.as_blob()?)))?;
-            ensure!(vector.len() == dimension, "a vector in the queue has another size");
-            vectors.push((*label as usize, vector));
-        }
-        add(&index, &vectors)?;
+            Ok((*label, vector))
+        };
+        graph.put(&part.iter().map(vector).collect::<Result<Vec<_>>>()?)?;
     }
-    save(index, dimension, notes, fresh)
+    Ok((graph, names))
 }
 
-/// Adds vectors by their labels, with all processors.
-fn add(index: &HnswIndex, vectors: &[(usize, Vec<f32>)]) -> Result<()> {
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let some = |vectors: &[(usize, Vec<f32>)]| -> Result<()> {
-        for (label, vector) in vectors {
-            index.add(*label, vector)?;
-        }
-        Ok(())
-    };
-    // The first few make the graph that the others connect to.
-    let alone = if index.len_with_deleted() == 0 { vectors.len().min(100) } else { 0 };
-    some(&vectors[..alone])?;
-    std::thread::scope(|scope| {
-        let parts = vectors[alone..].chunks(vectors.len().div_ceil(workers).max(1));
-        let jobs: Vec<_> = parts.map(|part| scope.spawn(|| some(part))).collect();
-        jobs.into_iter().try_for_each(|job| job.join().expect("an index thread"))
-    })
-}
-
-fn save(index: HnswIndex, dimension: usize, notes: &mut Notes, fresh: &Path) -> Result<()> {
-    index.save()?;
-    drop(index);
-    index::trim(fresh, dimension)?;
-    notes.dimensionality = Some(dimension as i32);
-    // Chroma does without these numbers, but not with one that is too high.
-    notes.id_to_seq_id.retain(|_, number| *number <= HIGHEST as u64);
-    notes.max_seq_id = notes.max_seq_id.filter(|number| *number <= HIGHEST as u64);
-    let mut file = std::io::BufWriter::new(std::fs::File::create(fresh.join(NOTES))?);
-    serde_pickle::to_writer(&mut file, notes, Default::default())?;
-    file.into_inner()?.sync_all()?;
+fn save(graph: Graph, dimension: usize, names: &Names, fresh: &Path, to: i64) -> Result<()> {
+    graph.finish()?;
+    names.write(fresh, dimension, to.clamp(0, HIGHEST) as u32)?;
     for file in std::fs::read_dir(fresh)? {
         std::fs::File::open(file?.path())?.sync_all()?;
     }
@@ -497,10 +428,10 @@ pub fn rebuild(
     let done = || -> Result<()> {
         let dimension = parts.dimension.context("the collection has no dimension")?;
         std::fs::create_dir_all(&fresh)?;
-        let index = options.empty(dimension, vectors.len(), &fresh)?;
-        let mut notes = Notes::default();
+        let mut graph = options.begin(dimension, &fresh)?;
+        let mut names = Names::default();
         let mut find = db.prepare("SELECT vector FROM embeddings_queue WHERE seq_id = ?1")?;
-        for part in vectors.chunks(2_000) {
+        for part in vectors.chunks(PART) {
             let mut found = Vec::with_capacity(part.len());
             for (id, source) in part {
                 let vector = match (source, rest) {
@@ -510,17 +441,13 @@ pub fn rebuild(
                     (Source::Files(place), Some(rest)) => rest.vector(*place)?,
                     (Source::Files(_), None) => bail!("the old index is not open"),
                 };
-                ensure!(vector.len() == dimension, "a vector in the queue has another size");
-                notes.total_elements_added += 1;
-                let label = notes.total_elements_added;
-                notes.id_to_label.insert(id.clone(), label);
-                notes.label_to_id.insert(label, id.clone());
-                notes.id_to_seq_id.insert(id.clone(), to as u64);
-                found.push((label as usize, vector));
+                let label = names.highest + 1;
+                names.add(id, label)?;
+                found.push((label, vector));
             }
-            add(&index, &found)?;
+            graph.put(&found)?;
         }
-        save(index, dimension, &mut notes, &fresh)
+        save(graph, dimension, &names, &fresh, to)
     };
     let done = match vectors.is_empty() {
         // Without vectors there is no index. The damaged one only stands in the way.

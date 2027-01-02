@@ -97,11 +97,17 @@ local model. Mining two changed files into this palace took just over 2 s.
   drawers all the time. It counts again after MemPalace has written, and you can delete the file at any time
   while no RustyPalace is running.
 - **Writes and searches go on while the vector index is updated.** An update copies all files of the index
-  and holds them in memory, so a server does it on the side, and not before 1,000 writes wait, or 1% of the
-  palace if that is more, and 100,000 at most. Searches find the waiting ones too. In a palace of 1 million
-  drawers the longest wait for a write during an update was 0.7 s, where it had been 19 s. Programs other than
+  and then adds the new vectors in that copy. So a server does it on the side, and not before 1,000 writes
+  wait, or 1% of the palace if that is more, and 100,000 at most. Searches find the waiting ones too. In a
+  palace of 1 million drawers the longest wait for a write during an update was 0.7 s, where it had been 19 s. Programs other than
   that server wait until the update is done. If the server is stopped halfway, the old index stays, and a
   later write updates it.
+- **An update needs little memory.** The server reads and writes the files where they are, and holds only the
+  list of ids. With 1 million drawers its own memory was 0.3 GB at most, where it had been 2.6 GB with Chroma's
+  library, and 1.9 instead of 4.2 GB with `--in-memory`. Linux also keeps the files themselves in memory while
+  there is room, and tools such as `top` count that as the server's (`RssFile`). It gives that memory back when
+  programs need it. Limited to 1.2 GB in all, less than the files have, an update took 28 s and not 3. Chroma
+  finds the same share of drawers as in an index that its own library has written.
 - **The next page of a large wing takes as long as that of a small one.** With 8.4 million drawers, the first
   page of a wing of 718,000 took 1.8 s, and 1,000 more with `after` took 0.06 s.
 - **Drawers are looked up by their file or wing directly.** To find the 20 drawers of one file among 8.4 million
