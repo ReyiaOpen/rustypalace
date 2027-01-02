@@ -22,6 +22,7 @@ hex = "0.4"
 http = "1"
 ignore = "0.4"
 libc = "0.2"
+memmap2 = "0.9"
 pgvector = { version = "0.4", features = ["postgres"] }
 rand = "0.9"
 regex = "1"
@@ -83,8 +84,6 @@ aws-lc-rs = "1.20.0"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "tracing", "load-dynamic", "cuda", "api-20"] }
 prost = "0.14"
 rusqlite = { version = "0.44", features = ["backup", "bundled", "functions"] }
-# Chroma's own vector index, at the commit that also saves changed vectors.
-hnswlib = { git = "https://github.com/chroma-core/hnswlib.git", rev = "3748ae95c922c6065f38f7048cc9a8c06f969203" }
 serde-pickle = "1.2"
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 arrow-array = { version = "60", default-features = false }
@@ -93,6 +92,8 @@ hayro = "0.10.0"
 rayon = "1.12.0"
 
 [dev-dependencies]
+# Chroma's own vector index, at the commit that also saves changed vectors.
+hnswlib = { git = "https://github.com/chroma-core/hnswlib.git", rev = "3748ae95c922c6065f38f7048cc9a8c06f969203" }
 rmcp = { version = "3.17", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 tempfile = "3"
 

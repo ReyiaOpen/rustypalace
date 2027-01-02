@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
@@ -32,9 +32,9 @@ pub struct Notes {
 }
 
 pub const NOTES: &str = "index_metadata.pickle";
-const DATA: &str = "data_level0.bin";
-const LINKS: &str = "link_lists.bin";
-const LENGTHS: &str = "length.bin";
+pub const DATA: &str = "data_level0.bin";
+pub const LINKS: &str = "link_lists.bin";
+pub const LENGTHS: &str = "length.bin";
 /// A healthy file of links is far smaller than the vectors. A fault in old versions of Chroma
 /// let it grow until the disk was full.
 const BLOATED: u64 = 10;
@@ -56,7 +56,7 @@ impl Notes {
     }
 }
 
-const HEADER: &str = "header.bin";
+pub const HEADER: &str = "header.bin";
 
 fn file(folder: &Path, name: &str) -> Result<File> {
     File::open(folder.join(name)).with_context(|| format!("cannot open {name}"))
@@ -122,7 +122,7 @@ fn read_at(file: &File, mut bytes: &mut [u8], mut at: u64) -> std::io::Result<()
 
 /// A vector's distance and its place in the file. Orders by distance.
 #[derive(Clone, Copy, PartialEq)]
-struct Near(f32, u32);
+pub struct Near(pub f32, pub u32);
 
 impl Eq for Near {}
 
@@ -139,7 +139,7 @@ impl PartialOrd for Near {
 }
 
 /// Keeps the `limit` smallest.
-fn keep(heap: &mut BinaryHeap<Near>, limit: usize, near: Near) {
+pub fn keep(heap: &mut BinaryHeap<Near>, limit: usize, near: Near) {
     if heap.len() < limit {
         heap.push(near);
     } else if heap.peek().is_some_and(|worst| near < *worst) {
@@ -149,18 +149,18 @@ fn keep(heap: &mut BinaryHeap<Near>, limit: usize, near: Near) {
 }
 
 /// Where the parts of an element are.
-struct Shape {
-    count: usize,
-    size: usize,
-    label_at: usize,
-    vector_at: usize,
-    top: i32,
-    enter: u32,
+pub struct Shape {
+    pub count: usize,
+    pub size: usize,
+    pub label_at: usize,
+    pub vector_at: usize,
+    pub top: i32,
+    pub enter: u32,
 }
 
 impl Shape {
     /// Reads the header, and checks that it fits the data.
-    fn read(folder: &Path, dimension: usize, bytes: u64) -> Result<Self> {
+    pub fn read(folder: &Path, dimension: usize, bytes: u64) -> Result<Self> {
         let mut header = [0; 60];
         file(folder, HEADER)?.read_exact(&mut header).context("header.bin ends too early")?;
         let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
@@ -185,6 +185,37 @@ impl Shape {
         let count = (bytes / size as u64) as usize;
         Self { count, size, label_at, vector_at, top: 0, enter: 0 }
     }
+}
+
+/// Gives the links of each element that is on the higher levels to `take`. Only what belongs to the
+/// elements is read, because the file can be far too large.
+pub fn upper_links(
+    folder: &Path,
+    count: usize,
+    higher: usize,
+    mut take: impl FnMut(u32, &[u8]),
+) -> Result<()> {
+    let mut file = BufReader::with_capacity(1 << 20, file(folder, LINKS)?);
+    let level = 4 + higher * 4;
+    let mut links = Vec::new();
+    for element in 0..count as u32 {
+        let mut size = [0; 4];
+        match file.read_exact(&mut size) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            done => done?,
+        }
+        let size = u32::from_le_bytes(size) as usize;
+        if size == 0 {
+            continue;
+        }
+        // No element is on more than a few levels.
+        let whole = size.is_multiple_of(level) && size / level <= 64;
+        ensure!(whole, "the sizes in {LINKS} do not fit");
+        links.resize(size, 0);
+        file.read_exact(&mut links).with_context(|| format!("{LINKS} ends too early"))?;
+        take(element, &links);
+    }
+    Ok(())
 }
 
 /// The files that hnswlib writes: a header, elements of one size with their nearest neighbours,
@@ -260,7 +291,11 @@ impl Files {
         let data = file(folder, DATA)?;
         let shape = Shape::read(folder, dimension, data.metadata()?.len())?;
         let mut files = Self::with(data, shape, dimension, even, Names::read(folder)?);
-        files.read_links(folder)?;
+        let (links, starts) = (&mut files.links, &mut files.starts);
+        upper_links(folder, files.count, files.higher, |element, bytes| {
+            starts.insert(element, links.len());
+            links.extend_from_slice(bytes);
+        })?;
         Ok(files)
     }
 
@@ -272,33 +307,6 @@ impl Files {
         let shape = Shape::read(folder, dimension, bytes)
             .unwrap_or_else(|_| Shape::guess(dimension, neighbours, bytes));
         Ok(Self::with(data, shape, dimension, even, Names::read(folder)?))
-    }
-
-    /// Reads the links on the higher levels. Only what belongs to the elements is read, because
-    /// the file can be far too large.
-    fn read_links(&mut self, folder: &Path) -> Result<()> {
-        let mut file = BufReader::with_capacity(1 << 20, file(folder, LINKS)?);
-        let level = 4 + self.higher * 4;
-        for element in 0..self.count as u32 {
-            let mut size = [0; 4];
-            match file.read_exact(&mut size) {
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                done => done?,
-            }
-            let size = u32::from_le_bytes(size) as usize;
-            if size == 0 {
-                continue;
-            }
-            let at = self.links.len();
-            // No element is on more than a few levels.
-            let whole = size.is_multiple_of(level) && size / level <= 64;
-            ensure!(whole, "the sizes in {LINKS} do not fit");
-            self.links.resize(at + size, 0);
-            let read = file.read_exact(&mut self.links[at..]);
-            read.with_context(|| format!("{LINKS} ends too early"))?;
-            self.starts.insert(element, at);
-        }
-        Ok(())
     }
 
     fn with(data: File, shape: Shape, dimension: usize, even: bool, names: Names) -> Self {
@@ -820,31 +828,16 @@ pub fn elements(folder: &Path) -> usize {
     read.map_or(0, |()| u64::from_le_bytes(header[20..].try_into().unwrap()) as usize)
 }
 
-/// Cuts off the empty room at the end of the files that hnswlib has just written, which can be half
-/// of them. Chroma does not write it either.
-pub fn trim(folder: &Path, dimension: usize) -> Result<()> {
-    let open = |name: &str| File::options().write(true).open(folder.join(name));
-    let (data, lengths) = (open(DATA)?, open(LENGTHS)?);
-    let shape = Shape::read(folder, dimension, data.metadata()?.len())?;
-    data.set_len((shape.count * shape.size) as u64)?;
-    if lengths.metadata()?.len() > shape.count as u64 * 4 {
-        lengths.set_len(shape.count as u64 * 4)?;
-    }
-    Ok(())
-}
-
-/// Takes the mark off up to `wanted` deleted vectors, so that others can be written over them.
-/// Returns their labels. `names` are the labels in use, and `free` those that are free already.
-/// The files must be a copy that nobody has opened.
-pub fn revive(
+/// Finds up to `wanted` deleted vectors that others can be written over. Returns their labels.
+/// `names` are the labels in use, and `free` those that are free already.
+pub fn free(
     folder: &Path,
     dimension: usize,
     wanted: usize,
-    names: &HashMap<u32, String>,
+    names: &Names,
     free: &[u32],
 ) -> Result<Vec<u32>> {
-    let path = folder.join(DATA);
-    let mut data = File::options().read(true).write(true).open(&path)?;
+    let data = file(folder, DATA)?;
     let shape = Shape::read(folder, dimension, data.metadata()?.len())?;
     let wanted = wanted.min(shape.count.saturating_sub(names.len() + free.len()));
     let part = ((1 << 20) / shape.size).max(1);
@@ -853,21 +846,14 @@ pub fn revive(
         if labels.len() >= wanted {
             break;
         }
-        let at = (start * shape.size) as u64;
         let bytes = &mut bytes[..part.min(shape.count - start) * shape.size];
-        read_at(&data, bytes, at)?;
-        let before = labels.len();
-        for element in bytes.chunks_exact_mut(shape.size) {
+        read_at(&data, bytes, (start * shape.size) as u64)?;
+        for element in bytes.chunks_exact(shape.size) {
             let label = &element[shape.label_at..shape.label_at + 8];
             let label = u64::from_le_bytes(label.try_into().unwrap()) as u32;
-            if labels.len() < wanted && element[2] & 1 == 1 && !names.contains_key(&label) {
-                element[2] &= !1;
+            if labels.len() < wanted && element[2] & 1 == 1 && names.id(label).is_none() {
                 labels.push(label);
             }
-        }
-        if labels.len() > before {
-            data.seek(SeekFrom::Start(at))?;
-            data.write_all(bytes)?;
         }
     }
     Ok(labels)

@@ -4502,6 +4502,7 @@ dependencies = [
  "http",
  "ignore",
  "libc",
+ "memmap2",
  "ort",
  "parquet",
  "pdf-extract",

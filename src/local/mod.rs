@@ -9,6 +9,7 @@ pub mod disk;
 mod documents;
 mod facts;
 mod filter;
+mod graph;
 mod index;
 pub mod links;
 pub mod lock;

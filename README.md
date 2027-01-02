@@ -563,7 +563,8 @@ MIT licensed. The design, tool names and storage format come from MemPalace. The
 and search methods was informed by its open pull requests and by
 [mempalace-postgres](https://github.com/malakhov-dmitrii/mempalace-postgres) and
 [mempalace-server](https://github.com/sefodo26/mempalace-server).
-Chroma's index is written with [its own library](https://github.com/chroma-core/hnswlib) (Apache 2.0).
+Chroma's index is written in the form of [its own library](https://github.com/chroma-core/hnswlib) (Apache 2.0), which
+the tests read it with.
 Scanned pages are drawn by [hayro](https://github.com/LaurenzV/hayro) and read by the models of
 [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) (both Apache 2.0).
 Code is parsed with [Tree-sitter](https://tree-sitter.github.io) grammars. The spelling word list
