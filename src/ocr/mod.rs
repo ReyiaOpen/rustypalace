@@ -6,6 +6,7 @@
 
 mod boxes;
 mod layout;
+mod order;
 mod pages;
 
 use std::collections::HashMap;

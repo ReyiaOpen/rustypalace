@@ -47,6 +47,7 @@ tokenizers = { version = "0.22", default-features = false, features = ["fancy-re
 tract-onnx = "0.23"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-bidi = "0.3"
 unicode-normalization = "0.1"
 htmd = "0.8"
 roxmltree = "0.21.3"

@@ -4574,6 +4574,7 @@ dependencies = [
  "tree-sitter-sequel",
  "tree-sitter-swift",
  "tree-sitter-typescript",
+ "unicode-bidi",
  "unicode-normalization",
  "zip",
 ]

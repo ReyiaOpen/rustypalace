@@ -1,6 +1,7 @@
 //! Puts the lines that were read on a page in the order a person reads them.
 
 use super::boxes::Line;
+use super::order;
 
 /// A line without the tilt of the page.
 #[derive(Clone, Debug)]
@@ -24,16 +25,20 @@ fn median(numbers: impl Iterator<Item = f32>) -> f32 {
     all.get(all.len() / 2).copied().unwrap_or(0.0)
 }
 
-/// The text of a page, with a line break after each line and an empty line between paragraphs.
+/// The text of a page, from lines whose letters are in the order they stand there. It comes with a line break after each line and an empty line between paragraphs.
 pub fn text(lines: Vec<(Line, String)>) -> String {
     // Long lines show the tilt of a page best.
     let long = median(lines.iter().map(|(l, _)| l.width));
     let tilt = median(lines.iter().filter(|(l, _)| l.width >= long).map(|(l, _)| l.angle));
     let (sin, cos) = tilt.sin_cos();
+    let from_right = order::from_right(lines.iter().map(|(_, text)| text.as_str()));
+    // A page that is read from the right is laid out as its mirror image.
+    let side = if from_right { -1.0 } else { 1.0 };
     let placed = lines.into_iter().map(|(line, text)| {
         let (x, y) = line.center;
-        let (x, y) = (x * cos + y * sin, y * cos - x * sin);
+        let (x, y) = (side * (x * cos + y * sin), y * cos - x * sin);
         let (w, h) = (line.width / 2.0, line.height / 2.0);
+        let text = order::logical(&text, from_right);
         Placed { left: x - w, right: x + w, top: y - h, bottom: y + h, text }
     });
     let mut blocks = Vec::new();
@@ -162,6 +167,20 @@ mod tests {
             (300.0, 45.0, 50.0, "1350"),
         ];
         assert_eq!(page(0.01, &lines), "Year Rent\n2026 1200\n2027 1350");
+    }
+
+    #[test]
+    fn pages_from_the_right_start_there() {
+        // The letters are written here as they stand on the page.
+        let lines = [
+            (450.0, 0.0, 400.0, "תחא"),
+            (450.0, 22.0, 400.0, "םייתש"),
+            (450.0, 44.0, 400.0, "שולש"),
+            (0.0, 0.0, 400.0, "עברא"),
+            (0.0, 22.0, 400.0, "שמח"),
+            (0.0, 44.0, 400.0, "2026"),
+        ];
+        assert_eq!(page(0.02, &lines), "אחת\nשתיים\nשלוש\n\nארבע\nחמש\n2026");
     }
 
     #[test]
